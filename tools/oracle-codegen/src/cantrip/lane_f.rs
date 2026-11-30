@@ -215,7 +215,7 @@ fn without(face: &Card, mechanic: Mechanic) -> (Card, bool) {
     let mut face = face.clone();
     let printed = face.abilities.len();
     face.abilities
-        .retain(|a| !matches!(a, Ability::Mechanic { mechanic: m, .. } if *m == mechanic));
+        .retain(|a| !matches!(oracle_ir_contract::presentation::ability(a), Ability::Mechanic { mechanic: m, .. } if *m == mechanic));
     let had = face.abilities.len() != printed;
     (face, had)
 }
@@ -243,7 +243,7 @@ fn dungeon(face: &Card) -> Vec<String> {
     let rooms: Vec<(&String, &Vec<String>)> = face
         .abilities
         .iter()
-        .filter_map(|a| match a {
+        .filter_map(|a| match oracle_ir_contract::presentation::ability(a) {
             Ability::DungeonRoom { name, leads_to, .. } => Some((name, leads_to)),
             _ => None,
         })

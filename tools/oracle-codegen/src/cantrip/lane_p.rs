@@ -2750,6 +2750,9 @@ impl Compiler {
                     quoted(name),
                     self.copy_callback(exceptions)?
                 ),
+                TokenRecipe::DraftedAbilitiesWithObjectNameAndColors { .. } => {
+                    return Err(gap("token with drafted abilities, name and colors"));
+                }
                 TokenRecipe::CopyAtRandom { cards } => {
                     format!("TokenRecipe::CopyAtRandom({})", self.operand_code(cards))
                 }
@@ -3659,13 +3662,14 @@ impl Compiler {
             } => {
                 let [Change::PlayerRule(PlayerRule::PlayPermission {
                     cards: ObjectSet::One(ObjectRef::Source),
-                    from,
+                    origins,
                     action,
                     filter,
                 })] = changes.as_slice()
                 else {
                     return None;
                 };
+                let from = play_origin(origins).ok()?;
                 let filter = self.filter_fn(filter).ok()?;
                 Some(vec![(
                     "ways",

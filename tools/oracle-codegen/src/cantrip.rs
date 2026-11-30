@@ -74,6 +74,24 @@ fn gap(feature: impl Into<String>) -> Diagnostic {
         message: "Cantrip code generation has not implemented this capability".into(),
     }
 }
+
+fn play_origin(origins: &CardPlayOrigins) -> Result<&EventZone> {
+    match origins.0.as_slice() {
+        [zone] => Ok(zone),
+        _ => Err(gap("play permission across multiple origin zones")),
+    }
+}
+
+fn enchantment_subtypes(types: &[crate::mtg_types::EnchantmentType]) -> Result<Vec<String>> {
+    types.iter().map(|subtype| {
+        let word = name(subtype);
+        if crate::cantrip_vocab::SUBTYPES.contains(&word.as_str()) {
+            Ok(format!("Subtype::{word}"))
+        } else {
+            Err(gap(format!("subtype {word}")))
+        }
+    }).collect()
+}
 impl Diagnostic {
     fn at(mut self, path: impl AsRef<str>) -> Self {
         self.path = if self.path.is_empty() {
@@ -293,6 +311,7 @@ fn generator_fingerprint() -> &'static str {
     })
 }
 fn keyword(value: &Keyword) -> Result<String> {
+    let value = oracle_ir_contract::presentation::keyword(value);
     if let Keyword::Landwalk(land) = value {
         use crate::mtg_types::SubType;
         return Ok(format!(
@@ -430,6 +449,7 @@ fn mana(symbols: &[ManaSymbol]) -> Result<String> {
                 phyrexian[color_index(&v[0])?] += 1;
             }
             ManaSymbol::Snow => snow += 1,
+            ManaSymbol::Rainbow => return Err(gap("rainbow mana symbol")),
             ManaSymbol::Phyrexian(v) => {
                 let colors = v.iter().map(color).collect::<Result<Vec<_>>>()?;
                 let colors = colors.iter().map(|c| format!("Color::{c}"));
@@ -2723,6 +2743,37 @@ const COMMON_CREATURE_TYPE: &str = "fn common_creature_type(q: &dyn Query, choic
 fn emit_module(card: &Card, token_name: Option<&TokenName>) -> Result<EmittedModule> {
     emit_face(card, token_name, lane_f::Place::default())
 }
+
+fn semantic_face(card: &Card) -> Option<Card> {
+    use oracle_ir::visit::{Visitor, VisitorMut, Walk, WalkMut};
+    struct Presentations(bool);
+    impl Visitor for Presentations {
+        fn ability(&mut self, ability: &Ability) -> bool {
+            self.0 |= matches!(ability, Ability::WithPresentation { .. }
+                | Ability::Keyword(Keyword::WithReminder { .. }));
+            !self.0
+        }
+    }
+    impl VisitorMut for Presentations {
+        fn ability(&mut self, ability: &mut Ability) -> bool {
+            if matches!(ability, Ability::WithPresentation { .. }) {
+                *ability = oracle_ir_contract::presentation::ability(ability).clone();
+            }
+            if let Ability::Keyword(keyword @ Keyword::WithReminder { .. }) = ability {
+                *keyword = oracle_ir_contract::presentation::keyword(keyword).clone();
+            }
+            true
+        }
+    }
+    let mut presentation = Presentations(false);
+    card.walk(&mut presentation);
+    presentation.0.then(|| {
+        let mut card = card.clone();
+        card.walk_mut(&mut presentation);
+        card
+    })
+}
+
 /// A card's module, as `place` puts it among the faces of its card.
 fn emit_face(
     card: &Card,
@@ -2734,6 +2785,8 @@ fn emit_face(
         feature: "invalid AST".into(),
         message: e,
     })?;
+    let semantic = semantic_face(card);
+    let card = semantic.as_ref().unwrap_or(card);
     // A printed basic-land mana line denotes the intrinsic ability already
     // derived by Cantrip's layers; it must not become a second activation.
     let nonintrinsic = card.abilities.iter().any(|ability|

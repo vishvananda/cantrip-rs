@@ -25,5 +25,5 @@ and golden evidence together when adopting a producer change. Ignored native
 compile/runtime cases still require explicit `MTGISH_CANTRIP_DIR` and a separate
 native target; they do not silently use an arbitrary neighboring clone.
 
-Current producer pin: `f7915260e717502cd81e3933617df19d05f32b0d` (Grammar 0.3.4 / model 0.3.0 / schema 192).
+Current producer pin: `4261fd4ccdc38c4cbe1622de4b2def6123346a1b` (Grammar 0.9.0 / model 0.8.0 / schema 230).
 The CI fixture checkout and dependency pin move together.

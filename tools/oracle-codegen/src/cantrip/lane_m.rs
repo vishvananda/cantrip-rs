@@ -1063,21 +1063,24 @@ impl Compiler {
                     && !terms.flash
                     && !terms.may_look
                     && terms.then.is_none()
-                    && terms.face_down.is_none();
+                    && terms.face_down.is_none()
+                    && terms.cast_filter.is_none();
                 (&**permission, plain)
             }
             other => (other, true),
         };
         let PlayerRule::PlayPermission {
             cards: ObjectSet::One(ObjectRef::Source),
-            from,
+            origins,
             action,
             filter: ObjectFilter::Any,
         } = permission
         else {
             return Ok(false);
         };
-        if !plain || zones.as_slice() != [from.clone()] || !matches!(from, EventZone::Graveyard) {
+        if !plain || zones.as_slice() != [EventZone::Graveyard]
+            || origins.0.as_slice() != [EventZone::Graveyard]
+        {
             return Ok(false);
         }
         let lands = match action {
@@ -1756,6 +1759,13 @@ pub(super) fn continuous_more(change: &Change) -> Result<Vec<String>> {
             "EffectKind::LoseSubtypesOf(CardType::Artifact)".into(),
             format!("EffectKind::AddSubtype(Subtype::{})", name(t)),
         ],
+        Change::SetEnchantmentTypes(types) => {
+            let mut changes = vec!["EffectKind::LoseSubtypesOf(CardType::Enchantment)".into()];
+            changes.extend(enchantment_subtypes(types)?.into_iter().map(|subtype| {
+                format!("EffectKind::AddSubtype({subtype})")
+            }));
+            changes
+        }
         Change::RemoveSubtype(t) => vec![lane_g::planned_kind(
             "continuous change RemoveSubtype",
             format!("EffectKind::LoseSubtype(Subtype::{})", name(t)),

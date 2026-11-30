@@ -1275,6 +1275,9 @@ impl Compiler {
     }
     /// What a permission grants, by the fields of `PlayGrant` it will have.
     fn play_grant(&mut self, action: &CardPlayAction, terms: &PlayTerms) -> Result<String> {
+        if terms.cast_filter.is_some() {
+            return Err(gap("play permission restricted by the announced spell"));
+        }
         let mut grant = match action {
             CardPlayAction::CastSpell => String::new(),
             CardPlayAction::Either => "lands: true, ".to_string(),
@@ -1283,6 +1286,9 @@ impl Compiler {
         };
         match &terms.limit {
             None => {}
+            Some(PlayLimit::OnePerColorEachTurn) => {
+                return Err(gap("play permission of one spell of each color per turn"));
+            }
             Some(PlayLimit::Total(n)) => write!(grant, "limit: PlayLimit::Total({n}), ").unwrap(),
             Some(PlayLimit::EachTurn(n)) => {
                 write!(grant, "limit: PlayLimit::EachTurn({n}), ").unwrap()
@@ -1381,13 +1387,14 @@ impl Compiler {
         };
         let PlayerRule::PlayPermission {
             cards,
-            from,
+            origins,
             action,
             filter,
         } = permission
         else {
             return Ok(None);
         };
+        let from = play_origin(origins)?;
         let open = |set: &ObjectSet| {
             set.battlefield_filter().is_none() && matches!(set, ObjectSet::Zone { .. })
         };
@@ -1497,13 +1504,14 @@ impl Compiler {
         };
         let PlayerRule::PlayPermission {
             cards,
-            from,
+            origins,
             action,
             filter,
         } = permission
         else {
             return Err(gap(format!("player rule {}", form(rule))));
         };
+        let from = play_origin(origins)?;
         let chosen = match filter {
             ObjectFilter::Any => cards.clone(),
             filter => ObjectSet::Matching {
@@ -4510,17 +4518,19 @@ impl Compiler {
             }
         }
         let code = match quality {
+            Protection::EachNotedCreatureType => return Err(gap("hexproof from each noted creature type")),
             // "Has hexproof from each of its colors" (Tam, Mindful First-Year): the
             // colors the creature has once layer 5 is done (CR 613.1), read as the
             // ability layer applies to it.
             Protection::Objects {
                 kind: ObjectKind::Any,
-                filter: ObjectFilter::SharesColorWith(ObjectRef::Source),
+                filter: ObjectFilter::SharesColorWith(reference),
             } if self.reader == Reader::Layer
-                && self
-                    .lines_said()
-                    .iter()
-                    .any(|line| line.contains("hexproof from each of its colors")) =>
+                && (matches!(reference, ObjectRef::Affected)
+                    || (matches!(reference, ObjectRef::Source)
+                        && self.lines_said().iter().any(|line| {
+                            line.contains("hexproof from each of its colors")
+                        }))) =>
             {
                 return Ok("HexproofFrom(chars.colors.0 as u32)".to_string());
             }
@@ -4558,6 +4568,7 @@ impl Compiler {
     /// What a player's protection is from.
     fn quality_code(&mut self, quality: &Protection) -> Result<String> {
         Ok(match quality {
+            Protection::EachNotedCreatureType => return Err(gap("protection from each noted creature type")),
             Protection::Objects { filter, .. } => {
                 let over = self.over(filter, "id")?;
                 // "Protection from the color of your choice" (Seht's Tiger): the

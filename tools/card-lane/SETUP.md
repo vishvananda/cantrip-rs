@@ -13,12 +13,11 @@ Use Python 3.11 or later, Git, the Rust/LLVM tools required by Cantrip, `cargo-l
 systemd user services and cgroup v2. Without systemd, run the individual worker/watch commands below in
 separate terminals. Client work also needs Cantrip's .NET, WebAssembly and browser-test tools.
 
-The generator is a standalone crate under `tools/oracle-codegen`. It depends on
-published Oracle IR contracts, not the MTGish parser. Use a compatible native API;
-`examples/tested-profile.json` is a historical working pair, not a claim that the
-latest engine accepts every generated module. Revalidate when updating the base. The 2026-11-17 refresh uses upstream
-`5441ecd742c2e40e908d0347f56afa520005a89b` and published model/contract 0.3.0
-(schema 192), on `tools/oracle-codegen-20261117`. See
+The standalone generator under `tools/oracle-codegen` uses the published
+model and contract 0.8.0 (schema 230), corresponding to Oracle Grammar 0.9.0.
+Use a compatible native API. The engine baseline for `tools/oracle-codegen-20261117`
+is upstream `5441ecd742c2e40e908d0347f56afa520005a89b`.
+Revalidate generated modules when updating that base. See
 [the backlog audit](../../docs/ice-age-reassessment-20261117.md).
 
 ```sh

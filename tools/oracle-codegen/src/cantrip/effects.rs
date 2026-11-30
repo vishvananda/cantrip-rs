@@ -40,6 +40,8 @@ pub(super) fn purpose(result: &ResultId, rest: &[Instruction]) -> Option<&'stati
             | Instruction::Repeatable(body)
             | Instruction::RepeatableWithLimit { body, .. }
             | Instruction::ForEachPlayer { body, .. }
+            | Instruction::ForEachPlayerInTurnOrder { body, .. }
+            | Instruction::ForEachPlayerInChosenOrder { body, .. }
             | Instruction::ForEachObject { body, .. } => {
                 return purpose(result, &body.instructions)
             }
@@ -1882,6 +1884,17 @@ impl Compiler {
                 };
                 self.each_player(each, out)
             }
+            Instruction::ForEachPlayerInTurnOrder { players, binding, starting_with, body: steps } => {
+                self.each_player(lane_i::EachPlayer {
+                    players,
+                    binding,
+                    starting_with: Some(starting_with.as_ref().unwrap_or(&PlayerRef::Active)),
+                    in_chosen_direction: false,
+                    body: steps,
+                    rest: &body.instructions[i + 1..],
+                }, out)
+            }
+            Instruction::ForEachPlayerInChosenOrder { .. } => Err(gap("player visits in a chosen order")),
             Instruction::Repeatable(inner) => {
                 self.hoist_shares(&body.instructions[i + 1..], out);
                 self.repeat(None, inner, out)
@@ -2097,12 +2110,23 @@ impl Compiler {
                 return self.move_with_terms(id, op, result, out);
             }
         }
-        if let Operation::Counter { destination, destination_when, .. } = op {
+        let counter_chooses_end = if let Operation::Counter { objects, destination, destination_when } = op {
             let view = crate::movement::entry_destination_view(destination);
-            if destination_when.is_some() || !view.terms.is_default() || !plain_entry(&view.entry) {
+            let has_native_choice = matches!(
+                (objects, &view.destination, &view.terms.placement),
+                (ObjectSet::One(_), Destination::OwnersLibraryTopOrBottom,
+                    MovementPlacement::By(PlayerSet::One(PlayerRef::AbilityController)))
+            ) && matches!(view.terms.order, MovementOrder::DestinationDefault)
+                && view.terms.qualifiers.is_empty();
+            if destination_when.is_some() || (!view.terms.is_default() && !has_native_choice)
+                || !plain_entry(&view.entry)
+            {
                 return self.resolving(id, op, result, out);
             }
-        }
+            has_native_choice
+        } else {
+            false
+        };
         match op {
             Operation::PayCost {
                 player: PlayerRef::FirstWilling(players),
@@ -2855,9 +2879,9 @@ impl Compiler {
                         kind: ObjectKind::Any,
                         filter: ObjectFilter::ControlledBy(players),
                     }, destination: MovementDestination::OwnersGraveyard(_), destination_when: None } => self.counter_all_on_stack(id, players, result, out)?,
-            // "On your choice of the top or bottom": the question has no one in the data
-            // to ask, and the card says who.
-            Operation::Counter { objects: objects, destination: MovementDestination::Library { position: LibraryPosition::TopOrBottom { .. }, .. }, destination_when: None } if self
+            // "On your choice of the top or bottom": use the stated controller
+            // chooser or the legacy printed declaration.
+            Operation::Counter { objects: objects, destination: MovementDestination::Library { position: LibraryPosition::TopOrBottom { .. }, .. }, destination_when: None } if counter_chooses_end || self
                 .line_text()
                 .is_some_and(|line| line.contains("your choice of the top or bottom")) =>
             {

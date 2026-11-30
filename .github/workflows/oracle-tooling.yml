@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vishvananda/mtgish
-          ref: f7915260e717502cd81e3933617df19d05f32b0d
+          ref: 4261fd4ccdc38c4cbe1622de4b2def6123346a1b
           path: fixtures/mtgish
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

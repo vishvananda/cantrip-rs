@@ -60,7 +60,7 @@ fn land_until_cast<'a>(cost: &Cost, body: &'a Program) -> Option<&'a Ability> {
         [Change::GrantAbility(gained)],
         [Change::PlayerRule(PlayerRule::PlayPermission {
             cards: ObjectSet::One(ObjectRef::Source),
-            from: EventZone::Exile,
+            origins,
             action: CardPlayAction::CastSpell,
             filter: ObjectFilter::Any,
         })],
@@ -68,7 +68,7 @@ fn land_until_cast<'a>(cost: &Cost, body: &'a Program) -> Option<&'a Ability> {
     else {
         return None;
     };
-    Some(gained)
+    matches!(origins.0.as_slice(), [EventZone::Exile]).then_some(gained)
 }
 
 /// Where an `Ability::Scoped` moves an ability, and what gates it.

@@ -157,6 +157,7 @@ pub(super) fn plain_terms() -> PlayTerms {
         may_look: false,
         then: None,
         face_down: None,
+        cast_filter: None,
     }
 }
 
@@ -1416,13 +1417,14 @@ impl Compiler {
         };
         let PlayerRule::PlayPermission {
             cards,
-            from,
+            origins,
             action,
             filter,
         } = permission
         else {
             return Ok(false);
         };
+        let from = play_origin(origins)?;
         let lands = match action {
             CardPlayAction::Either => true,
             CardPlayAction::CastSpell => false,
@@ -1452,7 +1454,7 @@ impl Compiler {
         if terms.during.is_some() || terms.flash || terms.may_look {
             return Err(gap("play permission on other terms"));
         }
-        if terms.then.is_some() || terms.face_down.is_some() {
+        if terms.then.is_some() || terms.face_down.is_some() || terms.cast_filter.is_some() {
             return Err(gap("play permission on other terms"));
         }
         if let Some(effect) = terms.effects.first() {
@@ -2991,13 +2993,14 @@ impl Compiler {
         };
         let PlayerRule::PlayPermission {
             cards,
-            from,
+            origins,
             action,
             filter,
         } = permission
         else {
             return Err(gap(format!("player rule {}", form(rule))));
         };
+        let from = play_origin(origins)?;
         if !matches!(
             players,
             PlayerSet::One(PlayerRef::AbilityController) | PlayerSet::All
@@ -3009,7 +3012,7 @@ impl Compiler {
                 "static play permission with an effect on what is played",
             ));
         }
-        if terms.may_look || terms.then.is_some() || terms.face_down.is_some() {
+        if terms.may_look || terms.then.is_some() || terms.face_down.is_some() || terms.cast_filter.is_some() {
             return Err(gap("static play permission on other terms"));
         }
         let own = |set: &PlayerSet| {
@@ -3479,11 +3482,12 @@ impl Compiler {
             };
             if let PlayerRule::PlayPermission {
                 cards: ObjectSet::One(ObjectRef::Source),
-                from,
+                origins,
                 action: CardPlayAction::CastSpell,
                 filter: ObjectFilter::Any,
             } = permission
             {
+                let from = play_origin(origins)?;
                 return match self.own_cast(from, condition, terms, label, parts) {
                     Err(failed) if failed.feature == "cast the card itself on these terms" => {
                         self.stated_own_cast(from, condition, terms, label, failed, parts)
@@ -3580,6 +3584,7 @@ impl Compiler {
                     || terms.may_look
                     || terms.then.is_some()
                     || terms.face_down.is_some()
+                    || terms.cast_filter.is_some()
                 {
                     return Err(refused());
                 }

@@ -979,6 +979,19 @@ impl Compiler {
             ),
             ObjectSet::Created(result) => self.created(result)?,
             ObjectSet::Transition { result, phase } => self.transition(result, phase)?,
+            ObjectSet::TransitionWhere {
+                result,
+                phase: ObjectPhase::Before,
+                from: Some(EventZone::Battlefield),
+                to: Some(EventZone::Graveyard),
+            } if planned::switched_on("left-battlefield-receipts") => {
+                // Destroy returns the first arrival IDs. Match those exact moves
+                // to recover each departed permanent, even after later moves.
+                let Some(arrivals) = self.moved.get(&result.0).filter(|local| local.starts_with("destroyed_")) else {
+                    return Err(gap("graveyard arrival receipt for a non-destruction action"));
+                };
+                format!("q.events().iter().filter_map(|record| match record.event {{ Event::ZoneChange {{ old, new, from, to, part: false, .. }} if {arrivals}.contains(&new) && from.is(ZoneKind::Battlefield) && to.is(ZoneKind::Graveyard) => Some(old), _ => None }}).collect::<Vec<ObjectId>>()")
+            }
             ObjectSet::Matching { objects, filter } => {
                 let predicate = match (objects.as_ref(), filter) {
                     // Direct destruction chooses a possible action. The core's
@@ -2079,6 +2092,9 @@ impl Compiler {
                     dynamic: true,
                 }
             }
+            Expr::DamagePreventedBy(_) => {
+                return Err(gap("damage prevented by an effect of this ability"));
+            }
             Expr::Performed(result)
             | Expr::PerformedTotal(result)
             | Expr::SurveilKeptOnTop(result)
@@ -2893,6 +2909,7 @@ impl Compiler {
         let active = "q.state().turn.active == player";
         let step = "q.state().turn.step()";
         Ok(match state {
+            PlayerState::HeadChef => return Err(gap("player state HeadChef")),
             PlayerState::Monarch => "q.state().player(player).monarch".into(),
             PlayerState::CitysBlessing => "q.state().player(player).citys_blessing".into(),
             PlayerState::EnduringStory => "q.state().player(player).enduring_story".into(),

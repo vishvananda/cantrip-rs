@@ -104,5 +104,5 @@ fn lich_requires_the_full_number_of_sacrifices() {
 #[test]
 fn volcanic_eruption_counts_only_actual_moves_to_a_graveyard() {
     let module = &modules()["Volcanic Eruption"];
-    assert!(module.contains("old == o && to.is(ZoneKind::Graveyard)"), "{module}");
+    assert!(module.contains(".contains(&new) && from.is(ZoneKind::Battlefield) && to.is(ZoneKind::Graveyard)"), "{module}");
 }

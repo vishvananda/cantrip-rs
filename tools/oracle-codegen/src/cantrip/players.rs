@@ -429,10 +429,11 @@ impl Compiler {
             }
             PlayerRule::PlayPermission {
                 cards,
-                from,
+                origins,
                 action,
                 filter,
             } if yours => {
+                let from = play_origin(origins)?;
                 let top = |cards: &ObjectSet| {
                     matches!(cards, ObjectSet::Take { objects, count: Expr::Constant(1), from: SequenceEnd::Top }
                         if affected_zone(objects, EventZone::Library, false))

@@ -3707,7 +3707,7 @@ fn activation_test(filter: &ActivationFilter) -> Option<String> {
                 let parts: Option<Vec<String>> = parts.iter().map(test).collect();
                 format!("({})", parts?.join(" || "))
             }
-            ActivationFilter::Of(_) | ActivationFilter::Is(_) => return None,
+            ActivationFilter::Of(_) | ActivationFilter::Is(_) | ActivationFilter::HasReminderText => return None,
         })
     }
     match filter {

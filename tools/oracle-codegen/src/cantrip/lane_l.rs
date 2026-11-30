@@ -1113,7 +1113,13 @@ impl Compiler {
                 separator,
                 chooser,
                 objects,
+                visibility,
             } => {
+                if matches!(visibility, Some(PileOrientations { first: PileVisibility::FaceDown, .. }
+                    | PileOrientations { second: PileVisibility::FaceDown, .. }))
+                {
+                    return Err(gap("choosing among piles with face-down cards"));
+                }
                 let cards = self.fetch(self.objects(objects)?);
                 let separator = self.fetch(self.certain_player(separator)?);
                 self.name_even_the_one();
@@ -3827,8 +3833,20 @@ impl Compiler {
         let read = |n: &Expr| -> Result<String> {
             Ok(self.fetch(self.number(n)?.amount(u32::MAX.into(), "u32")?))
         };
-        // "A number between 0 and 7".
-        if let [Operand::Integer(least), Operand::Integer(most)] = options {
+        // Small intervals arrive as their exact allowed values. The native
+        // prompt can represent that list only if it has no holes.
+        if let [Operand::Integer(first), rest @ ..] = options {
+            let least = u32::try_from(*first).map_err(|_| unsupported())?;
+            let mut most = least;
+            for option in rest {
+                let Operand::Integer(next) = option else {
+                    return Err(unsupported());
+                };
+                if *next != i64::from(most) + 1 {
+                    return Err(unsupported());
+                }
+                most = u32::try_from(*next).map_err(|_| unsupported())?;
+            }
             return Ok((format!("{least}u32"), format!("{most}u32")));
         }
         let (mut least, mut most) = ("0u32".to_string(), "i32::MAX as u32".to_string());
@@ -4020,7 +4038,7 @@ impl Compiler {
                 return Ok(());
             }
         }
-        if let Some(count) = terms.ordinary_count() {
+        if let Some(count) = terms.ordinary_count().or_else(|| chosen::ordered_word_pair(kind, terms).then_some(2)) {
             if count == 1 {
                 // Restricted card types are not the unrestricted card-type menu.
                 if kind == ValueKind::CardType

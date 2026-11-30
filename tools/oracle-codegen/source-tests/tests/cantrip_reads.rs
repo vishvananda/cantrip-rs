@@ -46,8 +46,8 @@ const CARDS: &[(&str, &str)] = &[
     ("Karn's Sylex", "matches!(costing, CostFor::Ability)"),
     // The corrected join-forces producer explicitly names the shared total.
     ("Minds Aglow", "done_total_"),
-    // "Your choice", which the data says of no one.
-    ("Hinder", "counter into OwnersLibraryTopOrBottom"),
+    // The caster chooses the end of the countered spell owner's library.
+    ("Hinder", "CounterTo::LibraryTop } else { CounterTo::LibraryBottom }"),
     ("Ilharg, the Raze-Boar", "may_put_onto_battlefield_attacking"),
     // The spell that reads a name counts what says it counts as that name.
     ("Muscle Burst", "\"Diligent Farmhand\""),

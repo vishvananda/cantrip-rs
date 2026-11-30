@@ -17,8 +17,8 @@ const CARDS: &[(&str, &str, bool)] = &[
     ("Niv-Mizzet Reborn", "one_of_each_color_pair", true),
     // A total mana value read as it resolves.
     ("Smelting Vat", "total_mana_value_at_most(most_", true),
-    // An empty cost is paid.
-    ("Tectonic Giant", "let paid_", true),
+    // Choosing an exiled card grants permission to play it through the next turn.
+    ("Tectonic Giant", "g.allow_play(card, player, PlayGrant { lands: true, expiry: Expiry::EndOfYourNextTurn", true),
     // "You may unattach an Equipment from a creature you control. If you do".
     ("Akiri, Fearless Voyager", "g.unattach(e); unattached_", true),
     // "Move one or more counters": at least one, of whichever kinds.

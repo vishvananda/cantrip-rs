@@ -452,6 +452,12 @@ impl Compiler {
                     format!("chars.subtypes = chars.subtypes.iter().filter(|s| !s.card_types().has(CardType::Artifact)).fold(SubtypeSet::NONE, SubtypeSet::with).with(Subtype::{word});"),
                 )
             }
+            Change::SetEnchantmentTypes(types) => {
+                let subtypes = enchantment_subtypes(types)?.join(", ");
+                LayerChange::of("Type", format!(
+                    "chars.subtypes = chars.subtypes.iter().filter(|s| !s.card_types().has(CardType::Enchantment)).fold(SubtypeSet::of(&[{subtypes}]), SubtypeSet::with);"
+                ))
+            }
             Change::SetLandType(land) => {
                 let words = match &**land {
                     Operand::Vocabulary { form: word, .. } => vec![word.as_str()],

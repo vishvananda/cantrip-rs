@@ -1736,6 +1736,7 @@ impl Compiler {
                     TurnPoint::CombatBegins => &["BeginCombat"],
                     TurnPoint::CombatEnds => &["EndOfCombat"],
                     TurnPoint::EndStepBegins => &["End"],
+                    TurnPoint::ExtraTurnBegins => return Err(gap("trigger at the beginning of an extra turn")),
                     TurnPoint::CleanupStepBegins => &["Cleanup"],
                     TurnPoint::DeclareAttackersStepBegins => &["DeclareAttackers"],
                 };

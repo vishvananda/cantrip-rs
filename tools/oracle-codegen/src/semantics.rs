@@ -72,6 +72,36 @@ impl Effects {
                     | Operation::RedistributeLife(_)
                     | Operation::PickFromHand { .. }
                     | Operation::Meld { .. } => {}
+                    Operation::ExileLibraryUntil { .. } => {
+                        self.library = true;
+                        self.objects.insert(result.0, (true, false));
+                    }
+                    Operation::SearchForFavoriteArt { .. } => {
+                        self.objects.insert(result.0, (true, true));
+                    }
+                    Operation::ClashEachOpponent { on_winner, .. }
+                    | Operation::GiftOutsideCard { on_gift: on_winner, .. } => self.program(on_winner),
+                    // These actions cannot move a card to or from a player's library.
+                    Operation::BecomeHeadChef { .. }
+                    | Operation::ChooseFavoriteArt { .. }
+                    | Operation::ChooseOracleDefinitionAtRandom { .. }
+                    | Operation::ChoosePlaneAffiliations { .. }
+                    | Operation::ChooseRevealThenJoinPlaneAffiliations { .. }
+                    | Operation::CollectPlayerSuggestions { .. }
+                    | Operation::CopyOracleDefinition { .. }
+                    | Operation::CreateTriggerRule { .. }
+                    | Operation::DraftExternalLoyaltyAbilities { .. }
+                    | Operation::GainPrintedResource { .. }
+                    | Operation::GrantSubtypeSetsWhileCounter { .. }
+                    | Operation::JoinRavnicanGuildFromEventSpell { .. }
+                    | Operation::PerformPhysicalAction { .. }
+                    | Operation::PlanarRevealAndPlaneswalk { .. }
+                    | Operation::PlaneswalkToSearchedPlane { .. }
+                    | Operation::RemoveMarkedDamage { .. }
+                    | Operation::SearchPlanarDeck { .. }
+                    | Operation::ShufflePlanarDeck { .. } => {}
+                    Operation::ActivateMatchingAbilitiesInResolution { .. }
+                    | Operation::StartSubgame { .. } => self.library = true,
                     Operation::Seek { .. } | Operation::DrawThenDiscard { .. } => {
                         self.library = true
                     }
@@ -233,6 +263,8 @@ impl Effects {
                 Instruction::RepeatableWithLimit { body, .. }
                 | Instruction::ForEachObject { body, .. }
                 | Instruction::ForEachPlayer { body, .. }
+                | Instruction::ForEachPlayerInTurnOrder { body, .. }
+                | Instruction::ForEachPlayerInChosenOrder { body, .. }
                 | Instruction::Repeatable(body) => self.program(body),
                 Instruction::ChooseOne { options, .. } => {
                     options.iter().for_each(|option| self.program(option));
@@ -267,6 +299,7 @@ impl Effects {
             ObjectRef::Target { slot, .. } => self.targets.get(&slot.0).copied().unwrap_or(false),
             ObjectRef::Query { objects, .. } => self.objects_library(objects),
             ObjectRef::Result { result, phase, .. } => self.result_library(result, phase),
+            ObjectRef::MoveArrivalAt { zone, .. } => *zone == EventZone::Library,
             ObjectRef::ChosenBy { result, .. } => self.result_library(result, &ObjectPhase::After),
             ObjectRef::Recorded { .. }
             | ObjectRef::Earlier { .. }
@@ -336,11 +369,20 @@ impl Effects {
             | ObjectSet::DraftRandom { objects, .. }
             | ObjectSet::DraftChosen { objects, .. } => self.objects_library(objects),
             ObjectSet::Targets(slot) => self.targets.get(&slot.0).copied().unwrap_or(false),
+            ObjectSet::TargetsFor { slot, .. } => self.targets.get(&slot.0).copied().unwrap_or(false),
+            ObjectSet::ChosenModeTargets => self.targets.values().any(|library| *library),
             ObjectSet::Selected(result) | ObjectSet::Unselected(result) => {
                 self.result_library(result, &ObjectPhase::After)
             }
             ObjectSet::Transition { result, phase } | ObjectSet::MovedBy { result, phase, .. } => {
                 self.result_library(result, phase)
+            }
+            ObjectSet::TransitionWhere { result, phase, from, to } => {
+                let zone = match phase {
+                    ObjectPhase::Before => from,
+                    ObjectPhase::After => to,
+                };
+                zone.as_ref().map_or_else(|| self.result_library(result, phase), |zone| *zone == EventZone::Library)
             }
             ObjectSet::Created(_)
             | ObjectSet::Copies(_)
@@ -350,6 +392,17 @@ impl Effects {
             | ObjectSet::FromHistory { .. }
             | ObjectSet::FromHistoryDestinations { .. }
             | ObjectSet::SacrificedAsEntered(_)
+            | ObjectSet::Blighted(_)
+            | ObjectSet::ClashWinningCard
+            | ObjectSet::CounterRecipients(_)
+            | ObjectSet::EntryPhysicalContacts { .. }
+            | ObjectSet::EventDepartureAuras { .. }
+            | ObjectSet::EventGroupDeparture
+            | ObjectSet::ExileUntilMatches(_)
+            | ObjectSet::FightParticipants(_)
+            | ObjectSet::OracleCopies(_)
+            | ObjectSet::OutsideGiftedCard
+            | ObjectSet::PhysicalContacts { .. }
             | ObjectSet::DamageSources(_) => false,
             ObjectSet::EventGroup
             | ObjectSet::Damage(_)
@@ -423,6 +476,7 @@ impl Effects {
                 | CostPart::TapSymbol
                 | CostPart::Life(_)
                 | CostPart::Energy(_)
+                | CostPart::SpendPrintedResource { .. }
                 | CostPart::Sacrifice { .. }
                 | CostPart::Discard { .. } => {}
             }

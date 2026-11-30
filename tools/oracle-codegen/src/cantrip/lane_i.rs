@@ -206,6 +206,8 @@ fn walks_whole(instruction: &Instruction) -> bool {
         | Instruction::RepeatableWithLimit { body, .. }
         | Instruction::Optional { body, .. }
         | Instruction::ForEachPlayer { body, .. }
+        | Instruction::ForEachPlayerInTurnOrder { body, .. }
+        | Instruction::ForEachPlayerInChosenOrder { body, .. }
         | Instruction::ForEachObject { body, .. } => all(body),
         Instruction::If {
             then, otherwise, ..
@@ -1214,7 +1216,7 @@ impl Compiler {
         let players = planned::planned_read(read, "Vec::<PlayerId>::new()", each.players);
         writeln!(out, "let mut players_{id}: Vec<PlayerId> = {players};").unwrap();
         // Opponents come in seat order; the walk goes in turn order (CR 101.4).
-        if players.contains(".opponents(") {
+        if each.starting_with.is_none() && players.contains(".opponents(") {
             writeln!(out, "{{ let order: Vec<PlayerId> = g.state().apnap().collect(); players_{id}.sort_by_key(|p| order.iter().position(|o| o == p)); }}").unwrap();
         }
         let walking = (self.notes.walking).replace((each.binding.0, format!("players_{id}")));
@@ -1237,7 +1239,7 @@ impl Compiler {
         self.note_own(&each.body);
         if let Some(first) = each.starting_with {
             let first = self.fetch(self.player(first)?);
-            writeln!(out, "let first_{id} = {first}; if let Some(at) = players_{id}.iter().position(|&p| Some(p) == first_{id}) {{ players_{id}.rotate_left(at); }}").unwrap();
+            writeln!(out, "{{ let first = {first}; let mut order: Vec<PlayerId> = g.state().apnap().collect(); if let Some(at) = order.iter().position(|&p| Some(p) == first) {{ order.rotate_left(at); }} players_{id}.sort_by_key(|p| order.iter().position(|o| o == p)); }}").unwrap();
         }
         if let (true, Ok(direction)) = (
             each.in_chosen_direction,
@@ -4352,6 +4354,7 @@ pub(super) fn plain_play(op: &Operation) -> Option<Operation> {
         may_look: false,
         then: None,
         face_down: None,
+        cast_filter: None,
     } = &**terms
     else {
         return None;

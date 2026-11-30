@@ -2841,6 +2841,7 @@ impl Compiler {
         const FEATURE: &str = "engine: no protection from this quality";
         let text = |what: &str| quoted(&format!("Protection from {what}"));
         match protection {
+            Protection::EachNotedCreatureType => return Err(gap("protection from each noted creature type")),
             Protection::Objects {
                 kind: ObjectKind::Any,
                 filter: ObjectFilter::Color(c),
@@ -2970,6 +2971,7 @@ impl Compiler {
             Ok(codes.join(", "))
         };
         Ok(match value {
+            ManaUse::ActivateMatchingAbility(_) => return Err(gap("mana restricted to matching activated abilities")),
             // The engine knows one union, and fails the build on any other.
             ManaUse::Either(uses) => {
                 let codes = many(self, uses)?;

@@ -97,6 +97,18 @@ pub(super) fn makes_chosen_color(body: &Program) -> bool {
     )
 }
 
+/// Two unrestricted word choices whose first and second values are distinct.
+pub(super) fn ordered_word_pair(kind: ValueKind, terms: &ChoiceTerms) -> bool {
+    matches!(kind, ValueKind::ColorWord | ValueKind::BasicLandType)
+        && matches!(terms.count, ChoiceCount::Exactly(Expr::Constant(2)))
+        && terms.ordered
+        && terms.options.is_empty()
+        && terms.except.is_empty()
+        && !terms.secret
+        && !terms.unchosen
+        && !terms.random
+}
+
 /// The kind `card` chooses two of as it enters, if the engine can keep them.
 pub(super) fn enters_two(card: &Card) -> Option<ValueKind> {
     card.abilities.iter().find_map(|ability| {
@@ -119,7 +131,7 @@ pub(super) fn enters_two(card: &Card) -> Option<ValueKind> {
                             ..
                         },
                     ..
-                } if terms.ordinary_count() == Some(2) => Some(*kind),
+                } if terms.ordinary_count() == Some(2) || ordered_word_pair(*kind, terms) => Some(*kind),
                 _ => None,
             })
     })

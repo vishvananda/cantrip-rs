@@ -1,7 +1,10 @@
 # Oracle IR to Cantrip
 
-Standalone tooling over published `oracle-ir` 0.3.0 and `oracle-ir-contract` 0.3.0,
-schema 192. This crate is excluded from the engine workspace. Normal builds do
+Standalone tooling over published `oracle-ir` 0.8.0 and `oracle-ir-contract` 0.8.0,
+schema 230. The matching reference is the [Oracle Grammar 0.9.0 face release](https://github.com/vishvananda/oracle-grammar/releases/tag/faces-oracle-20261126100203-s230-g0.9.0-r1).
+Its manifest SHA-256 is
+`21bdde31da4394ce45e5f02a56ce597c8c8dfddb7ae69d2d8ee9b9162605299d`.
+This crate is excluded from the engine workspace. Normal builds do
 not depend on MTGish, its grammar, or the block editor.
 
 ```sh
@@ -29,7 +32,7 @@ JSONL records use this envelope (every field required):
 ```json
 {
   "format_version": 1,
-  "card": {"schema_version": 192, "layout": "Card", "data": [], "faces": []},
+  "card": {"schema_version": 230, "layout": "Card", "data": [], "faces": []},
   "context": {"primary_face": "Card name", "hand_modifier": 0, "life_modifier": 0},
   "identity": {"layout": "Card", "names": ["Card name"], "source_sha256": "producer hash"},
   "diagnostics": []
@@ -75,9 +78,8 @@ Refresh it explicitly with the producer snapshot rather than reading another che
 The original generator is MIT licensed; see the retained LICENSE. Python tools
 and lane docs moved without campaign databases, credentials or build caches.
 
-Current engine API refresh (2026-11-17): the tool branch is based on upstream
-`5441ecd742c2e40e908d0347f56afa520005a89b`, and consumes schema 192 from
-Grammar 0.3.4 through its published model/contract. Printed basic-land mana
+Engine API baseline (2026-11-17) is upstream
+`5441ecd742c2e40e908d0347f56afa520005a89b`. Printed basic-land mana
 activations are classified by the owned contract so Cantrip does not add a second
 intrinsic activation. An effect-only pending discard can use the live
 `Query::effect_controller`; this does not imply frozen discard attribution is
@@ -89,10 +91,13 @@ For an actual native API check, after building the CLI:
 python3 tools/oracle-codegen/check_native.py --cantrip .
 ```
 
-This type-checks eleven producer-neutral schema-192 examples against the native
-API and mechanics in a temporary crate, with a reusable dependency cache. It
+This type-checks producer-neutral schema-230 examples against the native API
+and mechanics in a temporary crate, with a reusable dependency cache. It
 does not build the engine, card registry or clients. CI runs this check alongside
-the 80 standalone generator tests and the separate pinned Source integration.
+the standalone generator tests and the separate pinned Source integration.
+The 0.9.0 upgrade also validated and generated lane rows for all 34,023 records
+in the native release population. Builder's Bane and Volcanic Eruption use the
+recorded destruction arrivals to count permanents that reached a graveyard.
 Linked token references use the creating ability and its acquisition; historical
 deaths project only their first surviving destinations. Entry-sacrifice counts
 read historical rows. Explicit acting-player scopes preserve the original
