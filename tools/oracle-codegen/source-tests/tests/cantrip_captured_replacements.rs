@@ -34,21 +34,19 @@ fn lamp_captures_x_at_creation_and_passes_it_to_the_waiting_callbacks() {
 }
 
 fn replacement_profiles(card: &Card) -> (String, String) {
-    cantrip::planned::with_additional_features(&["captured-replacement-values"], || {
-        validate::card(card).unwrap();
-        let legacy = cantrip::planned::without_features(&["replacement-rule-payload"], || cantrip::module(card)).unwrap();
-        let current = cantrip::planned::with_additional_features(&["replacement-rule-payload"], || cantrip::module(card)).unwrap();
-        for code in [&legacy, &current] {
-            syn::parse_file(code).unwrap();
-            assert!(!code.contains("planned!"), "{code}");
-        }
-        assert!(legacy.contains("EffectKind::CapturedReplacementRule"), "{legacy}");
-        assert!(legacy.contains("i64::from(created_x)"), "{legacy}");
-        assert!(current.contains("EffectKind::ReplacementRule"), "{current}");
-        assert!(current.contains("value: created_x, player: None"), "{current}");
-        assert!(current.contains("i64::from(q.replacement_value())"), "{current}");
-        (legacy, current)
-    })
+    validate::card(card).unwrap();
+    let legacy = cantrip::planned::without_features(&["replacement-rule-payload"], || cantrip::module(card)).unwrap();
+    let current = cantrip::module(card).unwrap();
+    for code in [&legacy, &current] {
+        syn::parse_file(code).unwrap();
+        assert!(!code.contains("planned!"), "{code}");
+    }
+    assert!(legacy.contains("EffectKind::CapturedReplacementRule"), "{legacy}");
+    assert!(legacy.contains("i64::from(created_x)"), "{legacy}");
+    assert!(current.contains("EffectKind::ReplacementRule"), "{current}");
+    assert!(current.contains("value: created_x, player: None"), "{current}");
+    assert!(current.contains("i64::from(q.replacement_value())"), "{current}");
+    (legacy, current)
 }
 
 #[test]
