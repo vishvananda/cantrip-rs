@@ -29,7 +29,7 @@ const CARDS: &[(&str, &str, bool)] = &[
     ("Scrap Welder", "a cost's filter reading the X announced", false),
     ("Kozilek, the Great Distortion", "a cost's filter reading the X announced", false),
     // The replacement an X ability made, applied later.
-    ("Aladdin's Lamp", "the X of the ability that made a replacement effect", false),
+    ("Aladdin's Lamp", "q.replacement_value()", true),
     // "When it becomes monstrous, ... up to X": the event keeps no X.
     ("Death Kiss", "the-x-of-the-monstrosity-a-becomes-monstrous-trigger-reads", false),
     ("Vitality Hunter", "the-x-of-the-monstrosity-a-becomes-monstrous-trigger-reads", false),

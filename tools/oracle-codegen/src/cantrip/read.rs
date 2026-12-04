@@ -2450,6 +2450,23 @@ impl Compiler {
                     this_turn,
                 }, c)?
             }
+            // "A nonland card discarded this way" reads the discard event's
+            // visibility. A replacement can leave the card undefined (CR 701.9c).
+            ObjectFilter::AllOf(items)
+                if self.reader != Reader::Layer && items.len() == 2
+                    && items.iter().any(|part| matches!(part, ObjectFilter::HasDefinedCharacteristics))
+                    && items.iter().any(|part| matches!(part, ObjectFilter::CardType(_) | ObjectFilter::Not(_))) =>
+            {
+                let property = items.iter().find(|part| !matches!(part, ObjectFilter::HasDefinedCharacteristics)).unwrap();
+                match property {
+                    ObjectFilter::CardType(card_type) =>
+                        format!("cantrip_mechanics::hand::discarded_chars(q, {id}).is_some_and(|discarded| discarded.is(CardType::{card_type:?}))"),
+                    ObjectFilter::Not(inner) if matches!(inner.as_ref(),
+                        ObjectFilter::CardType(crate::mtg_types::CardType::Land)) =>
+                        format!("cantrip_mechanics::hand::discarded_nonland_card(q, {id})"),
+                    _ => combine(items, " && ", "true")?,
+                }
+            }
             ObjectFilter::AllOf(items) => combine(items, " && ", "true")?,
             ObjectFilter::AnyOf(items) => combine(items, " || ", "false")?,
             // "The other piles" (Bend or Break): in a pile of a row that was not

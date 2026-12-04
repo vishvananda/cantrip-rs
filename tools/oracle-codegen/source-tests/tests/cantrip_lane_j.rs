@@ -41,7 +41,7 @@ const CARDS: &[(&str, &str)] = &[
     ),
     (
         "Semester's End",
-        "EffectKind::Replacement { card: item.ability.card, index: 1, to: Target::None, into: Target::None }",
+        "EffectKind::Replacement { card: item.ability.card, index: 1, to: Target::None, into: Target::None, value: 0 }",
     ),
     (
         "Psychic Vortex",

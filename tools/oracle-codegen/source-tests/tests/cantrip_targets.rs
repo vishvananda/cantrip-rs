@@ -59,6 +59,7 @@ const CARDS: &[(&str, &str)] = &[
     ("Wood Elemental", "entering.chosen_number = Some(done_permanent_count_sacrificed_"),
     // Each opponent discards at once, and what they discarded is read by whose.
     ("Kroxa, Titan of Death's Hunger", "discard_together("),
+    ("Kroxa, Titan of Death's Hunger", "hand::discarded_nonland_card("),
     // A spell that deals damage once dealt damage that way to what it dealt it to.
     ("Ghired's Belligerence", "permanents_dealt_damage_by(q.history(), asker.source, 0)"),
     // An ability's `by` is its source.
