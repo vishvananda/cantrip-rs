@@ -27,6 +27,7 @@ public sealed class CardActions
             PriorityPromptMessage priority => priority.Options,
             PayCostsPromptMessage pay => pay.Options,
             UnlessPaysPromptMessage unless => unless.Options,
+            ActivateManaAbilityPromptMessage activate => activate.Options,
             _ => null,
         };
 
@@ -194,7 +195,12 @@ public sealed class CardActions
 
         if (option.Kind == ActionKindView.AssignMana)
         {
-            return option.Description.Length > 0 ? option.Description : option.PaySnow ? "Pay {S} with snow mana" : "Spend this pool mana";
+            // Pool mana spent as its own type says so, beside a row spending it as though it were another (CR 609.4b), which the
+            // server describes: "Spend {W} as white mana", "Spend {W} as though it were red mana".
+            return option.Description.Length > 0 ? option.Description
+                : option.PaySnow ? "Pay {S} with snow mana"
+                : option.Produces is [ManaTypeView type] ? $"Spend {{{Symbol(type)}}} as {type.ToString().ToLowerInvariant()} mana"
+                : "Spend this pool mana";
         }
 
         string name = option.GrantedBy.Length > 0 ? option.GrantedBy : client.Object(option.Source)?.Name ?? "this";
@@ -690,6 +696,7 @@ public sealed class CardActions
         ManaSpendFilterView.NoncreatureSpells => "noncreature spells",
         ManaSpendFilterView.ManaValueSpells => $"spells with mana value {manaValue} or greater",
         ManaSpendFilterView.ManaValueOrXSpells => $"spells with mana value {manaValue} or greater or with {{X}} in their mana costs",
+        ManaSpendFilterView.CreatureManaValueOrXSpells => $"creature spells with mana value {manaValue} or greater or with {{X}} in their mana costs",
         ManaSpendFilterView.SubtypeSpells or ManaSpendFilterView.SubtypeCreatureSpells when subtypes is not { Count: > 0 } =>
             "spells of a chosen type, and no type was chosen",
         ManaSpendFilterView.SubtypeSpellsOrAbilities when subtypes is not { Count: > 0 } =>
@@ -701,6 +708,14 @@ public sealed class CardActions
         ManaSpendFilterView.SubtypeSpellsOrAbilities => $"{Subtypes(subtypes)} spells and abilities of {Subtypes(subtypes)} sources",
         ManaSpendFilterView.SubtypeSpellsOrAbilitiesOfPermanents => $"{Subtypes(subtypes)} spells and abilities of {Subtypes(subtypes)} permanents",
         ManaSpendFilterView.SubtypeSpellsOrEquipAbilities => $"{Subtypes(subtypes)} spells and equip abilities",
+        ManaSpendFilterView.SubtypeSpellsOrUnlockingDoors => $"{Subtypes(subtypes)} spells and unlocking doors",
+        ManaSpendFilterView.EnchantmentSpells => "enchantment spells",
+        ManaSpendFilterView.UnlockingDoors => "unlocking doors",
+        ManaSpendFilterView.TurningFaceUp => "turning permanents face up",
+        ManaSpendFilterView.TurningCreaturesFaceUp => "turning creatures face up",
+        ManaSpendFilterView.EnchantmentSpellsOrUnlockingDoorsOrTurningFaceUp => "enchantment spells, unlocking doors and turning permanents face up",
+        ManaSpendFilterView.FaceDownSpells => "face-down spells",
+        ManaSpendFilterView.FaceDownSpellsOrTurningCreaturesFaceUp => "face-down spells and turning creatures face up",
         ManaSpendFilterView.SubtypeCreatureSpellsOrAbilities =>
             $"{Subtypes(subtypes)} creature spells and abilities of {Subtypes(subtypes)} creature sources",
         ManaSpendFilterView.CreatureSpells => "creature spells",

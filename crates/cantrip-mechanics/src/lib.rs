@@ -41,6 +41,7 @@ pub mod history;
 pub mod library;
 pub mod impending;
 pub mod firebending;
+pub mod flash_cost;
 pub mod flashback;
 pub mod harmonize;
 pub mod flurry;
@@ -54,10 +55,12 @@ pub mod harness;
 pub mod hexproof_from;
 pub mod job_select;
 pub mod hideaway_play;
+pub mod play_during_resolution;
 pub mod cleave;
 pub mod clockwork;
 pub mod craft;
 pub mod crew;
+pub mod collect_evidence;
 pub mod coven;
 pub mod devoid;
 pub mod double;
@@ -71,12 +74,14 @@ pub mod endure;
 pub mod enduring;
 pub mod enlist;
 pub mod escalate;
+pub mod fabricate;
 pub mod fading;
 pub mod ferocious;
 pub mod fight;
 pub mod escape;
 pub mod eternalize;
 pub mod exert;
+pub mod expend;
 pub mod exchange;
 pub mod evoke;
 pub mod for_mirrodin;
@@ -115,6 +120,7 @@ pub mod outlaw;
 pub mod outside;
 pub mod persist;
 pub mod riot;
+pub mod rooms;
 pub mod undaunted;
 pub mod unleash;
 pub mod embalm;
@@ -169,6 +175,7 @@ pub mod weaken_attackers;
 pub mod web_slinging;
 pub mod targets;
 pub mod text_change;
+pub mod the_ring;
 pub mod tokens;
 pub mod training;
 pub mod modified;
@@ -211,11 +218,24 @@ pub fn creature_types_among_non_borg(q: &dyn Query, source: ObjectId, player: Pl
 /// controls, attacking or not, added up. Negative powers subtract from the total (CR 107.1b), so it can be below zero.
 /// Ghalta, Primal Hunger reduces its cost by it; `creatures_have_total_power_at_least` compares it.
 pub fn total_power_of_creatures_you_control(q: &dyn Query, player: PlayerId) -> i64 {
+    total_of_creatures_you_control(q, player, |c| c.power)
+}
+
+/// "The total toughness of creatures you control" (CR 208.1, 613.4): the current, modified toughness of every creature `player`
+/// controls, attacking or not, added up. Negative toughness subtracts from the total (CR 107.1b), so it can be below zero.
+/// Orysa, Tide Choreographer and The Pride of Hull Clade reduce their cost by it.
+pub fn total_toughness_of_creatures_you_control(q: &dyn Query, player: PlayerId) -> i64 {
+    total_of_creatures_you_control(q, player, |c| c.toughness)
+}
+
+/// One characteristic of every creature `player` controls, added up: the body of `total_power_of_creatures_you_control` and
+/// `total_toughness_of_creatures_you_control`.
+fn total_of_creatures_you_control(q: &dyn Query, player: PlayerId, stat: fn(&Chars) -> Option<i32>) -> i64 {
     q.permanents_of(player)
         .into_iter()
         .map(|id| q.chars(id))
         .filter(|c| c.is(CardType::Creature))
-        .map(|c| i64::from(c.power.unwrap_or(0)))
+        .map(|c| i64::from(stat(&c).unwrap_or(0)))
         .sum()
 }
 
@@ -304,9 +324,10 @@ pub fn each_discards_cards(g: &mut dyn Game, players: &[PlayerId], source: Objec
 
 /// "[Each of `players`] discards two cards unless they discard [a quality of card]" (CR 608.2d, 701.9, 101.4): in the order
 /// given (turn order from the active player, `apnap()`), each player still in the game chooses; then every chosen card is
-/// discarded together, and the cards discarded are returned. With a card of the quality in hand a player chooses between
-/// discarding one such card and discarding two cards of any kind (the card's `labels` 0 and 1 name the two answers, in that
-/// order); a card of the quality may be one of the two. With none in hand nothing is offered but the two cards.
+/// discarded together, and the cards discarded are returned. A player with a card in hand chooses between discarding one card
+/// of the quality and discarding two cards of any kind (the card's `labels` 0 and 1 name the two answers, in that order); a
+/// card of the quality may be one of the two. The choice is offered with no card of the quality in hand too, since offering
+/// it only with one would tell the other seats it is there (CR 400.2): choosing the one card then discards the two.
 ///
 /// The one card pays the "unless", a cost that specifies a characteristic of it (CR 118.12a): no replacement that would put
 /// it into a hidden zone unrevealed is offered (CR 701.9c, `Game::discard_paying`). The two cards specify none. Steamcore
@@ -324,9 +345,11 @@ pub fn discard_two_unless_discarding(
         }
         let hand = g.state().zone(Zone::hand(player)).to_vec();
         let qualifying: Vec<ObjectId> = hand.iter().copied().filter(|&c| qualifies(&g.chars(c))).collect();
-        if !qualifying.is_empty() {
+        // Asked of any hand with a card, so as not to tell the other seats whether it holds one of the quality (CR 400.2): with
+        // none, the one card is not there to discard and the two are.
+        if !hand.is_empty() {
             let card = g.obj(source).card;
-            if choose::one_of(g, player, source, vec![Label::Card(card, 0), Label::Card(card, 1)])? == 0 {
+            if choose::one_of(g, player, source, vec![Label::Card(card, 0), Label::Card(card, 1)])? == 0 && !qualifying.is_empty() {
                 let one = choose::cards_from(g, player, source, Purpose::Discard, hand, qualifying, 1, false)?;
                 paying.extend_from_slice(&one);
                 chosen.extend(one);
@@ -382,7 +405,7 @@ pub fn sacrifice_chosen(
     g: &mut dyn Game,
     player: PlayerId,
     source: ObjectId,
-    count: u8,
+    count: u32,
     kind: fn(&Chars) -> bool,
 ) -> Result<LeftBattlefield, Suspend> {
     let eligible: Vec<ObjectId> = g.permanents_of(player).into_iter().filter(|&id| kind(&g.chars(id))).collect();
@@ -399,7 +422,7 @@ pub fn each_opponent_sacrifices(
     g: &mut dyn Game,
     controller: PlayerId,
     source: ObjectId,
-    count: u8,
+    count: u32,
     kind: fn(&dyn Query, ObjectId) -> bool,
 ) -> Result<(), Suspend> {
     each_opponent_sacrifices_choices(g, controller, source, count, kind).map(|_| ())
@@ -413,35 +436,25 @@ pub fn each_opponent_sacrifices_choices(
     g: &mut dyn Game,
     controller: PlayerId,
     source: ObjectId,
-    count: u8,
+    count: u32,
     kind: fn(&dyn Query, ObjectId) -> bool,
 ) -> Result<Vec<(PlayerId, ObjectId)>, Suspend> {
     let players: Vec<PlayerId> = g.state().apnap().filter(|&p| p != controller).collect();
-    sacrifice_together(g, &players, source, u32::from(count), kind)
+    sacrifice_together(g, &players, source, count, kind)
 }
 
 /// "Each player sacrifices `count` [kind] of their choice" (CR 701.21a, 101.4): as `each_opponent_sacrifices` but for every
 /// player, the controller included, in turn order from the active player. Returns who chose what (the old objects), so that
-/// "if you sacrificed a creature this way" can look at it. Garruk, Veiled Butcher's -2 and Innocent Blood print it.
+/// "if you sacrificed a creature this way" can look at it. Garruk, Veiled Butcher's -2 and Innocent Blood print it, and
+/// Meathook Massacre II's "each player sacrifices X creatures of their choice" (CR 107.3), X what it was cast with.
 pub fn each_player_sacrifices(
     g: &mut dyn Game,
     source: ObjectId,
-    count: u8,
-    kind: fn(&dyn Query, ObjectId) -> bool,
-) -> Result<Vec<(PlayerId, ObjectId)>, Suspend> {
-    each_player_sacrifices_x(g, source, u32::from(count), kind)
-}
-
-/// `each_player_sacrifices` for a count worked out as the effect resolves, as wide as X (CR 107.3): Meathook Massacre II's
-/// "each player sacrifices X creatures of their choice", X what it was cast with.
-pub fn each_player_sacrifices_x(
-    g: &mut dyn Game,
-    source: ObjectId,
-    x: u32,
+    count: u32,
     kind: fn(&dyn Query, ObjectId) -> bool,
 ) -> Result<Vec<(PlayerId, ObjectId)>, Suspend> {
     let players: Vec<PlayerId> = g.state().apnap().collect();
-    sacrifice_together(g, &players, source, x, kind)
+    sacrifice_together(g, &players, source, count, kind)
 }
 
 /// "Each opponent chooses [one permanent of each of `kinds`] from among the [`among`] permanents they control, then
@@ -514,8 +527,8 @@ fn sacrifice_together(
 /// quality of the group, such as the greatest mana value among them), chosen by that player when there is a choice and all
 /// of them taken when there are no more than `count`. `sacrifice_chosen` filters by kind; Break Under Pressure's "with the
 /// greatest mana value among creatures and planeswalkers they control" cannot be a kind.
-pub fn sacrifice_one_of(g: &mut dyn Game, player: PlayerId, source: ObjectId, count: u8, eligible: Vec<ObjectId>) -> Result<LeftBattlefield, Suspend> {
-    let chosen = chosen_to_sacrifice(g, player, source, u32::from(count), eligible)?;
+pub fn sacrifice_one_of(g: &mut dyn Game, player: PlayerId, source: ObjectId, count: u32, eligible: Vec<ObjectId>) -> Result<LeftBattlefield, Suspend> {
+    let chosen = chosen_to_sacrifice(g, player, source, count, eligible)?;
     Ok(g.sacrifice(player, &chosen))
 }
 
@@ -530,24 +543,49 @@ fn chosen_to_sacrifice(g: &mut dyn Game, player: PlayerId, source: ObjectId, cou
     choose::cards(g, player, source, Purpose::Sacrifice, eligible, count, false)
 }
 
+/// What `player` will sacrifice for "sacrifices half the [kind] they control of their choice, rounded up (or down)" (CR 107.1a, 701.21a):
+/// half of `counted`, all they control of the kind, those they can't be made to sacrifice counted among them, chosen from those they
+/// can (`chosen_to_sacrifice`) - all of those when there are not that many (CR 101.2). Nothing is sacrificed yet, so that several players'
+/// choices, or a later step, can be done together (CR 101.4). Pox Plague ("permanents ... round down"), Zodiark, Umbral God (non-God
+/// creatures, rounded down) and Rush of Dread (creatures, rounded up) print it.
+pub fn half_chosen_to_sacrifice(g: &mut dyn Game, player: PlayerId, source: ObjectId, counted: Vec<ObjectId>, round_up: bool) -> Result<Vec<ObjectId>, Suspend> {
+    let half = (counted.len() + usize::from(round_up)) / 2;
+    chosen_to_sacrifice(g, player, source, half as u32, counted)
+}
+
 /// "An untapped creature you control" as the permanents a cost taps (CR 118.3): `TAP_AN_UNTAPPED_CREATURE` taps one, Group Project's
 /// flashback (`tap_untapped(3, ..)`) three. A creature that came under your control this turn counts (CR 302.6 limits only {T}).
 pub fn untapped_creature_you_control(q: &dyn Query, asker: &Asker, id: ObjectId) -> bool {
-    q.controller(id) == asker.controller && !q.obj(id).tapped && q.chars(id).is(CardType::Creature)
+    untapped_you_control::<{ card_types(&[CardType::Creature]) }>(q, asker, id)
 }
 
 /// "An untapped artifact you control" as the permanents a cost taps (CR 118.3): Urza, Lord High Artificer's mana ability taps
 /// one, Tenured Tethermage's two, Secluded Starforge's X (`tap_x_untapped`). An artifact creature that came under your control
 /// this turn counts (CR 302.6 limits only {T}).
 pub fn untapped_artifact_you_control(q: &dyn Query, asker: &Asker, id: ObjectId) -> bool {
-    q.controller(id) == asker.controller && !q.obj(id).tapped && q.chars(id).is(CardType::Artifact)
+    untapped_you_control::<{ card_types(&[CardType::Artifact]) }>(q, asker, id)
+}
+
+/// The card types a `untapped_you_control` filter reads, as a bitset: `card_types(&[CardType::Artifact, CardType::Creature])`.
+pub const fn card_types(types: &[CardType]) -> u16 {
+    TypeSet::of(types).0
+}
+
+/// "Tap [N] untapped artifacts, creatures, and/or lands you control" as the permanents a cost taps (CR 602.2b, 118.3): any untapped
+/// permanent of the asker's controller with at least one of the card types `TYPES` (`card_types`), the source itself and one that came
+/// under their control this turn included (CR 302.6 limits only a creature's own {T} ability, and this taps permanents as a cost). A
+/// permanent with several of the types is one choice, tapped once. Worf, Honor-Bound Warrior, Adaptive Gemguard and Warden of the Inner
+/// Sky (artifacts and/or creatures), Fear of Exposure (creatures and/or lands) and Guardian of the Great Door
+/// (artifacts, creatures and/or lands) print it.
+pub fn untapped_you_control<const TYPES: u16>(q: &dyn Query, asker: &Asker, id: ObjectId) -> bool {
+    q.controller(id) == asker.controller && !q.obj(id).tapped && q.chars(id).types.0 & TYPES != 0
 }
 
 /// "Tap three untapped [creature type]s you control" as the permanents a cost taps (CR 602.2b, 118.3): any untapped permanent of its
 /// controller's with the creature type `SUBTYPE` (`lands::sub`) as the layers made it, a changeling included, the source itself among them
 /// if it has the type, and one that came under their control this turn too (CR 302.6 limits only a creature's own {T} ability). The type
 /// is read through the words of the text of the object that asks (CR 612.2). High Perfect Morcant and Lathril, Blade of the Elves (Elves),
-/// Q, Your Illustrious Host (Faeries) and Villainous Syndication (Villains) print it.
+/// Q, Your Illustrious Host (Faeries), Villainous Syndication (Villains) and Boiling Rock Rioter (an Ally) print it.
 pub fn untapped_subtype_you_control<const SUBTYPE: u16>(q: &dyn Query, asker: &Asker, id: ObjectId) -> bool {
     q.controller(id) == asker.controller && !q.obj(id).tapped && q.chars(id).has_subtype(lands::word(q, asker.source, SUBTYPE))
 }
@@ -569,6 +607,25 @@ pub fn spell_mastery(q: &dyn Query, player: PlayerId) -> bool {
 /// Troopers and Klaw, Sonic Subjugator ask it against a limit.
 pub fn creature_cards_in_graveyard(q: &dyn Query, player: PlayerId) -> usize {
     q.state().zone(Zone::graveyard(player)).iter().filter(|&&card| q.chars(card).is(CardType::Creature)).count()
+}
+
+/// How many noncreature, nonland cards are in `player`'s graveyard (CR 404.1, 205.2): cards only, never tokens, counted as it is
+/// asked, the types a card has there, so an artifact creature or a land creature does not count and a Kindred noncreature card does.
+/// Serpent of the Pass and Ravenous Cosmozoan reduce their cost by it and Summon: Esper Ramuh deals that much damage.
+pub fn noncreature_nonland_cards_in_graveyard(q: &dyn Query, player: PlayerId) -> usize {
+    q.state().zone(Zone::graveyard(player)).iter().filter(|&&card| !q.chars(card).is(CardType::Creature) && !q.chars(card).is(CardType::Land)).count()
+}
+
+/// How many cards in `player`'s graveyard are instant cards, sorcery cards, and/or have an Adventure (CR 715.1, 404.1): each counted
+/// once however many of those it is, as it is asked. A card that has an Adventure counts whether or not it was ever cast as one, and
+/// a card the graveyard holds counts as the card it is there, so a creature card with an Adventure is not an instant or a sorcery but
+/// has one (the Hearth Elemental ruling). Hearth Elemental reduces its cost by it and Frantic Firebolt adds it to its damage.
+pub fn instant_sorcery_or_adventure_cards_in_graveyard(q: &dyn Query, player: PlayerId) -> usize {
+    q.state()
+        .zone(Zone::graveyard(player))
+        .iter()
+        .filter(|&&id| library::instant_or_sorcery_card(q, id) || library::card_has_an_adventure(q, id))
+        .count()
 }
 
 /// How many cards of `subtype` are in `player`'s graveyard (CR 205.3d, 404.1): cards only, never tokens, and any card type, a
@@ -835,10 +892,11 @@ pub fn exile_target_until_leaves_effect(g: &mut dyn Game, item: &StackItem) -> R
     Ok(())
 }
 
-/// "Exile up to one target nonland permanent an opponent controls until this enchantment leaves the battlefield. You gain 2
-/// life." (CR 610.3): the life is gained whether or not a target was chosen. A target that was chosen and is illegal as the
-/// ability resolves makes the whole ability not resolve, the life included (CR 608.2b, the rulings): the core never runs this.
-fn exile_target_until_leaves_and_you_gain_2_life(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
+/// "Exile <target> until this enchantment leaves the battlefield. You gain 2 life." (CR 610.3), whatever the slot 0 target
+/// is: the life is gained whether or not a target was chosen (an "up to one" slot). A target that was chosen and is illegal as
+/// the ability resolves makes the whole ability not resolve, the life included (CR 608.2b, the rulings): the core never runs
+/// this. Liminal Hold, Prayer of Binding and Makeshift Binding print it.
+pub fn exile_target_until_leaves_and_you_gain_2_life(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
     exile_target_until_leaves(g, item, 0);
     effects::gain_life(g, item, 2)
 }
@@ -858,7 +916,7 @@ pub const ENTERS_EXILE_UP_TO_ONE_NONLAND_PERMANENT_AN_OPPONENT_CONTROLS_UNTIL_LE
 pub fn airbend(g: &mut dyn Game, item: &StackItem) {
     let targets: Vec<ObjectId> =
         (0..item.target_count as usize).filter(|&slot| g.target_legal(item, slot)).filter_map(|slot| g.state().target(item, slot).object()).collect();
-    airbend_all(g, &targets);
+    airbend_all(g, item.controller, &targets);
 }
 
 /// The resolution of "airbend [target(s)]" as an ability's or spell's effect (`airbend`): Aang, Swift Savior, Airbender Ascension,
@@ -868,16 +926,21 @@ pub fn airbend_targets(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend
     Ok(())
 }
 
-/// Airbend (CR 701.65a) these objects, targeted or not: they are exiled together, and each card exiled this way may be cast
+/// `player` airbends (CR 701.65a) these objects, targeted or not: they are exiled together, and each card exiled this way may be cast
 /// by its owner for {2} rather than its mana cost for as long as it stays exiled. A token or a copy is exiled and gone: only
 /// a card can be cast again. Avatar's Wrath ("airbend all other creatures") and Monk Gyatso ("you may airbend that
 /// creature") airbend what they name without targeting it; `airbend` is the targeted form.
-pub fn airbend_all(g: &mut dyn Game, objects: &[ObjectId]) {
-    for exiled in g.exile_all(objects) {
-        let obj = *g.obj(exiled);
+pub fn airbend_all(g: &mut dyn Game, player: PlayerId, objects: &[ObjectId]) {
+    let exiled = g.exile_all(objects);
+    for &object in &exiled {
+        let obj = *g.obj(object);
         if obj.zone.is(ZoneKind::Exile) && !obj.token && !obj.card_copy {
-            g.allow_play(exiled, obj.owner, PlayGrant { instead: Some(mana("{2}")), ..PlayGrant::CAST });
+            g.allow_play(object, obj.owner, PlayGrant { instead: Some(mana("{2}")), ..PlayGrant::CAST });
         }
+    }
+    // The player has airbent when they exile one or more objects as the instruction (CR 701.65b).
+    if !exiled.is_empty() {
+        g.bent(player, Bending::Air);
     }
 }
 
@@ -915,8 +978,8 @@ pub fn attacking_creatures(q: &dyn Query) -> usize {
 }
 
 /// "The number of [subtype]s [player] controls" (CR 205.3, 109.4): every permanent of that subtype they control, read through
-/// the layers, so a changeling counts for each creature type. Beorn the Fierce's Bears, The Notary Hobbits' Halflings and Gloom Ripper's Elves
-/// are such counts.
+/// the layers, so a changeling counts for each creature type. Beorn the Fierce's Bears, The Notary Hobbits' Halflings, Gloom Ripper's Elves
+/// and Desert's Due's Deserts are such counts.
 pub fn permanents_with_subtype_you_control(q: &dyn Query, player: PlayerId, subtype: Subtype) -> usize {
     q.permanents_of(player).into_iter().filter(|&id| q.chars(id).has_subtype(subtype)).count()
 }
@@ -1033,6 +1096,7 @@ pub fn choose_one_or_more_colors(g: &mut dyn Game, player: PlayerId, source: Obj
             affordable: Vec::new(),
             additional_cost: false,
             repeat: false,
+            pawprints: Vec::new(),
         },
     )? else {
         unreachable!("the core answers a choice of modes with modes")
@@ -1043,7 +1107,7 @@ pub fn choose_one_or_more_colors(g: &mut dyn Game, player: PlayerId, source: Obj
 /// "`count` mana in any combination of [colors]" (CR 106.1b): a color for each mana, among `choices`, repeats allowed,
 /// asked of `player` in one question. Manamorphose, Orcish Lumberjack, Relic of Sauron, Sunken Ruins, Vivi Ornitier,
 /// Coalition Relic, Wizard's Rockets, Desolation of Smaug and Sarkhan, Fireblood ask it.
-pub fn choose_colors(g: &mut dyn Game, player: PlayerId, source: ObjectId, choices: ColorSet, count: u8) -> Result<Vec<Color>, Suspend> {
+pub fn choose_colors(g: &mut dyn Game, player: PlayerId, source: ObjectId, choices: ColorSet, count: u32) -> Result<Vec<Color>, Suspend> {
     // The core holds the answer to the question: `count` colors, each among `choices` (`validate`).
     let Answer::Colors(colors) = g.ask(player, RequestKind::ChooseColors { source, choices, count, purpose: ColorUse::AddMana })? else {
         unreachable!("the core answers a color choice with colors")
@@ -1055,7 +1119,7 @@ pub fn choose_colors(g: &mut dyn Game, player: PlayerId, source: ObjectId, choic
 /// library") for up to `count` cards (exactly as many as can be found, when not `optional`) that pass `eligible`, asked as
 /// `library::search` asks with the rule that says so: `select::up_to(count)` (any number for a `count` of `ANY_NUMBER`) or
 /// `select::as_many_as_can(count)` of the cards `eligible` passes. A search for zero cards, as Settle the Wreckage can make,
-/// finds nothing and is still a search. Kept for existing cards; new cards use `library::search` (or the
+/// finds nothing and is still a search, the library shown (CR 701.23a). Kept for existing cards; new cards use `library::search` (or the
 /// `library::find_to_*` wrappers) with a rule from `select`.
 pub fn search_library(
     g: &mut dyn Game,
@@ -1085,9 +1149,10 @@ pub fn search_library(
 /// existing cards; new cards use `select::ANY_NUMBER`.
 pub const ANY_NUMBER: u32 = u32::MAX;
 
-/// The top `count` cards of a player's library, top first.
+/// The top `count` cards of a player's library, top first: a token put there is no card (CR 108.2b,
+/// `GameState::library_cards`).
 pub fn top_of_library(g: &dyn Query, player: PlayerId, count: usize) -> Vec<ObjectId> {
-    g.state().zone(Zone::library(player)).iter().take(count).copied().collect()
+    g.state().library_cards(player).take(count).collect()
 }
 
 /// "Half their library, rounded up" (CR 107.1a): the number of cards, counted as the ability or spell resolves. Ulamog, the Defiler
@@ -1124,6 +1189,13 @@ pub fn artifacts_you_control(q: &dyn Query, player: PlayerId) -> usize {
     q.permanents_of(player).into_iter().filter(|&id| q.chars(id).is(CardType::Artifact)).count()
 }
 
+/// "If you control an enchantment": `player` controls at least one enchantment permanent now, its types read through the layers,
+/// whenever the caller asks: as Roadside Reliquary's second draw and Taken by Nightmares's scry resolve (CR 608.2c), and as
+/// Geistlight Snare's total cost is determined (CR 601.2f).
+pub fn you_control_an_enchantment(q: &dyn Query, player: PlayerId) -> bool {
+    q.permanents_of(player).into_iter().any(|id| q.chars(id).is(CardType::Enchantment))
+}
+
 /// Scry N (CR 701.22): look at the top N cards of your library, put any number on the bottom in any order and the
 /// rest back on top in any order. Nothing is asked of an empty library. Undercity's Lost Well prints "scry 2".
 ///
@@ -1140,8 +1212,8 @@ pub fn scry(g: &mut dyn Game, player: PlayerId, source: ObjectId, count: usize) 
             source,
             cards: looked.clone(),
             destinations: vec![
-                Destination { kind: DestinationKind::LibraryTop, min: 0, max: u8::MAX, eligible: looked.clone() },
-                Destination { kind: DestinationKind::LibraryBottom, min: 0, max: u8::MAX, eligible: looked.clone() },
+                Destination { kind: DestinationKind::LibraryTop, min: 0, max: u32::MAX, eligible: looked.clone() },
+                Destination { kind: DestinationKind::LibraryBottom, min: 0, max: u32::MAX, eligible: looked.clone() },
             ],
             may_shuffle: false,
         };
@@ -1183,8 +1255,8 @@ pub fn surveil_into_graveyard(
             source,
             cards: looked.clone(),
             destinations: vec![
-                Destination { kind: DestinationKind::LibraryTop, min: 0, max: u8::MAX, eligible: looked.clone() },
-                Destination { kind: DestinationKind::Graveyard, min: 0, max: u8::MAX, eligible: looked.clone() },
+                Destination { kind: DestinationKind::LibraryTop, min: 0, max: u32::MAX, eligible: looked.clone() },
+                Destination { kind: DestinationKind::Graveyard, min: 0, max: u32::MAX, eligible: looked.clone() },
             ],
             may_shuffle: false,
         };
@@ -1274,26 +1346,36 @@ pub fn same_name(q: &dyn Query, a: ObjectId, b: ObjectId) -> bool {
 
 /// Explore (CR 701.44): the permanent's controller reveals the top card of their library; a land goes into their hand,
 /// otherwise (a nonland card, or no card at all) the permanent gets a +1/+1 counter (if it is still the permanent it was) and they
-/// may put the card into their graveyard. Fanatical Offering's Map token, Seasoned Dungeoneer and Amalia Benavides Aguirre explore it.
+/// may put the card into their graveyard. The permanent has explored once that is done, even if all of it was impossible
+/// (CR 701.44b): `Event::Explored` is recorded then, naming the controller it had (a permanent that has left the battlefield
+/// is read as it last was, CR 701.44c) and whether the revealed card was a land card, for "whenever a creature you control
+/// explores [a land card]". Fanatical Offering's Map token, Seasoned Dungeoneer and Amalia Benavides Aguirre explore it.
 pub fn explore(g: &mut dyn Game, permanent: ObjectId) -> Result<(), Suspend> {
+    g.would_explore(permanent);
     let who = g.obj(permanent).controller;
     let top = top_of_library(g, who, 1).first().copied();
+    let mut revealed = ExploreReveal::Nothing;
     if let Some(top) = top {
         g.reveal(who, &[top]);
-        if g.chars(top).is(CardType::Land) {
+        // Judged as it was revealed, whatever becomes of it (Nicanzil, Current Conductor's ruling).
+        revealed = if g.chars(top).is(CardType::Land) { ExploreReveal::Land } else { ExploreReveal::Nonland };
+    }
+    if revealed == ExploreReveal::Land {
+        if let Some(top) = top {
             g.move_together_revealed(&[(top, Zone::hand(who))], MoveReason::Other);
-            return Ok(());
+        }
+    } else {
+        // "Otherwise": a nonland card, or no card at all when the library is empty (CR 701.44a-b).
+        if is_live(g, permanent) && g.is_on_battlefield(permanent) {
+            g.add_counters(permanent, CounterKind::PlusOne, 1);
+        }
+        if let Some(top) = top {
+            if matches!(g.ask(who, RequestKind::May { source: top, purpose: Purpose::PutIntoGraveyard })?, Answer::Yes) {
+                g.move_to(top, Zone::graveyard(who));
+            }
         }
     }
-    // "Otherwise": a nonland card, or no card at all when the library is empty (CR 701.44a-b).
-    if is_live(g, permanent) && g.is_on_battlefield(permanent) {
-        g.add_counters(permanent, CounterKind::PlusOne, 1);
-    }
-    if let Some(top) = top {
-        if matches!(g.ask(who, RequestKind::May { source: top, purpose: Purpose::PutIntoGraveyard })?, Answer::Yes) {
-            g.move_to(top, Zone::graveyard(who));
-        }
-    }
+    g.explored(permanent, who, revealed);
     Ok(())
 }
 
@@ -1311,8 +1393,15 @@ pub fn look_for_creature_or_land(g: &mut dyn Game, player: PlayerId, source: Obj
     look_for_one(g, player, source, count, |chars| chars.is(CardType::Creature) || chars.is(CardType::Land))
 }
 
-/// The look both of the above make: one card `wanted` may go to the hand, the rest to the bottom at random.
-fn look_for_one(g: &mut dyn Game, player: PlayerId, source: ObjectId, count: usize, wanted: fn(&Chars) -> bool) -> Result<(), Suspend> {
+/// "Look at the top `count` cards of your library. You may reveal a[n] `kind` card from among them and put it into your hand. Put the
+/// rest on the bottom of your library in a random order." Case File Auditor (an enchantment, of six), Rutherford, Upgraded Ensign (an
+/// artifact, of six) and Mycoid Maze (a creature, of four). With no such card among them nobody is asked.
+pub fn look_for_card_type(g: &mut dyn Game, player: PlayerId, source: ObjectId, count: usize, kind: CardType) -> Result<(), Suspend> {
+    look_for_one(g, player, source, count, |chars| chars.is(kind))
+}
+
+/// The look the three above make: one card `wanted` may go to the hand, the rest to the bottom at random.
+fn look_for_one(g: &mut dyn Game, player: PlayerId, source: ObjectId, count: usize, wanted: impl Fn(&Chars) -> bool) -> Result<(), Suspend> {
     library::look_at_top(g, player, source, count, (0, 1), true, wanted, library::Rest::BottomRandom)?;
     Ok(())
 }
@@ -1335,6 +1424,24 @@ pub fn shuffle_hands_and_graveyards_in_and_draw_seven(g: &mut dyn Game, players:
     }
 }
 
+const SHUFFLE_IN: Question = Question::new("ShuffleIn", "shuffle your hand and graveyard into your library?", "Chosen as the spell resolves", "Shuffle", "Don't");
+
+/// "Each player may shuffle their hand and graveyard into their library. Each player who does draws seven cards": each player in turn
+/// order from the active player chooses, knowing the choices before theirs (CR 101.4); the hands and graveyards of those who said yes
+/// move together (CR 701.24), their libraries are shuffled, and each of them draws seven in turn order. The spell is still on the
+/// stack, so it is in neither pile. Turtles in Time (after its creatures return) and Step Between Worlds print it.
+pub fn each_player_may_shuffle_hand_and_graveyard_in_and_draw_seven(g: &mut dyn Game, source: ObjectId) -> Result<(), Suspend> {
+    let players: Vec<PlayerId> = g.state().apnap().collect();
+    let mut shuffling: Vec<PlayerId> = Vec::new();
+    for &p in &players {
+        if effects::ask_may(g, p, source, Purpose::Ask(&SHUFFLE_IN))? {
+            shuffling.push(p);
+        }
+    }
+    shuffle_hands_and_graveyards_in_and_draw_seven(g, &shuffling);
+    Ok(())
+}
+
 /// Hideaway N (CR 702.75a): look at the top N cards of the library, exile one of them (exactly one, with fewer than N
 /// cards it is one of those there are), and put the rest on the bottom in a random order. The exiled card is linked to
 /// the resolving ability (CR 607.2a), so its own "play the exiled card" ability finds it with `Query::exiled_with`. Windbrisk Heights,
@@ -1350,7 +1457,7 @@ pub fn hideaway(g: &mut dyn Game, item: &StackItem, count: usize) -> Result<(), 
         cards: looked.clone(),
         destinations: vec![
             Destination { kind: DestinationKind::Exile, min: 1, max: 1, eligible: looked.clone() },
-            Destination { kind: DestinationKind::LibraryBottom, min: 0, max: u8::MAX, eligible: looked.clone() },
+            Destination { kind: DestinationKind::LibraryBottom, min: 0, max: u32::MAX, eligible: looked.clone() },
         ],
         may_shuffle: false,
     };

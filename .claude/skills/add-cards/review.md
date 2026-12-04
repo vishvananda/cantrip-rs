@@ -9,6 +9,17 @@ pull request is brought to this review, fixed and landed by the `review-card-pr`
 Log it on the card's issue: `python tools\maintenance\card-issues.py log <N> review-started` first, and at the end
 `log <N> review-passed`, or `log <N> review-blocked --findings <how many blocking>` - fixed comments, nothing to write.
 
+**Start from the card's checklist, and do not redo it.** `python tools/maintenance/card-check.py status "Card Name"`
+lists every check a tool ran and every break that was made, each tied by hash to the files it was made on (`SKILL.md`,
+"The checklist"). What it shows CLEAN was run by the tool on exactly the files in front of you: it is not run again -
+not the scenarios, not lint, citations, dupes, coverage or card-mutate, and not a break already listed as caught. The
+review is what a tool cannot do: read the text against the code and the rules, judge whether the listed breaks cover
+every decision the card's code makes and every test point, and make only the ones that are missing
+(`card-check.py break ...`, which records them). Anything DIRTY, MISSING, NOT OK or SURVIVED is the work: run it
+(`card-check.py run ...`) or resolve it. An edit of yours to a scenario marks what it touches DIRTY; run those again
+before the verdict, so `status` is all CLEAN on the commit you pass. A ledger with nothing in it (an older card, a pull
+request) means the full loop below.
+
 **The primary concerns are the code's correctness and safety and the card's adherence to the rules**; the tests are
 checked for sufficiency, not exhaustiveness:
 
@@ -40,8 +51,11 @@ checked for sufficiency, not exhaustiveness:
 - any core or mechanics change against its rule, its second printed card (a non-keyword recipe) and the benchmark (a
   core change);
 - overlap: code in the card that an existing shared function already does, or that does the same as code in another
-  card, which should have been shared. This is a finding the author fixes in this change (`SKILL.md`, "Share what is
-  the same"), never an optional note: grep `cantrip-mechanics` for the effect, and the other cards for the same body;
+  card and has an engineering reason to be shared (`SKILL.md`, "Share what is the same": a rules subtlety, how a fact
+  is represented, real logic). This is a finding the author fixes in this change, never an optional note and never a
+  cleanup issue: grep `cantrip-mechanics` for the effect, and the other cards for the same body. A couple of lines
+  that only combine pieces already shared, repeated in another card, are not a finding - and a new shared function
+  that is only such glue is one;
 - the client: everything the card puts into the game is shown, every question it asks has a true caption, every action
   it offers is clickable with its cost, and a browser scenario proves each new user interaction (`client.md`) - or the
   card needs nothing the client did not already do, and no browser scenario is owed. The tactical bot is never checked.

@@ -27,7 +27,7 @@ fn target_specs(cards: &CardTable, state: &GameState, item: &StackItem) -> &'sta
         _ => match cards.ability(item.ability) {
             AbilityDef::Activated(a) => a.targets,
             AbilityDef::Triggered(t) => t.targets,
-            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => &[],
+            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => &[],
         },
     }
 }
@@ -38,11 +38,11 @@ pub fn modal_of(cards: &CardTable, state: &GameState, item: &StackItem) -> Optio
         StackKind::Spell => cards.get(face(state, item.object)).modal,
         StackKind::Activated => match cards.ability(item.ability) {
             AbilityDef::Activated(a) => a.modal,
-            AbilityDef::Triggered(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => None,
+            AbilityDef::Triggered(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => None,
         },
         StackKind::Triggered => match cards.ability(item.ability) {
             AbilityDef::Triggered(t) => t.modal,
-            AbilityDef::Activated(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => None,
+            AbilityDef::Activated(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => None,
         },
     }
 }
@@ -198,6 +198,17 @@ fn run_fused(cx: &mut Cx, item: &StackItem, left: &'static CardDef, right: &'sta
     Ok(())
 }
 
+/// The ability `item` is, as its targets are judged (`Asker::targeting`): none for a spell, which is its own object.
+pub(crate) fn item_instance(item: &StackItem) -> Option<AbilityInstance> {
+    (item.kind != StackKind::Spell).then_some(AbilityInstance { ability: item.ability, acquisition: item.instance })
+}
+
+/// The asker `item`'s targets are changed or chosen anew with (CR 115.7, 707.10c): `Query::item_asker`, naming the ability
+/// it is (`item_instance`).
+pub(crate) fn item_targeting_asker(q: &dyn Query, item: &StackItem) -> Asker {
+    Asker { instance: item_instance(item), ..q.item_asker(item, item.controller) }
+}
+
 /// Whether target `slot` of an item is still legal (CR 608.2b): the target is still what it was, the slot's filter
 /// still takes it, nothing forbids the source to target it, and for a slot whose targets together are judged
 /// (`TargetSpec::together`), the rule still allows the slot's targets together - each read as it is, or as it last was if
@@ -213,7 +224,14 @@ pub fn target_legal(cards: &'static CardTable, state: &GameState, events: &[Reco
     };
     // Asked as the spell or ability it is (CR 607.5): one an effect gave its source reads only its own links.
     let by = Linked { object: item.object, text: cards.linked_card(item.ability.card), acquired: item.acquired };
-    let asker = Asker { instance: None, source: item.object, controller: item.controller, by: Some(by).filter(|&by| by != cards.linked_to(state, item.object)), spell: item.kind == StackKind::Spell };
+    // Asked as the very ability it is (`Asker::targeting`), whatever has become of its source (CR 113.7a).
+    let asker = Asker {
+        instance: item_instance(item),
+        source: item.object,
+        controller: item.controller,
+        by: Some(by).filter(|&by| by != cards.linked_to(state, item.object)),
+        spell: item.kind == StackKind::Spell,
+    };
     if let Target::Object(id) = target
         && !live(state, id)
     {
@@ -224,11 +242,11 @@ pub fn target_legal(cards: &'static CardTable, state: &GameState, events: &[Reco
     let earlier = if item.target_count > 1 { &state.targets(item)[..slot] } else { &[][..] };
     // An ability's targets are judged by its own text, as it was put on the stack (CR 113.7a, `StackItem::words`).
     let text = item_text(item);
-    let given = Given { q: &q, earlier, subject: item.subject, slot_player, gift: false, x: announced_x(item), data: item.data, text };
+    let given = Given { q: &q, earlier, subject: item.subject, slot_player, gift: false, x: announced_x(item), data: item.data, text, chosen: item.chosen };
     (spec.filter)(&given, &asker, target)
         && layers::can_target(cards, state, events, &asker, target)
         && (spec.together.is_none()
-            || together_legal(&Given { q: &q, earlier: &[], subject: Target::None, slot_player: None, gift: false, x: None, data: [u32::MAX; 2], text }, state, item, slot, &spec))
+            || together_legal(&Given { q: &q, earlier: &[], subject: Target::None, slot_player: None, gift: false, x: None, data: [u32::MAX; 2], text, chosen: item.chosen }, state, item, slot, &spec))
 }
 
 /// Whether the targets of the slot target `slot` of `item` was chosen for are still allowed together by `spec`'s rule
@@ -248,7 +266,7 @@ pub fn item_text(item: &StackItem) -> Option<(ObjectId, Words)> {
 /// `q` reading `item`'s source's words as `item`'s own text has them (`item_text`): what the rule of its targets together is
 /// judged with as they are changed or chosen anew (CR 115.7, 601.2c).
 pub fn as_item<'a>(q: &'a dyn Query, item: &StackItem) -> Given<'a> {
-    Given { q, earlier: &[], subject: Target::None, slot_player: None, gift: false, x: None, data: [u32::MAX; 2], text: item_text(item) }
+    Given { q, earlier: &[], subject: Target::None, slot_player: None, gift: false, x: None, data: [u32::MAX; 2], text: item_text(item), chosen: item.chosen }
 }
 
 /// The X announced for a spell or an activated ability on the stack (CR 107.3a, 601.2b, 602.2b), its own (CR 107.3k): what
@@ -274,6 +292,8 @@ pub struct Given<'a> {
     /// For an ability on the stack, its source and the words of its text as it was put there (`StackItem::words`): what
     /// `Query::words` of that source answers, the source's text since notwithstanding (CR 113.7a). None otherwise.
     pub text: Option<(ObjectId, Words)>,
+    /// For a delayed triggered ability, the value it carries (`Delayed::chosen`, `Query::delayed_chosen`). None otherwise.
+    pub chosen: Option<ChosenValue>,
 }
 
 impl Query for Given<'_> {
@@ -281,8 +301,12 @@ impl Query for Given<'_> {
         crate::attach::host_allows(self, attachment, host, true)
     }
 
-    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId) -> bool {
-        self.q.enchanting_forbidden(host, aura)
+    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId, attaching: bool) -> bool {
+        self.q.enchanting_forbidden(host, aura, attaching)
+    }
+
+    fn ability_giver(&self, asker: &Asker) -> Option<ObjectId> {
+        self.q.ability_giver(asker)
     }
 
     fn can_untap(&self, permanent: ObjectId) -> bool {
@@ -293,12 +317,24 @@ impl Query for Given<'_> {
         self.q.goaders(creature)
     }
 
+    fn colorless_as_damage_source(&self, source: ObjectId, colors: ColorSet) -> bool {
+        self.q.colorless_as_damage_source(source, colors)
+    }
+
     fn has_granted_way(&self, card: ObjectId) -> bool {
         self.q.has_granted_way(card)
     }
 
+    fn mana_could_pay(&self, mana: &[(Mana, u32, bool)], at_most: u32, cost: &ManaCost) -> bool {
+        crate::actions::mana_could_pay(mana, at_most, cost)
+    }
+
     fn producible_types(&self, permanent: ObjectId) -> (ColorSet, bool) {
         self.q.producible_types(permanent)
+    }
+
+    fn speculate_resolution(&self, item: Target, settled: &dyn Fn(&cantrip_api::Speculated<'_>) -> bool, visit: &mut dyn FnMut(&cantrip_api::Speculated<'_>) -> std::ops::ControlFlow<()>) -> cantrip_api::Speculation<()> {
+        self.q.speculate_resolution(item, settled, visit)
     }
 
     fn linked_card(&self, card: CardId) -> CardId {
@@ -319,6 +355,10 @@ impl Query for Given<'_> {
 
     fn instructing(&self) -> Option<&StackItem> {
         self.q.instructing()
+    }
+
+    fn activation_under_way(&self) -> Option<ActivationUnderWay> {
+        self.q.activation_under_way()
     }
 
     fn effect_controller(&self) -> Option<PlayerId> {
@@ -369,6 +409,10 @@ impl Query for Given<'_> {
         self.subject
     }
 
+    fn delayed_chosen(&self) -> Option<ChosenValue> {
+        self.chosen
+    }
+
     fn slot_opponent(&self) -> Option<PlayerId> {
         self.slot_player
     }
@@ -410,8 +454,12 @@ impl Query for Reader<'_> {
         crate::attach::host_allows(self, attachment, host, true)
     }
 
-    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId) -> bool {
-        layers::enchanting_forbidden(self.cards, self.state, self.events, host, aura)
+    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId, attaching: bool) -> bool {
+        layers::enchanting_forbidden(self.cards, self.state, self.events, host, aura, attaching)
+    }
+
+    fn ability_giver(&self, asker: &Asker) -> Option<ObjectId> {
+        layers::ability_giver(self.cards, self.state, self.events, asker.by?)
     }
 
     fn can_untap(&self, permanent: ObjectId) -> bool {
@@ -422,8 +470,16 @@ impl Query for Reader<'_> {
         crate::static_rules::goaders(self, self.cards, creature)
     }
 
+    fn colorless_as_damage_source(&self, source: ObjectId, colors: ColorSet) -> bool {
+        crate::static_rules::colorless_as_damage_source(self, self.cards, source, colors)
+    }
+
     fn has_granted_way(&self, card: ObjectId) -> bool {
         crate::actions::has_granted_way(self, self.cards, card)
+    }
+
+    fn mana_could_pay(&self, mana: &[(Mana, u32, bool)], at_most: u32, cost: &ManaCost) -> bool {
+        crate::actions::mana_could_pay(mana, at_most, cost)
     }
 
     fn producible_types(&self, permanent: ObjectId) -> (ColorSet, bool) {
@@ -458,8 +514,11 @@ impl Query for Reader<'_> {
         self.cards.get(id)
     }
 
+    /// As the game's own queries read it (`Game`, `Cx`): a phased-out permanent as it last existed phased in, which is
+    /// what a target's filter re-checked on resolution reads of a source that has phased out (CR 608.2b, 608.2h, 113.7a,
+    /// 702.26b) - not the live projection, which other permanents' static abilities still change.
     fn chars(&self, id: ObjectId) -> Chars {
-        layers::chars(self.cards, self.state, self.events, id)
+        layers::source_chars(self.cards, self.state, self.events, id)
     }
 
     fn token_chars(&self, card: CardId, copy: Option<Copiable>) -> Chars {
@@ -517,7 +576,7 @@ fn leave_stack(cx: &mut Cx, items: &[StackItem], reason: ZoneReason) {
             omen: resolving && item.way == WAY_OMEN,
             // "If this spell was cast from your hand" (CR 702.88a, 109.5): "your" is this spell's controller.
             // Hands belong to their cards' owners (CR 400.3), including a card another player casts from that hand.
-            rebound: resolving && def.rebound && obj.cast_from == Some(ZoneKind::Hand) && obj.owner == item.controller,
+            rebound: resolving && cx.chars(item.object).keywords.has(Keyword::Rebound) && obj.cast_from == Some(ZoneKind::Hand) && obj.owner == item.controller,
             ..ops::Moving::to(item.object, Zone::graveyard(obj.owner))
         };
         moves.push(its_own_exile(cx, item, moving, reason));
@@ -539,20 +598,90 @@ fn leave_stack(cx: &mut Cx, items: &[StackItem], reason: ZoneReason) {
 pub(crate) fn its_own_exile(cx: &Cx, item: &StackItem, moving: ops::Moving, reason: ZoneReason) -> ops::Moving {
     let card = cx.s().obj(item.object).card;
     let flashback = item.flashback || (item.way > 0 && cx.card(card).ways.get(item.way as usize - 1).is_some_and(|w| w.exile_after));
-    // "Instead of putting it into your graveyard as it resolves" (Goliath Daydreamer) is of the resolution alone: a spell that is
-    // countered does not resolve and goes to the graveyard (CR 701.6a).
-    let exile_instead = if item.exile_instead == ExileInstead::Dream && reason != ZoneReason::Resolve { ExileInstead::Never } else { item.exile_instead };
+    // "Instead of putting it into your graveyard as it resolves" (Goliath Daydreamer, Lilah) is of the resolution alone: a spell
+    // that is countered does not resolve and goes to the graveyard (CR 701.6a).
+    let exile_instead = if reason == ZoneReason::Resolve { item.exile_instead } else { item.exile_instead.without(ExileInstead::Dream).without(ExileInstead::Plot) };
     ops::Moving { flashback, exile_instead, ..moving }
 }
 
 pub fn resolve(cx: &mut Cx) -> R<Flow> {
-    resolve_inner(cx, false)
+    let flow = resolve_inner(cx, false);
+    // Only a run that made such a control has one to end (`Takeback::controls_until_resolved`).
+    if cx.g.takeback.controls_until_resolved && matches!(flow, Ok(Flow::Done)) {
+        end_resolving_control(cx);
+    }
+    flow
+}
+
+/// The resolving item has finished resolving in a run that made a control of a player until then: it ends
+/// (`end_resolution_control`), off the ordinary path.
+#[cold]
+#[inline(never)]
+fn end_resolving_control(cx: &mut Cx) {
+    if let Some(serial) = cx.resolving().map(|i| i.serial) {
+        end_resolution_control(cx, serial);
+    }
 }
 
 /// The normal resolver, allowed to summarize only a declared terminal mana instruction for
 /// CR 106.7. Opaque effects and all preparation instructions still execute normally.
 pub(crate) fn resolve_for_mana_capability(cx: &mut Cx) -> R<Flow> {
     resolve_inner(cx, true)
+}
+
+/// Who controls each seat now (CR 723), in seat order: what `ops::record_player_control` compares with afterwards.
+pub(crate) fn player_controllers(s: &GameState) -> Vec<PlayerId> {
+    s.seats().map(|p| s.player_controller(p)).collect()
+}
+
+/// The spell `item` begins to resolve (CR 608.2): every effect waiting to control a player while it resolves
+/// (`ControlWindow::Resolution`, CR 723.2) becomes the control of that player until it finishes (`Duration::UntilResolved`),
+/// with the timestamp it was created with (CR 723.1a). One whose controller has left the game gives none (CR 800.4a).
+#[inline]
+fn begin_resolution_control(cx: &mut Cx, item: &StackItem) {
+    if cx.s().effects.iter().any(|e| waits_on_resolution(e, item)) {
+        begin_resolution_control_now(cx, item);
+    }
+}
+
+/// Whether `e` waits to control a player while `item` resolves (`ControlWindow::Resolution`).
+#[inline]
+fn waits_on_resolution(e: &ContinuousEffect, item: &StackItem) -> bool {
+    matches!(e.kind, EffectKind::ControlNext { window: ControlWindow::Resolution, .. }) && e.affected == item.object
+}
+
+/// `begin_resolution_control` where some effect waits on `item`, off the ordinary path.
+#[cold]
+#[inline(never)]
+fn begin_resolution_control_now(cx: &mut Cx, item: &StackItem) {
+    let waiting = |e: &ContinuousEffect| waits_on_resolution(e, item);
+    let controllers = player_controllers(cx.s());
+    let pending: Vec<ContinuousEffect> = cx.s().effects.iter().copied().filter(waiting).collect();
+    cx.st().effects_retain(|e| !waiting(e));
+    for e in pending {
+        if let EffectKind::ControlNext { player, .. } = e.kind
+            && cx.s().in_game(e.controller)
+        {
+            cx.st().effect_push(ContinuousEffect { kind: EffectKind::ControlsPlayer(player), duration: Duration::UntilResolved(item.serial), ..e });
+            cx.g.takeback.controls_until_resolved = true;
+        }
+    }
+    // An effect that begins changes the game with no event (CR 603.8).
+    cx.state_changed();
+    ops::record_player_control(cx, &controllers);
+}
+
+/// The stack item with `serial` has finished resolving (CR 608.2n, 608.3): the control of a player that lasted until then
+/// ends (`Duration::UntilResolved`, CR 723.2).
+fn end_resolution_control(cx: &mut Cx, serial: u32) {
+    let ends = |e: &ContinuousEffect| e.duration == Duration::UntilResolved(serial);
+    if !cx.s().effects.iter().any(ends) {
+        return;
+    }
+    let controllers = player_controllers(cx.s());
+    cx.st().effects_retain(|e| !ends(e));
+    cx.state_changed();
+    ops::record_player_control(cx, &controllers);
 }
 
 /// Executes the generated effect itself, in play and in hypothetical resolution. Summarization
@@ -606,6 +735,8 @@ fn resolve_inner(cx: &mut Cx, summarize_terminal_mana: bool) -> R<Flow> {
                 leave_stack(cx, std::slice::from_ref(&item), ZoneReason::Counter);
                 return Ok(Flow::Done);
             }
+            // It resolves (CR 608.2): who controls a player while it does (CR 723.2) is settled first.
+            begin_resolution_control(cx, &item);
             // Gift (CR 702.174b, 702.174j): the chosen opponent gets it before any of the spell's other effects, and
             // only as the spell resolves. A spell that was countered or fizzled gave nothing. Whoever left the game
             // gets nothing (CR 800.4a). A permanent spell gives it when it enters (`cantrip_mechanics::gift`).
@@ -727,7 +858,6 @@ fn resolve_inner(cx: &mut Cx, summarize_terminal_mana: bool) -> R<Flow> {
                 if let Some(new) = cx.s().obj(item.object).became
                     && cx.s().obj(new).zone.is(ZoneKind::Battlefield)
                 {
-                    ops::carry_effects(cx, item.object, new);
                     if attacking {
                         ops::enter_attacking(cx, &[new], item.subject);
                     }
@@ -741,7 +871,7 @@ fn resolve_inner(cx: &mut Cx, summarize_terminal_mana: bool) -> R<Flow> {
                     {
                         let since = cx.g.log.len() as u32;
                         let ability = AbilityRef { card: cx.cards().intrinsic, index: cantrip_api::intrinsic::UNTIMELY_SACRIFICE };
-                        cx.st().delayed_push(cantrip_state::Delayed {
+                        cx.st().delayed_push(cantrip_state::Delayed { chosen: None,
                             when: DelayedWhen::Step { step: Step::Cleanup, on_turn_of: None },
                             source: item.object,
                             controller: item.controller,
@@ -786,7 +916,7 @@ fn resolve_inner(cx: &mut Cx, summarize_terminal_mana: bool) -> R<Flow> {
                     AbilityDef::Activated(a) => (a.effect)(cx, &item),
                     AbilityDef::Triggered(TriggeredDef { modal: Some(modal), .. }) => run_modes(cx, &item, modal),
                     AbilityDef::Triggered(t) => triggered_effect(cx, &item, t, summarize_terminal_mana),
-                    AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => unreachable!("a static ability is never on the stack"),
+                    AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => unreachable!("a static ability is never on the stack"),
                 })?;
                 // It has resolved (CR 608.2m: "the first time this ability has resolved this turn").
                 cx.record(Event::Resolved { source: item.object, ability: item.ability, serial: item.serial });
@@ -802,9 +932,12 @@ fn resolve_inner(cx: &mut Cx, summarize_terminal_mana: bool) -> R<Flow> {
     Ok(Flow::Done)
 }
 
-/// Counters a spell on the stack (CR 701.6): it leaves the stack for its owner's graveyard, or exile.
-/// Counters a spell and puts it somewhere other than its owner's graveyard (Remand's hand, Memory Lapse's library
-/// top: CR 701.6a, the move is part of the countering). A spell that can't be countered stays.
+/// Counters a spell (CR 701.6) with "if that spell is countered this way, put it [`to`] instead of into that player's graveyard"
+/// (Remand's hand, Memory Lapse's library top, Force of Negation's exile). The countered spell is put into its owner's
+/// graveyard (CR 701.6a), and the counterspell's "instead" is a replacement of that move (CR 614.1a,
+/// `ZoneChange::countered_to`): its controller orders it with the spell's own - a cast's "put it on the bottom of its owner's
+/// library instead", flashback's exile - and the others that would change the move (CR 616.1). A spell that can't be countered
+/// stays.
 pub fn counter_to(cx: &mut Cx, spell: ObjectId, to: CounterTo) {
     let Some(at) = cx.s().stack.iter().position(|i| i.kind == StackKind::Spell && i.object == spell) else {
         return;
@@ -813,7 +946,14 @@ pub fn counter_to(cx: &mut Cx, spell: ObjectId, to: CounterTo) {
         return;
     }
     cx.emit(Event::Countered { spell });
-    send_spell(cx, at, to, ZoneReason::Counter);
+    let item = cx.st().stack_remove(at);
+    let obj = *cx.s().obj(item.object);
+    if obj.card_copy {
+        ops::cease_to_exist(cx, Zone::STACK, item.object);
+        return;
+    }
+    let moving = ops::Moving { countered_to: Some(to), ..ops::Moving::to(item.object, Zone::graveyard(obj.owner)) };
+    ops::move_together(cx, &[its_own_exile(cx, &item, moving, ZoneReason::Counter)], ZoneReason::Counter);
 }
 
 /// A spell leaves the stack without being countered (CR 400.3): "return target spell to its owner's hand" (Sink

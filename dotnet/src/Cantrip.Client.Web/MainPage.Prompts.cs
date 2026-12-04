@@ -185,6 +185,10 @@ public sealed partial class MainPage
                 FillUnlessPays(client, unless);
                 break;
 
+            case ActivateManaAbilityPromptMessage activate:
+                FillActivateManaAbility(client, activate);
+                break;
+
             case MayPromptMessage may:
                 FillMay(client, may);
                 break;
@@ -853,6 +857,48 @@ public sealed partial class MainPage
         return $"{prompt.Text.Replace("{player}", opponent, StringComparison.Ordinal)}  ·  ";
     }
 
+    /// <summary>
+    /// The ability on the stack a target prompt is about, when the prompt names one apart from its source: choosing new targets
+    /// for it, or changing its target (CR 115.7). Null for a spell, and for an ability's copy whose targets are chosen as it is
+    /// made (CR 707.10c), which is on no stack yet and which the prompt's text calls the copy.
+    /// </summary>
+    private static ObjectView? AskedAbility(GameClient client, ChooseTargetPromptMessage prompt) =>
+        prompt.Ability != prompt.Source && client.Object(prompt.Ability) is { Kind: ObjectKindView.AbilityOnStack, Zone: ZoneKindView.Stack } ability
+            ? ability
+            : null;
+
+    /// <summary>
+    /// An ability on the stack as a prompt names it: "the activated ability of Goblin Bombardment", and, when another ability
+    /// of that name is there too, which of them it is counted from the top of the stack - "(2nd of 2 from the top of the
+    /// stack)" - so that the words alone say which it is.
+    /// </summary>
+    private string AbilityPhrase(GameClient client, ObjectView ability)
+    {
+        string kind = AbilityKind(ability).ToLowerInvariant();
+        string phrase = ability.Name.Length > 0 ? $"the {kind} of {ability.Name}" : $"the {kind}";
+
+        // Top first, as a player counts down the stack.
+        List<ViewHandle> alike = [.. client.Zone(ZoneKindView.Stack, 0)
+            .Where(each => each.Kind == ObjectKindView.AbilityOnStack && each.Name == ability.Name)
+            .Select(each => each.Handle)
+            .Reverse()];
+        int at = alike.IndexOf(ability.Handle);
+        return alike.Count < 2 || at < 0 ? phrase : $"{phrase} ({Ordinal(at + 1)} of {alike.Count} from the top of the stack)";
+    }
+
+    /// <summary>"1st", "2nd", "11th", "23rd".</summary>
+    private static string Ordinal(int n) => (n % 100) switch
+    {
+        11 or 12 or 13 => $"{n}th",
+        _ => (n % 10) switch
+        {
+            1 => $"{n}st",
+            2 => $"{n}nd",
+            3 => $"{n}rd",
+            _ => $"{n}th",
+        },
+    };
+
     /// <summary>Choosing a triggered ability's target as it goes on the stack (CR 603.3d).</summary>
     private void FillChooseTarget(GameClient client, ChooseTargetPromptMessage prompt)
     {
@@ -862,7 +908,10 @@ public sealed partial class MainPage
             PeekAtTargets(client, prompt.Candidates);
         }
 
-        string source = client.Object(prompt.Source)?.Name ?? client.Object(prompt.Ability)?.Name ?? "An ability";
+        // The ability on the stack whose targets are being changed is named for itself, not for its source: two of a source's
+        // abilities may be there, and its source may have left (CR 115.7, 113.7a).
+        string source = AskedAbility(client, prompt) is { } asked ? AbilityPhrase(client, asked)
+            : client.Object(prompt.Source)?.Name ?? client.Object(prompt.Ability)?.Name ?? "An ability";
         int count = prompt.Candidates.Count;
 
         // Choosing is not targeting (CR 608.2d).
@@ -1209,7 +1258,8 @@ public sealed partial class MainPage
     /// </summary>
     /// <summary>How many modes a range takes, in the words the card would use: "choose one or both", "choose up to two".</summary>
     private static string RangeTitle(ChooseModesPromptMessage prompt) =>
-        prompt.Count == 0 ? $"choose up to {Spelled(prompt.Most)}"
+        prompt.Pawprints.Count > 0 ? $"choose up to {Spelled(prompt.Most)} {{P}} worth of modes"
+        : prompt.Count == 0 ? $"choose up to {Spelled(prompt.Most)}"
         : prompt.Count == 1 && prompt.Most == 2 ? "choose one or both"
         : $"choose {Spelled(prompt.Count)} to {Spelled(prompt.Most)}";
 
@@ -1221,6 +1271,9 @@ public sealed partial class MainPage
         bool range = prompt.Most > prompt.Count;
         bool oneClick = prompt.Count == 1 && !range;
         bool searched = prompt.Modes.Count > LongOptionList;
+        // Pawprints (CR 700.2i): the modes chosen are counted in their {P}, any number of them, none among them.
+        bool pawprints = prompt.Pawprints.Count > 0;
+        int spent = _pickedModes.Sum(prompt.Weight);
 
         Prompt(
             prompt.Heading.Length > 0 ? prompt.Heading
@@ -1234,6 +1287,8 @@ public sealed partial class MainPage
                 ? "Paid along with its mana cost"
                 : oneClick
                 ? prompt.Detail.Length > 0 ? prompt.Detail : "Each mode's target is chosen next"
+                : pawprints
+                ? $"{spent} of {prompt.Most} {{P}} spent  ·  the same mode may be chosen more than once"
                 : range
                 ? prompt.Detail.Length > 0 ? $"{_pickedModes.Count} chosen  ·  {prompt.Detail}" : $"{_pickedModes.Count} chosen"
                 : $"{_pickedModes.Count} of {prompt.Count} chosen{(prompt.MayRepeat ? "  ·  the same mode may be chosen more than once" : string.Empty)}")
@@ -1242,12 +1297,15 @@ public sealed partial class MainPage
         string Label(int mode)
         {
             int times = _pickedModes.Count(picked => picked == mode);
-            return times == 0 ? prompt.Modes[mode] : $"×{times}  {prompt.Modes[mode]}";
+            string text = pawprints && !prompt.Modes[mode].StartsWith("{P}", StringComparison.Ordinal)
+                ? $"{string.Concat(Enumerable.Repeat("{P}", prompt.Weight(mode)))} {prompt.Modes[mode]}"
+                : prompt.Modes[mode];
+            return times == 0 ? text : $"×{times}  {text}";
         }
 
         bool Pressable(int mode) =>
             prompt.Eligible.Contains(mode)
-            && (oneClick || _pickedModes.Count < prompt.Most || (!prompt.MayRepeat && _pickedModes.Contains(mode)));
+            && (pawprints ? spent + prompt.Weight(mode) <= prompt.Most : oneClick || _pickedModes.Count < prompt.Most || (!prompt.MayRepeat && _pickedModes.Contains(mode)));
 
         void Press(int mode)
         {
@@ -1263,7 +1321,7 @@ public sealed partial class MainPage
                 return;
             }
 
-            if (_pickedModes.Count < prompt.Most)
+            if (pawprints ? spent + prompt.Weight(mode) <= prompt.Most : _pickedModes.Count < prompt.Most)
             {
                 _pickedModes.Add(mode);
                 _needsRedraw = true;
@@ -1297,7 +1355,7 @@ public sealed partial class MainPage
             AddButton(
                 "Done",
                 () => Send(client, new ModesChosenAnswer { Modes = [.. _pickedModes] }),
-                enabled: _pickedModes.Count >= prompt.Count && _pickedModes.Count <= prompt.Most,
+                enabled: pawprints ? spent <= prompt.Most : _pickedModes.Count >= prompt.Count && _pickedModes.Count <= prompt.Most,
                 primary: true);
         }
     }
@@ -1401,8 +1459,12 @@ public sealed partial class MainPage
             "GainControl" => "gains control of this artifact",
             "GainControlOf" => $"gains control of {subject}",
             "SeparatePiles" => $"separates the {(prompt.Amount == 1 ? "revealed card" : $"{prompt.Amount} revealed cards")} into two piles",
-            // An ability that leaves a target to an opponent of the controller's choosing (CR 115.1): the one chosen picks it.
-            "choose targets" => $"chooses targets for the ability of {source}",
+            // A spell or ability that leaves a target to an opponent of the controller's choosing, with more than one opponent to
+            // leave it to (CR 601.7a, 602.3a): the one chosen picks it. A spell being cast is on the stack (CR 601.2a); an
+            // activated ability's source is where it is activated from.
+            "chooses its targets" => client.Object(prompt.Source)?.Zone == ZoneKindView.Stack
+                ? $"chooses targets for {source}"
+                : $"chooses targets for the ability of {source}",
             "PutOnBottomOfYourLibrary" => $"chooses which of the revealed cards go on the bottom of your library, one at a time (up to {prompt.Amount})",
             _ => prompt.Verb,
         };
@@ -1881,6 +1943,18 @@ public sealed partial class MainPage
 
     // --- Paying mid-resolution, searching, choosing cards ---
 
+    /// <summary>
+    /// A mana ability a resolving spell or ability has this player activate (CR 117.2e): Drain Power's "activates a mana ability
+    /// of each land they control", one at a time. The permanents offered are clicked as at priority; nothing declines it.
+    /// </summary>
+    private void FillActivateManaAbility(GameClient client, ActivateManaAbilityPromptMessage prompt)
+    {
+        string source = client.Object(prompt.Source)?.Name ?? "This effect";
+        List<string> names = [.. prompt.Options.Select(o => client.Object(o.Source)?.Name).OfType<string>().Distinct()];
+        string which = names.Count == 1 ? names[0] : $"one of {string.Join(", ", names)}";
+        Prompt($"{source}: activate a mana ability", $"Click {which}  ·  {source} says to, so it can't be declined");
+    }
+
     private void FillUnlessPays(GameClient client, UnlessPaysPromptMessage prompt)
     {
         string source = client.Object(prompt.Source)?.Name ?? "This card";
@@ -1910,8 +1984,11 @@ public sealed partial class MainPage
         // "You may pay {G} up to three times" (CR 603.12a): how many times is chosen here too, and the payment is the cost
         // that many times over.
         // An X that counts counters removed from the source (Tetravus's) is no mana: the caption says what paying removes.
+        // So is collect evidence X (Incinerator of the Guilty's): the caption says how much evidence paying collects.
         string chosen = prompt.ChoosingX && prompt.XCounter.Length > 0
                 ? $"X = {prompt.X}, so remove {prompt.X} {prompt.XCounter} counter{(prompt.X == 1 ? "" : "s")} from {source}  ·  − and + change X"
+            : prompt.ChoosingX && prompt.XCollectsEvidence
+                ? $"X = {prompt.X}, so collect evidence {prompt.X}  ·  − and + change X"
             : prompt.ChoosingX ? $"X = {prompt.X}, so {prompt.Total}  ·  − and + change X"
             : prompt.ChoosingTimes ? $"{Times(prompt.X)}, so {prompt.Total}  ·  − and + change how many times{(prompt.MostTimes > 0 ? $" (up to {Spelled(prompt.MostTimes)})" : string.Empty)}"
             : "";
@@ -2902,14 +2979,13 @@ public sealed partial class MainPage
 
     private void ShowErrors(GameClient client)
     {
-        if (client.Errors.Count == 0)
+        if (client.StandingError is not { } latest)
         {
             _errorLabel.Text = string.Empty;
             _errorLabel.Visibility = Visibility.Collapsed;
             return;
         }
 
-        ErrorMessage latest = client.Errors[^1];
         _errorLabel.Text = $"{latest.Code}: {latest.Detail}";
         _errorLabel.Visibility = Visibility.Visible;
     }

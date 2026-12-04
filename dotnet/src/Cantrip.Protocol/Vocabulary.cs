@@ -476,6 +476,24 @@ public enum ManaSpendFilterView
     Card = 29,
     /// <summary>Only to pay cumulative upkeep costs (CR 702.24a).</summary>
     CumulativeUpkeep = 30,
+    /// <summary>Only to cast a spell with one of the subtypes named beside it or unlock a door: "Room spells and unlock doors".</summary>
+    SubtypeSpellsOrUnlockingDoors = 31,
+    /// <summary>Only to cast enchantment spells.</summary>
+    EnchantmentSpells = 32,
+    /// <summary>Only to unlock a door (CR 709.5e), a special action (CR 116.2).</summary>
+    UnlockingDoors = 33,
+    /// <summary>Only to turn a permanent face up (CR 116.2b, 702.37e, 708): a morph, disguise or mana cost.</summary>
+    TurningFaceUp = 34,
+    /// <summary>Only to turn a creature face up: the permanent is a creature as it is turned up (CR 708.2).</summary>
+    TurningCreaturesFaceUp = 35,
+    /// <summary>Only to cast an enchantment spell, unlock a door, or turn a permanent face up.</summary>
+    EnchantmentSpellsOrUnlockingDoorsOrTurningFaceUp = 36,
+    /// <summary>Only to cast a face-down spell (CR 708.4): a morph or disguise card cast face down.</summary>
+    FaceDownSpells = 37,
+    /// <summary>Only to cast a face-down spell or turn a creature face up.</summary>
+    FaceDownSpellsOrTurningCreaturesFaceUp = 38,
+    /// <summary>Only to cast creature spells with the mana value named beside it or greater, or with {X} in their mana costs.</summary>
+    CreatureManaValueOrXSpells = 39,
 }
 
 /// <summary>What spending some mana does to whatever it pays for (CR 106.6): the effect half of a restriction.</summary>

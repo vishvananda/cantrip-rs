@@ -127,7 +127,7 @@ fn spell_facts(game: &Game, spell: ObjectId) -> (Vec<Target>, Option<i32>, Vec<S
     let x = (def.cost.x > 0).then_some(item.x as i32);
     // The log says "kicked" for this count, so it is the kicker's alone: an optional additional cost (`paid`: behold, blight,
     // bargain) is not a kicker, and its payment shows in the log as what it did (a card revealed, a creature sacrificed).
-    (game.state.targets(item).to_vec(), x, modes, i32::from(item.kicked), item.gift)
+    (game.state.targets(item).to_vec(), x, modes, crate::prompt::wire(item.kicked), item.gift)
 }
 
 impl Tracker {
@@ -184,7 +184,7 @@ impl Tracker {
             Event::Damage { target: Target::Object(object), amount, .. } => {
                 out.push(Proto::Damage { object, amount: amount as i32 });
             }
-            Event::Tapped { permanent } => out.push(Proto::Tap { object: permanent, tapped: true }),
+            Event::Tapped { permanent, .. } => out.push(Proto::Tap { object: permanent, tapped: true }),
             Event::Untapped { permanent } => out.push(Proto::Tap { object: permanent, tapped: false }),
             Event::SpellCast { spell, player, .. } => {
                 let (targets, x, modes, kicked, gift) = spell_facts(game, spell);
@@ -429,7 +429,7 @@ impl Teller<'_> {
                 // A card turned face down as it moves (cast by morph or disguise, CR 708.4; manifested or cloaked from a hand,
                 // CR 701.40a, 701.58a) is a new object no seat that may not look at it can tell from the others it could
                 // have been (CR 708.5, 708.6): a handle it held for the card is not carried over.
-                let hidden = !knows_face(&self.game.state, self.viewer, *new);
+                let hidden = !knows_face(self.game, self.viewer, *new);
                 let object = if to_seen || self.extra.contains(new) {
                     if existing.is_none() || hidden {
                         self.handles.handle(*new)

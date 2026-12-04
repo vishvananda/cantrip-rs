@@ -57,6 +57,7 @@ pub(crate) fn merge(cx: &mut Cx, item: &StackItem, target: ObjectId) -> R<()> {
         affordable: Vec::new(),
         additional_cost: false,
         repeat: false,
+        pawprints: Vec::new(),
     };
     let on_top = match cx.ask_core(item.controller, ask, false)? {
         Answer::Modes(chosen) => chosen.first().is_none_or(|&n| n == 0),
@@ -243,7 +244,7 @@ pub(crate) fn arrange_in_library(cx: &mut Cx, owner: PlayerId, group: &[ObjectId
     let ask = RequestKind::DistributeCards {
         source,
         cards: listed.clone(),
-        destinations: vec![Destination { kind: DestinationKind::LibraryTop, min: listed.len() as u8, max: listed.len() as u8, eligible: listed.clone() }],
+        destinations: vec![Destination { kind: DestinationKind::LibraryTop, min: listed.len() as u32, max: listed.len() as u32, eligible: listed.clone() }],
         may_shuffle: false,
     };
     let order = match cx.ask_rule(owner, ask) {
@@ -305,8 +306,12 @@ impl Query for AsText<'_> {
         crate::attach::host_allows(self, attachment, host, true)
     }
 
-    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId) -> bool {
-        self.q.enchanting_forbidden(host, aura)
+    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId, attaching: bool) -> bool {
+        self.q.enchanting_forbidden(host, aura, attaching)
+    }
+
+    fn ability_giver(&self, asker: &Asker) -> Option<ObjectId> {
+        self.q.ability_giver(asker)
     }
 
     fn can_untap(&self, permanent: ObjectId) -> bool {
@@ -317,12 +322,24 @@ impl Query for AsText<'_> {
         self.q.goaders(creature)
     }
 
+    fn colorless_as_damage_source(&self, source: ObjectId, colors: ColorSet) -> bool {
+        self.q.colorless_as_damage_source(source, colors)
+    }
+
     fn has_granted_way(&self, card: ObjectId) -> bool {
         self.q.has_granted_way(card)
     }
 
+    fn mana_could_pay(&self, mana: &[(Mana, u32, bool)], at_most: u32, cost: &ManaCost) -> bool {
+        crate::actions::mana_could_pay(mana, at_most, cost)
+    }
+
     fn producible_types(&self, permanent: ObjectId) -> (ColorSet, bool) {
         self.q.producible_types(permanent)
+    }
+
+    fn speculate_resolution(&self, item: Target, settled: &dyn Fn(&cantrip_api::Speculated<'_>) -> bool, visit: &mut dyn FnMut(&cantrip_api::Speculated<'_>) -> std::ops::ControlFlow<()>) -> cantrip_api::Speculation<()> {
+        self.q.speculate_resolution(item, settled, visit)
     }
 
     fn linked_card(&self, card: CardId) -> CardId {
@@ -343,6 +360,10 @@ impl Query for AsText<'_> {
 
     fn instructing(&self) -> Option<&StackItem> {
         self.q.instructing()
+    }
+
+    fn activation_under_way(&self) -> Option<ActivationUnderWay> {
+        self.q.activation_under_way()
     }
 
     fn effect_controller(&self) -> Option<PlayerId> {
@@ -395,6 +416,10 @@ impl Query for AsText<'_> {
 
     fn event_data(&self) -> [u32; 2] {
         self.q.event_data()
+    }
+
+    fn delayed_chosen(&self) -> Option<ChosenValue> {
+        self.q.delayed_chosen()
     }
 
     fn slot_opponent(&self) -> Option<PlayerId> {

@@ -569,6 +569,7 @@ fn partial_prevention_then_a_once_only_expansion_keeps_the_remaining_amount() {
             index: 0,
             to: Target::None,
             into: Target::None,
+            value: 0,
         },
         Duration::EndOfTurn,
     );
@@ -822,6 +823,7 @@ fn impossible_partial_redirection_does_not_consume_its_once_only_effect() {
             index: 0,
             to: Target::None,
             into: Target::None,
+            value: 0,
         },
         Duration::EndOfTurn,
     );
@@ -943,6 +945,7 @@ fn once_only_eye_replaces_every_eligible_component_after_partial_redirection() {
             index: 0,
             to: Target::None,
             into: Target::None,
+            value: 0,
         },
         Duration::EndOfTurn,
     );
@@ -955,6 +958,7 @@ fn once_only_eye_replaces_every_eligible_component_after_partial_redirection() {
             index: 0,
             to: Target::None,
             into: Target::None,
+            value: 0,
         },
         Duration::EndOfTurn,
     );
@@ -1073,6 +1077,7 @@ fn converging_position(armor: bool) -> (Game, ObjectId, ObjectId) {
             index: 0,
             to: Target::None,
             into: Target::None,
+            value: 0,
         },
         Duration::EndOfTurn,
     );
@@ -1193,7 +1198,7 @@ fn finite_prevention_stays_used_when_later_redirected_damage_converges() {
     let redirect = put(&mut g, &SPLIT_GRANT, YOU);
     put(&mut g, &URZA_ARMOR, THEM);
     let mut cx = cx(&mut g, source);
-    cx.add_effect(redirect, source, EffectKind::Replacement { card: cx.obj(redirect).card, index: 0, to: Target::None, into: Target::None }, Duration::EndOfTurn);
+    cx.add_effect(redirect, source, EffectKind::Replacement { card: cx.obj(redirect).card, index: 0, to: Target::None, into: Target::None, value: 0 }, Duration::EndOfTurn);
     cx.end_sentence();
     assert_eq!(cx.damage_together(&[(source, Target::Player(THEM), 3), (source, Target::Player(YOU), 2)]), [2, 2]);
     assert_eq!(cx.state().player(THEM).life, 16);
@@ -1225,7 +1230,7 @@ fn unlimited_prevention_also_prevents_new_arrivals_after_original_group_is_zero(
     let redirect = put(&mut g, &SPLIT_GRANT, YOU);
     put(&mut g, &PREVENT_ALL, THEM);
     let mut cx = cx(&mut g, source);
-    cx.add_effect(redirect, source, EffectKind::Replacement { card: cx.obj(redirect).card, index: 0, to: Target::None, into: Target::None }, Duration::EndOfTurn);
+    cx.add_effect(redirect, source, EffectKind::Replacement { card: cx.obj(redirect).card, index: 0, to: Target::None, into: Target::None, value: 0 }, Duration::EndOfTurn);
     cx.end_sentence();
     assert_eq!(cx.damage_together(&[(source, Target::Player(THEM), 2), (source, Target::Player(YOU), 2)]), [0, 0]);
     assert_eq!(cx.state().player(THEM).life, 20);
@@ -1247,7 +1252,7 @@ static QUANTITY_PROBE: CardDef = CardDef {
 fn filtered_damage(_: &dyn Query, _: ObjectId, event: &Event) -> Option<Fired> {
     match *event {
         Event::Damage { target: Target::Player(THEM), amount, kind, controller: YOU, .. }
-            if amount > 0 && kind.is_combat() && kind.colors().has(Color::Red) => Fired::about(Target::Player(THEM)),
+            if amount > 0 && kind.is_combat() && kind.own_colors().has(Color::Red) => Fired::about(Target::Player(THEM)),
         _ => None,
     }
 }
@@ -1342,9 +1347,9 @@ fn native_ability_copy_and_state_replay_keep_the_frozen_damage_payload() {
         assert_eq!(item.matched_damage_amount(), 2);
         assert_eq!(item.controller, THEM);
     }
-    let (undos, redos) = g.state.step_back(mark);
+    let redos = g.state.step_back(mark);
     assert_eq!(g.state, before);
-    g.state.step_forward(undos, redos);
+    g.state.step_forward(redos);
     assert_eq!(g.state.stack.last().unwrap().matched_damage_amount(), 2);
     let mut missing = original;
     missing.data[0] = 99;
@@ -1994,14 +1999,14 @@ fn printed_metropolis_reformer_gains_life_from_large_damage() {
         let trigger = *g.state.triggers.iter().find(|t| t.source == creature).unwrap();
         assert_eq!(trigger.event_amount, Some(amount));
         // Invoke the printed ability with the engine's captured trigger payload.
-        let item = StackItem {
+        let item = StackItem { chosen: None,
             instance: AbilityAcquisition::OWN, event_amount: trigger.event_amount,
             kind: StackKind::Triggered, object: trigger.source, ability: trigger.ability,
             controller: trigger.controller, inline_targets: [Target::None; cantrip_state::INLINE_TARGETS],
             target_count: 0, inline_spec_of: [0; cantrip_state::INLINE_TARGETS], x: 0, kicked: 0,
             counted: 0, paid: 0, modes: 0, way: 0, choice: 0, subject: trigger.subject,
             data: trigger.data, members: trigger.members, serial: 0, gift: None, opponent_choosing: None,
-            shares: StackItem::NO_SHARES, spill: 0, exile_instead: ExileInstead::Never,
+            shares: StackItem::NO_SHARES, spill: 0, exile_instead: ExileInsteads::NONE,
             flashback: false, attacking: false, since: 0, tapped_since: 0, copied: false,
             cast_known: u32::MAX, acquired: trigger.acquired, words: Words::NONE,
         };
@@ -2024,14 +2029,14 @@ fn printed_bloodthirsty_conqueror_gains_life_from_opponents_loss() {
         let trigger = *g.state.triggers.iter().find(|t| t.source == creature).unwrap();
         assert_eq!(trigger.data[0], amount);
         // Invoke the printed ability with the engine's captured trigger payload.
-        let item = StackItem {
+        let item = StackItem { chosen: None,
             instance: AbilityAcquisition::OWN, event_amount: trigger.event_amount,
             kind: StackKind::Triggered, object: trigger.source, ability: trigger.ability,
             controller: trigger.controller, inline_targets: [Target::None; cantrip_state::INLINE_TARGETS],
             target_count: 0, inline_spec_of: [0; cantrip_state::INLINE_TARGETS], x: 0, kicked: 0,
             counted: 0, paid: 0, modes: 0, way: 0, choice: 0, subject: trigger.subject,
             data: trigger.data, members: trigger.members, serial: 0, gift: None, opponent_choosing: None,
-            shares: StackItem::NO_SHARES, spill: 0, exile_instead: ExileInstead::Never,
+            shares: StackItem::NO_SHARES, spill: 0, exile_instead: ExileInsteads::NONE,
             flashback: false, attacking: false, since: 0, tapped_since: 0, copied: false,
             cast_known: u32::MAX, acquired: trigger.acquired, words: Words::NONE,
         };

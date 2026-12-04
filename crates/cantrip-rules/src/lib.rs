@@ -11,12 +11,20 @@ mod computed_x_tests;
 #[cfg(test)]
 mod ability_acquisition_identity_tests;
 #[cfg(test)]
+mod expend_tests;
+#[cfg(test)]
+mod forage_tests;
+#[cfg(test)]
 mod linked_created_tokens_tests;
 #[cfg(test)]
 mod delayed_capture_tests;
 #[cfg(test)]
 mod rebound_hand_tests;
 mod takeback;
+mod required;
+mod speculate;
+#[cfg(test)]
+mod speculate_tests;
 #[cfg(test)]
 mod base_power_tests;
 #[cfg(test)]
@@ -54,11 +62,15 @@ mod history_event_kind_tests;
 #[cfg(test)]
 mod untap_together_tests;
 #[cfg(test)]
+mod tap_by_tests;
+#[cfg(test)]
 mod attacking_tokens_tests;
 mod attach;
 #[cfg(test)]
 mod aura_identity_tests;
 mod counters;
+#[cfg(test)]
+mod effect_scope_tests;
 #[cfg(test)]
 mod combat_assignment_tests;
 mod day_night;
@@ -87,6 +99,12 @@ mod phasing;
 #[cfg(test)]
 mod any_color_spell_tests;
 #[cfg(test)]
+mod mana_cost_spend_rule_tests;
+#[cfg(test)]
+mod spend_any_mana_timing_tests;
+#[cfg(test)]
+mod spend_as_though_tests;
+#[cfg(test)]
 mod back_face_targets_tests;
 #[cfg(test)]
 mod cast_as_spell_tests;
@@ -102,6 +120,8 @@ mod permission_caption_tests;
 mod sideboard_tests;
 #[cfg(test)]
 mod morph_tests;
+#[cfg(test)]
+mod new_timestamp_tests;
 #[cfg(test)]
 mod face_down_reveal_tests;
 #[cfg(test)]
@@ -120,6 +140,8 @@ mod additional_phase_tests;
 mod surge_freerunning_tests;
 #[cfg(test)]
 mod control_at_once_tests;
+#[cfg(test)]
+mod control_ban_tests;
 #[cfg(test)]
 mod can_gain_life_tests;
 #[cfg(test)]
@@ -153,7 +175,13 @@ mod aura_sparing_protection_tests;
 #[cfg(test)]
 mod no_other_auras_tests;
 #[cfg(test)]
+mod no_new_auras_tests;
+#[cfg(test)]
+mod targeter_tests;
+#[cfg(test)]
 mod mode_counts_tests;
+#[cfg(test)]
+mod pawprint_tests;
 #[cfg(test)]
 mod special_action_cost_tests;
 #[cfg(test)]
@@ -167,6 +195,10 @@ mod x_mana_tests;
 #[cfg(test)]
 mod x_minimum_tests;
 #[cfg(test)]
+mod cost_choice_tests;
+#[cfg(test)]
+mod triggered_mana_tests;
+#[cfg(test)]
 mod x_defined_tests;
 #[cfg(test)]
 mod waterbend_cost_tests;
@@ -174,6 +206,10 @@ mod waterbend_cost_tests;
 mod together_targets_tests;
 #[cfg(test)]
 mod stale_move_tests;
+#[cfg(test)]
+mod library_cards_tests;
+#[cfg(test)]
+mod left_token_tests;
 #[cfg(test)]
 mod suspend_haste_tests;
 #[cfg(test)]
@@ -195,11 +231,19 @@ mod together_damage_tests;
 #[cfg(test)]
 mod land_play_rules_tests;
 #[cfg(test)]
+mod given_additional_trigger_tests;
+#[cfg(test)]
+mod trigger_on_stack_tests;
+#[cfg(test)]
 mod given_play_rule_tests;
+#[cfg(test)]
+mod given_way_tests;
 #[cfg(test)]
 mod exiled_with_permission_tests;
 #[cfg(test)]
 mod emblem_maker_tests;
+#[cfg(test)]
+mod secret_choice_tests;
 #[cfg(test)]
 mod instant_sorcery_entering_tests;
 #[cfg(test)]
@@ -239,6 +283,14 @@ mod end_combat_phase_tests;
 #[cfg(test)]
 mod own_text_tests;
 #[cfg(test)]
+mod token_plus_tests;
+#[cfg(test)]
+mod token_capacity_tests;
+#[cfg(test)]
+mod draw_doubler_tests;
+#[cfg(test)]
+mod proliferate_doubler_tests;
+#[cfg(test)]
 mod effect_text_tests;
 #[cfg(test)]
 mod resolved_damage_rule_tests;
@@ -251,6 +303,12 @@ mod mana_replacement_tests;
 mod mana_producible_tests;
 #[cfg(test)]
 mod replacement_instruction_tests;
+#[cfg(test)]
+mod unsuspect_tests;
+#[cfg(test)]
+mod cant_become_suspected_tests;
+#[cfg(test)]
+mod colorless_damage_source_tests;
 #[cfg(test)]
 mod damage_expansion_tests;
 #[cfg(test)]
@@ -265,6 +323,8 @@ mod multi_block_tests;
 #[cfg(test)]
 mod blocked_transition_tests;
 #[cfg(test)]
+mod the_ring_tests;
+#[cfg(test)]
 mod room_door_tests;
 #[cfg(test)]
 mod play_permission_tests;
@@ -276,6 +336,14 @@ mod convoked_tests;
 mod crewed_tests;
 #[cfg(test)]
 mod cycled_tests;
+#[cfg(test)]
+mod control_look_back_tests;
+#[cfg(test)]
+mod bent_event_tests;
+#[cfg(test)]
+mod discover_event_tests;
+#[cfg(test)]
+mod explore_event_tests;
 #[cfg(test)]
 mod counters_putter_tests;
 #[cfg(test)]
@@ -322,6 +390,8 @@ mod cumulative_mana_tests;
 #[cfg(test)]
 mod counter_ceiling_tests;
 #[cfg(test)]
+mod identical_replacement_tests;
+#[cfg(test)]
 mod counter_maximum_tests;
 #[cfg(test)]
 mod wide_number_tests;
@@ -337,12 +407,14 @@ mod untap_bans_tests;
 mod untap_others_tests;
 #[cfg(test)]
 mod commander_tests;
+#[cfg(test)]
+mod command_zone_tests;
 mod validate;
 
 use cantrip_api::*;
 use cantrip_state::{Frame, FrameKind, Mark, Rng};
 
-pub use actions::{activation_costs, revealed_companion, alternative_cast_total, cast_costs, cast_face_of, cast_total, describe, exile_cast_texts, granted_cast_cost, life_for_cast, granted_cast_total, special_action_costs, sacrifices_for_reduction, most_affordable_x, replaced_mana_yields, options_with_mana_to_spare, payment_mana_options_with_mana_to_spare};
+pub use actions::{own_special_actions, own_special_action_cost, OwnSpecialAction, activation_alternative, activation_costs, revealed_companion, alternative_cast_total, cast_costs, cast_face_of, cast_total, describe, exile_cast_texts, granted_cast_cost, life_for_cast, granted_cast_total, special_action_costs, sacrifices_for_reduction, most_affordable_x, replaced_mana_yields, options_with_mana_to_spare, payment_mana_options_with_mana_to_spare};
 pub use validate::{check as check_answer, default_name, distribution_problem, name_problem, nameable, selection_verdict, first_choices, attack_targets};
 pub use turn::{counted_mulligans, eligible_companions};
 pub use layers::{ApplyContract, apply_contract_check, chars, control_order, live, summoning_sick};
@@ -357,7 +429,8 @@ pub struct Game {
     pub tree: tree::Tree,
     pub at: tree::NodeId,
     pub cards: &'static CardTable,
-    /// Check that every rollback restores the state exactly (slow; for tests). See [`Game::verifying`].
+    /// Check that every rollback restores the state exactly, and that going up the game tree and back down makes the
+    /// journal again as it was written (slow; for tests). See [`Game::verifying`].
     pub verify: bool,
     /// The most events the game records: one that reaches it is a draw (`MAX_GAME_EVENTS`). Smaller in a test.
     pub max_events: usize,
@@ -375,9 +448,10 @@ pub struct Game {
     /// 113.7a). Off while the engine asks other abilities - triggers, replacement effects, state triggers, durations -
     /// in the middle of them: those are their own text, the source's now. Bookkeeping of a call, not of the game.
     pub(crate) own_text: std::cell::Cell<bool>,
-    /// The resolved replacement/prevention whose follow-up instructions are running. Bookkeeping of a call only;
-    /// other abilities asked during it read their own text, as with a resolving stack ability.
-    pub(crate) effect_words: std::cell::Cell<Option<(ObjectId, Words)>>,
+    /// The resolved replacement/prevention whose follow-up instructions are running: its source, the words it was made with,
+    /// and the number it fixed as it was made (`EffectKind::Replacement`'s `value`, `Query::replacement_value`). Bookkeeping
+    /// of a call only; other abilities asked during it read their own text, as with a resolving stack ability.
+    pub(crate) effect_words: std::cell::Cell<Option<(ObjectId, Words, u32)>>,
     /// The replacement effects that applied to the zone changes being worked out, with more to do once those have happened
     /// (`ReplacementDef::afterward`, CR 614.6), in the order they applied. Each move or creation keeps its own and does them
     /// once it is announced (`ops`). Bookkeeping of a call, not of the game.
@@ -390,6 +464,10 @@ pub struct Game {
     /// The current immediate mana ability's history anchors (CR 605.3, 611.2b), scoped with its activation X.
     /// Bookkeeping of this call, never per-card remembered state; nested abilities restore the enclosing interval.
     mana_interval: Option<ManaInterval>,
+    /// The activated ability being activated now (CR 602.2), from its announcement to the end of paying its costs, the mana
+    /// abilities that pay them included (`Query::activation_under_way`). Bookkeeping of this call, never per-card state;
+    /// restored as the activation ends, however it ends.
+    pub(crate) activation: Option<cantrip_api::ActivationUnderWay>,
     /// The permanent dependencies currently being read for CR 106.7. Bookkeeping of a query, not game state:
     /// a dependency with no independently defined output supplies no type (CR 106.5).
     pub(crate) producible_path: std::cell::RefCell<Vec<ObjectId>>,
@@ -398,6 +476,14 @@ pub struct Game {
     /// What the run under way has done with mana abilities, for taking an action back without reversing the ones that may
     /// not be (`takeback`, CR 733.1). Bookkeeping of a run, not of the game.
     pub(crate) takeback: takeback::Takeback,
+    /// The continuous effect the instruction under way is making (`Cx::instruction`, CR 611.2a, 613.6): `Some` while an
+    /// instruction is open, holding the timestamp of the effect once its first change of a layer has begun (CR 613.7b);
+    /// every other change of a layer the instruction makes takes it too, whatever object it names as its source (a loop
+    /// over objects that are each their own source), and the layers make one effect of the changes from one source on one
+    /// object (`layers::collect_entries`). A sentence's end (`end_sentence`), a replacement's own instructions and a mana
+    /// ability activated or resolving within the instruction (`Cx::with_mana_interval`) begin another. None outside an
+    /// instruction. Bookkeeping of a call.
+    pub(crate) effect_scope: Option<Option<u32>>,
 }
 
 /// An immediate mana ability's own declaration, final {T} cost and resolution boundaries (CR 605.3, 611.2b).
@@ -409,6 +495,14 @@ struct ManaInterval {
     tapped_since: u32,
     resolution: u32,
     cost_objects: Vec<(usize, cantrip_api::CostPart, ObjectId)>,
+    /// The spans of the history the mana abilities done within this one took up (CR 605.3b), whose events their own ends
+    /// looked at for triggered mana abilities (`actions::activation_triggers`): not looked at again as this one ends.
+    nested: Vec<(u32, u32)>,
+    /// The triggered mana abilities that events of this one which look back in time triggered (CR 603.10a: a sacrifice that
+    /// paid its cost), found as any triggered ability is (`settle::collect_batch`, the permanents as they were just before
+    /// each event), each with the history's head as it was found: they resolve as it ends (CR 605.4a,
+    /// `actions::activation_triggers`), never on the stack.
+    found: Vec<(u32, cantrip_state::PendingTrigger)>,
 }
 
 /// When the state triggers judge a change that records no event (CR 603.8: a state trigger "triggers as soon as the game
@@ -475,8 +569,9 @@ impl Clone for Game {
             history_end: self.history_end,
             check: StateCheck::NONE,
             spells_as_cast: Default::default(),
-            own_text: Default::default(), producible_path: Default::default(), hypothetical_chance: None, effect_words: Default::default(), afterward: Vec::new(), mana_activation_x: None, mana_rider: 0, mana_interval: None,
+            own_text: Default::default(), producible_path: Default::default(), hypothetical_chance: None, effect_words: Default::default(), afterward: Vec::new(), mana_activation_x: None, mana_rider: 0, mana_interval: None, activation: None,
             takeback: Default::default(),
+            effect_scope: None,
         }
     }
 }
@@ -497,8 +592,9 @@ impl Game {
             check: StateCheck::NONE,
             spells_as_cast: Default::default(),
             own_text: Default::default(), producible_path: Default::default(), hypothetical_chance: None,
-            effect_words: Default::default(), afterward: Vec::new(), mana_activation_x: None, mana_rider: 0, mana_interval: None,
+            effect_words: Default::default(), afterward: Vec::new(), mana_activation_x: None, mana_rider: 0, mana_interval: None, activation: None,
             takeback: Default::default(),
+            effect_scope: None,
         }
     }
 }
@@ -532,6 +628,30 @@ pub struct Setup {
     pub commander: bool,
     /// Each seat's designated commander cards, separate from its library deck.
     pub commanders: Vec<Vec<CardId>>,
+    /// What a variant sets of each seat's start (CR 103.4, 103.5, 402.2, 902.3): its starting life, its hand sizes and
+    /// the emblems it begins the game with. A seat with no entry starts as the format says.
+    pub variant: Vec<SeatVariant>,
+}
+
+/// What a variant sets of one seat's start, each where it differs from the format's (CR 103.4, 103.5a, 902.3-902.5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeatVariant {
+    /// The seat's starting life total (CR 103.4): otherwise 20, or 40 in Commander (CR 103.4c).
+    pub starting_life: Option<i32>,
+    /// The seat's starting hand size, the cards it draws for its opening hand and each mulligan (CR 103.5, 103.5a):
+    /// otherwise seven. At most `Player::MOST_STARTING_HAND_SIZE`.
+    pub starting_hand_size: Option<u8>,
+    /// The seat's maximum hand size before any effect sets it (CR 402.2, 902.5b): otherwise seven.
+    pub maximum_hand_size: Option<u32>,
+    /// The emblems the seat begins the game with in the command zone, as a Vanguard player begins with their vanguard
+    /// card there (CR 902.3): each a definition with no card type, whose abilities function from the command zone
+    /// (CR 114.4), owned and controlled by the seat (CR 902.6). They are there before the starting player is chosen.
+    pub emblems: Vec<CardId>,
+}
+
+impl SeatVariant {
+    /// The largest starting hand size a variant may set (`Player::MOST_STARTING_HAND_SIZE`).
+    pub const MOST_STARTING_HAND_SIZE: u8 = cantrip_state::Player::MOST_STARTING_HAND_SIZE;
 }
 
 /// A deal with nothing in it, for building on: a Freeform game, with no minimum deck size, every other field empty.
@@ -548,6 +668,7 @@ impl Default for Setup {
             opening_chooser: None,
             commander: false,
             commanders: Vec::new(),
+            variant: Vec::new(),
         }
     }
 }
@@ -593,6 +714,22 @@ impl Game {
                 });
             }
         }
+        // What a variant sets of a seat's start replaces what the format says (CR 103.4, 103.5a, 902.4, 902.5).
+        for (seat, variant) in setup.variant.iter().enumerate().take(players) {
+            state.update_player(PlayerId(seat as u8), |player| {
+                if let Some(life) = variant.starting_life {
+                    player.life = life;
+                    player.starting_life = life;
+                }
+                if let Some(size) = variant.starting_hand_size {
+                    debug_assert!(size <= cantrip_state::Player::MOST_STARTING_HAND_SIZE, "a starting hand size of {size}: the deal should have refused it");
+                    player.starting_hand_size = size;
+                }
+                if let Some(size) = variant.maximum_hand_size {
+                    player.maximum_hand_size = size;
+                }
+            });
+        }
         state.outside_supply = setup.basic_lands_outside.clone();
         state.minimum_deck_size = setup.minimum_deck_size;
         let mut companions: Vec<(PlayerId, ObjectId)> = Vec::new();
@@ -636,7 +773,7 @@ impl Game {
             t.priority = chooser;
         });
 
-        let mut game = Game { state, log: Vec::new(), tree: tree::Tree::new(), at: tree::NodeId::ROOT, cards, verify: false, max_events: MAX_GAME_EVENTS, history_end: None, check: StateCheck::NONE, spells_as_cast: Default::default(), own_text: Default::default(), producible_path: Default::default(), hypothetical_chance: None, effect_words: Default::default(), afterward: Vec::new(), mana_activation_x: None, mana_rider: 0, mana_interval: None, takeback: Default::default() };
+        let mut game = Game { state, log: Vec::new(), tree: tree::Tree::new(), at: tree::NodeId::ROOT, cards, verify: false, max_events: MAX_GAME_EVENTS, history_end: None, check: StateCheck::NONE, spells_as_cast: Default::default(), own_text: Default::default(), producible_path: Default::default(), hypothetical_chance: None, effect_words: Default::default(), afterward: Vec::new(), mana_activation_x: None, mana_rider: 0, mana_interval: None, activation: None, takeback: Default::default(), effect_scope: None };
         // CR 103.2b: the companion chosen as the deck was built is revealed once the starting player is known, if the starting
         // deck - the library as dealt - fulfils its condition; one that doesn't is a sideboard card, and nothing is said of it.
         for (p, id) in companions {
@@ -644,13 +781,25 @@ impl Game {
                 game.state.update_player(p, |pl| pl.companion_to_reveal = Some(id));
             }
         }
+        // CR 902.3: a variant's emblems are in the command zone before the game begins, each seat's in turn, in the order
+        // given; their abilities function from there (CR 114.4).
+        for (seat, variant) in setup.variant.iter().enumerate().take(players) {
+            if variant.emblems.is_empty() {
+                continue;
+            }
+            let mut cx = Cx { g: &mut game, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
+            for &emblem in &variant.emblems {
+                ops::begin_with_emblem(&mut cx, emblem, PlayerId(seat as u8));
+            }
+        }
         if real {
             game.state.frame_push(Frame::new(FrameKind::Opening));
         } else {
-            // A scenario's deal: seven each, in turn order, kept.
+            // A scenario's deal: each seat's starting hand size, seven unless a variant says otherwise, in turn order, kept.
             for p in game.state.apnap().collect::<Vec<_>>() {
+                let size = game.state.player(p).starting_hand_size;
                 let mut cx = Cx { g: &mut game, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
-                for _ in 0..7 {
+                for _ in 0..size {
                     ops::draw(&mut cx, p);
                 }
                 game.state.update_player(p, |pl| pl.kept = true);
@@ -736,11 +885,14 @@ impl Game {
             let objects_mark = self.state.objects.len();
 
             let kind = self.state.agenda[at].kind;
+            // No instruction is open as a frame begins, even after a host caught a panic in one (`effect_scope`).
+            self.effect_scope = None;
             let (flow, asked_at) = {
                 let mut cx = Cx { g: self, frame: at, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
                 let flow = match kind {
                     FrameKind::Opening => turn::opening(&mut cx),
                     FrameKind::BeginStep => turn::begin_step(&mut cx),
+                    FrameKind::EmptyMana => turn::empty_mana_step(&mut cx),
                     FrameKind::Priority => turn::priority(&mut cx),
                     FrameKind::Settle => settle::settle(&mut cx),
                     FrameKind::Act { player } => actions::act(&mut cx, player),
@@ -869,6 +1021,10 @@ impl Game {
             return Ok(());
         }
         validate::check(self, &pending, &answer)?;
+        // A required cast's choice that has already led to an attempt that could not be completed (`required`).
+        if required::refuses(self, at, &pending.kind, &answer) {
+            return Err(Rejected("that choice can't complete the cast, which has to be made: choose another".into()));
+        }
         let here = self.marks();
         self.tree.close(self.at, here);
         // A run answered without stages is redone from its start, so the events it had recorded are thrown away and
@@ -922,6 +1078,11 @@ impl Game {
             // game quadratic (a 256-round loop to a draw took a minute).
             let from = self.tree.start(child).1;
             let (state, len, tail) = (self.state.clone(), self.log.len(), self.log[from.min(self.log.len())..].to_vec());
+            // The journal as the answer wrote it, from where the child began: coming back down journals each write's
+            // undo entry again from the entry that redoes it (`GameState::step_forward`), and the journal made again
+            // must undo to the same states as the one written, entry by entry.
+            let child_mark = self.tree.start(child).0;
+            let mut written = self.state.clone_with_journal_from(child_mark);
             let parent = self.tree.parent(child).expect("a parent");
             self.goto(parent);
             assert_eq!(self.log.len(), here.1, "going back up to the node the answer was given at did not restore its history");
@@ -930,6 +1091,18 @@ impl Game {
                 self.state == state && self.log.len() == len && self.log[from.min(len)..] == tail[..],
                 "moving through the game tree did not restore the position"
             );
+            let mut redone = self.state.clone_with_journal_from(child_mark);
+            assert_eq!(written.mark(), redone.mark(), "coming back down did not journal as many entries as the answer wrote");
+            // The frames' marks too, which are no part of a position's equality: an answer reverts to them.
+            let marks = |s: &GameState| s.agenda.iter().map(|f| (f.mark, f.log_mark)).collect::<Vec<_>>();
+            for mark in (child_mark.0..redone.mark().0).rev() {
+                written.rollback(Mark(mark));
+                redone.rollback(Mark(mark));
+                assert!(
+                    written == redone && marks(&written) == marks(&redone),
+                    "the journal made again coming back down does not undo to the states the answer's did"
+                );
+            }
         }
         Ok(())
     }
@@ -958,18 +1131,28 @@ impl Game {
         let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
         for &node in from[shared..].iter().rev() {
             let (mark, events_from) = self.tree.start(node);
-            let (undos, redos) = self.state.step_back(mark);
+            let redos = self.state.step_back(mark);
             let events = self.log.split_off(events_from);
             self.log.extend_from_slice(self.tree.displaced(node));
-            self.tree.put_away(node, undos, redos, events);
+            self.tree.put_away(node, redos, events);
         }
         for &node in &to[shared..] {
-            let (undos, redos, events) = self.tree.take_back(node);
-            self.state.step_forward(undos, redos);
+            let (redos, events) = self.tree.take_back(node);
+            self.state.step_forward(redos);
             self.log.truncate(self.tree.start(node).1);
             self.log.extend(events);
         }
         self.at = target;
+    }
+
+    /// Lets go of the tree's nodes that are not on the way to one of `keep` or to where the game is (`tree::Tree::prune`):
+    /// for a search's fork whose search will only ever go back to those (`cantrip_ai::search`, a kept tree re-rooted).
+    /// An answer that led to a node let go is played out again when it is given again, to the same position; its
+    /// requests are then asked under new ids, the request counter being no part of a position. The nodes let go.
+    pub fn prune(&mut self, keep: &[tree::NodeId]) -> usize {
+        let mut keep = keep.to_vec();
+        keep.push(self.at);
+        self.tree.prune(&keep)
     }
 
     /// The game ends from outside its rules with `outcome`, whatever is being asked of whom: a draw its players agree to (CR
@@ -1080,7 +1263,7 @@ impl Game {
         let state = self.state.clone_with_journal_from(floor);
         let root = self.tree.next();
         let tree = tree::Tree::rooted(root, (state.mark(), self.log.len()));
-        Game { state, log: self.log.clone(), tree, at: root, cards: self.cards, verify: self.verify, max_events: self.max_events, history_end: None, check: StateCheck::NONE, spells_as_cast: Default::default(), own_text: Default::default(), producible_path: Default::default(), hypothetical_chance: None, effect_words: Default::default(), afterward: Vec::new(), mana_activation_x: None, mana_rider: 0, mana_interval: None, takeback: Default::default() }
+        Game { state, log: self.log.clone(), tree, at: root, cards: self.cards, verify: self.verify, max_events: self.max_events, history_end: None, check: StateCheck::NONE, spells_as_cast: Default::default(), own_text: Default::default(), producible_path: Default::default(), hypothetical_chance: None, effect_words: Default::default(), afterward: Vec::new(), mana_activation_x: None, mana_rider: 0, mana_interval: None, activation: None, takeback: Default::default(), effect_scope: None }
     }
 
     /// Gives the game's generator another seed (`GameState::reseed`): a fork for search that must not shuffle or roll
@@ -1172,6 +1355,7 @@ impl Game {
                     must_attack: c.must_attack,
                     attacking: false,
                     enchanted: false,
+                    suspected: false,
                     blocked_creatures: Default::default(),
                     blocking_creatures: Default::default(),
                     banded_creatures: Default::default(),
@@ -1202,6 +1386,7 @@ impl Game {
                 Event::AbilityActivated { source, ability, .. }
                 | Event::Resolved { source, ability, .. }
                 | Event::Triggered { source, ability }
+                | Event::TriggerOnStack { source, ability, .. }
                 | Event::ModesChosen { source, ability, .. }
                 | Event::Done { source, ability, .. } => patch(*source, ability),
                 _ => {}
@@ -1312,9 +1497,14 @@ impl Game {
 
     /// The parts of the ordinary mana in `player`'s pool that a rule tells apart from other mana (CR 106.3; a source, and
     /// the "when that mana is spent" ability that rides its mana, 0 for none): mana the player spends only by choosing it,
-    /// which the pool shows as that source's.
+    /// which the pool shows as that source's. While the player is asked to pay for something (`RequestKind::PayCosts`), the
+    /// rules of what they pay for are asked too, as the payment asks them: the parts it offers are the parts shown.
     pub fn mana_told_apart(&self, player: PlayerId) -> Vec<cantrip_state::ManaPart> {
-        static_rules::mana_told_apart(self, self.cards, player)
+        let paying = match self.pending() {
+            Some(Request { player: p, kind: RequestKind::PayCosts { source, .. }, .. }) if *p == player => *source,
+            _ => ObjectId::NONE,
+        };
+        static_rules::mana_told_apart(self, self.cards, player, paying)
     }
 
     /// Continuous public hand visibility, independent of a one-time reveal action.
@@ -1331,6 +1521,12 @@ impl Game {
     /// Whether `player` may look at the top card of their library any time (CR 401.2), as a permanent they control says.
     pub fn may_look_at_library_top(&self, player: PlayerId) -> bool {
         actions::may_look_at_library_top(self, self.cards, player)
+    }
+
+    /// Whether `player` may look at `id`, a face-down permanent on the battlefield, as a rule says (CR 708.5): Found Footage,
+    /// Lumbering Laundry's ability. Their own they see anyway (`visibility::knows_face`).
+    pub fn may_look_at_face_down(&self, player: PlayerId, id: ObjectId) -> bool {
+        actions::may_look_at_face_down(self, self.cards, player, id)
     }
 
     /// The top eligible for an authorized look/reveal, unless CR 401.5 keeps it hidden.
@@ -1464,6 +1660,27 @@ impl<'a> Cx<'a> {
     }
 
     pub fn ask_core(&mut self, player: PlayerId, kind: RequestKind, may_cancel: bool) -> R<Answer> {
+        // A question of a required cast's (`required`): asked without its dead answers, and a dead end where every answer is.
+        if required::searching(self.g, self.frame) {
+            return self.ask_core_required(player, kind, may_cancel);
+        }
+        self.ask_core_free(player, kind, may_cancel)
+    }
+
+    /// `ask_core` for a question of a required cast's (`required`), off the ordinary path.
+    #[cold]
+    #[inline(never)]
+    fn ask_core_required(&mut self, player: PlayerId, kind: RequestKind, may_cancel: bool) -> R<Answer> {
+        let Ok(kind) = required::narrow(self.g, self.frame, player, kind) else { return Err(Stop::Cancel) };
+        let shape = kind.clone();
+        let answer = self.ask_core_free(player, kind, may_cancel)?;
+        required::walked(self.g, self.frame, &shape, &answer);
+        Ok(answer)
+    }
+
+    /// `ask_core` without a required cast's narrowing: its body, in `ask_core` itself on the ordinary path.
+    #[inline(always)]
+    fn ask_core_free(&mut self, player: PlayerId, kind: RequestKind, may_cancel: bool) -> R<Answer> {
         // A mana ability activated again as a take-back keeps it (`takeback`, CR 733.1): the answer it was given then.
         if let Ok(scripted) = takeback::scripted_answer(self.g) {
             loops::asked(&mut self.g.state, &kind);
@@ -1474,6 +1691,9 @@ impl<'a> Cx<'a> {
             }
             return Ok(answer);
         }
+        // An action whose payment has made hidden information known may not be taken back (`takeback::may_take_back`, CR
+        // 733.1): its player is offered no cancel.
+        let may_cancel = may_cancel && takeback::may_take_back(self.g);
         // A real choice, asked or answered on a re-run, ends a run of passes (`loops`; RX-4).
         // A player who conceded at this point of the run leaves the game here, on every replay (`Game::concede`).
         let any_conceded = !self.g.state.agenda[self.frame].conceded.is_empty();
@@ -1560,6 +1780,38 @@ impl<'a> Cx<'a> {
         Err(Stop::Suspend)
     }
 
+    /// Whether nothing this run does from here on can matter: it has put a question to a player that it could not stop at
+    /// (`asked_at`: which replacement effect applies first, a "you may ... instead") and goes on only with a default answer
+    /// no one gave, to be wound back to where the question was asked once it ends (`Game::run`) and run again with the
+    /// answer. Every way that run can end is that: one that returns with the question waiting, or stops at a later
+    /// question, which finds it waiting. So the work it would do is thrown away whatever it is - the 2^K draws K "draw two
+    /// cards instead" make of one (#3451) - and is not done.
+    ///
+    /// Only where nothing can keep that work or wind the run back past its question instead: in a frame not written in
+    /// stages (a staged run that stops keeps what it did, `ask_then`), not an announcement (one given up is taken back to
+    /// where it began, `Stop::Cancel`), with no action under way that began before the question (a cast or payment an
+    /// effect makes, a mana ability activated for one, a declaration with costs: a take-back winds it back to its start,
+    /// before the question, `takeback::none_under_way_since_before`), and outside a hypothetical game whose chance is
+    /// enumerated (a speculation or a judge of mana counts the chance operations its runs meet).
+    #[inline]
+    pub(crate) fn past_its_question(&self) -> bool {
+        match self.asked_at {
+            None => false,
+            Some((asked, _)) => self.question_waits_unkept(asked),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn question_waits_unkept(&self, asked: Mark) -> bool {
+        let Some(frame) = self.g.state.agenda.get(self.frame) else { return false };
+        frame.pending.is_some()
+            && !frame.staged
+            && !matches!(frame.kind, FrameKind::Act { .. })
+            && self.g.hypothetical_chance.is_none()
+            && takeback::none_under_way_since_before(self.g, asked)
+    }
+
     /// Whether a question shows its player the cards it names (`shown`).
     fn shows(kind: &RequestKind) -> bool {
         matches!(
@@ -1584,6 +1836,14 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// A delayed triggered ability is created (CR 603.7) about `subject`, carrying `chosen` (`Delayed::chosen`).
+    fn delayed(&mut self, when: DelayedWhen, source: ObjectId, controller: PlayerId, ability: AbilityRef, subject: Target, chosen: Option<ChosenValue>) {
+        let since = self.g.log.len() as u32;
+        let acquired = self.resolving_acquired(source);
+        let words = Some(Query::words(&*self, source));
+        self.g.state.delayed_push(cantrip_state::Delayed { when, source, controller, ability, subject, members: cantrip_state::Span::default(), since, acquired, words, unless: None, chosen });
+    }
+
     /// A reflexive triggered ability triggers (CR 603.12): `count` is the number its "that many" counts, if it has one.
     fn reflexive(&mut self, source: ObjectId, controller: PlayerId, ability: AbilityRef, subject: Target, count: Option<u32>, objects: &[ObjectId]) {
         // A reflexive triggered ability is an ordinary one (CR 603.12): its intervening "if" must hold for it to trigger at all
@@ -1596,7 +1856,7 @@ impl<'a> Cx<'a> {
             return;
         }
         let members = self.g.state.members_push(objects);
-        self.g.state.trigger_push(cantrip_state::PendingTrigger { event_amount: None,
+        self.g.state.trigger_push(cantrip_state::PendingTrigger { chosen: None, cause: None, event_amount: None,
             source,
             ability,
             controller,
@@ -1681,7 +1941,20 @@ impl<'a> Cx<'a> {
             other => other,
         };
         let controller = self.effect_controller().unwrap_or(self.g.state.obj(source).controller);
-        let timestamp = self.g.state.timestamp();
+        // The changes of layers one instruction makes are made at one time, the timestamp its first took (CR 613.7b,
+        // `effect_scope`); the layers apply those from one source on one object as one effect (CR 613.6,
+        // `layers::collect_entries`). A replacement or prevention effect, found by its timestamp, has one of its own, as
+        // does what a mana ability activated within the instruction makes (`with_mana_interval` begins its own scope).
+        let layered = layers::effect_layer(kind).is_some();
+        let timestamp = match self.g.effect_scope {
+            Some(Some(shared)) if layered => shared,
+            Some(None) if layered => {
+                let first = self.g.state.timestamp();
+                self.g.effect_scope = Some(Some(first));
+                first
+            }
+            _ => self.g.state.timestamp(),
+        };
         let words = self.granting_words(source, kind);
         let effect = ContinuousEffect { source, controller, timestamp, affected, kind, duration, words };
         // A duration already over as the effect would begin never starts, and the effect does nothing (CR 611.2b).
@@ -1721,9 +1994,18 @@ impl<'a> Cx<'a> {
 
     /// Carries out `f` as one instruction (`StateCheck`): what it changes with no event is judged once it is done, and, within
     /// a resolution, is one change however many it makes.
+    /// The outermost one open is the unit of one continuous effect too (`effect_scope`, CR 613.6): every change of a layer
+    /// it makes from one source is a part of that effect, until a sentence ends inside it (`end_sentence`).
     pub(crate) fn instruction<T>(&mut self, f: impl FnOnce(&mut Self) -> T, done: impl FnOnce(&T) -> bool) -> T {
+        let outermost = self.g.effect_scope.is_none();
+        if outermost {
+            self.g.effect_scope = Some(None);
+        }
         self.g.check.depth = self.g.check.depth.saturating_add(1);
         let result = f(self);
+        if outermost {
+            self.g.effect_scope = None;
+        }
         let check = &mut self.g.check;
         check.depth = check.depth.saturating_sub(1);
         if check.resolving.is_some() && check.depth == 1 && std::mem::take(&mut check.open) {
@@ -1801,19 +2083,26 @@ impl<'a> Cx<'a> {
     /// Random choices in a hypothetical resolution branch over every possible outcome (CR 106.7, 705, 706).
     /// Actual games keep their ordinary generator and scripted faces.
     fn roll_face(&mut self, sides: u32) -> u32 {
-        if let Some(chance) = self.g.hypothetical_chance.as_mut() {
-            chance.choose(sides, self.cursor) + 1
+        if self.g.hypothetical_chance.is_some() {
+            self.chance(sides) + 1
         } else {
             self.g.state.roll_die(sides)
         }
     }
 
     pub(crate) fn random_below(&mut self, bound: u32) -> u32 {
-        if let Some(chance) = self.g.hypothetical_chance.as_mut() {
-            chance.choose(bound, self.cursor)
+        if self.g.hypothetical_chance.is_some() {
+            self.chance(bound)
         } else {
             self.g.state.random(bound)
         }
+    }
+
+    /// A chance operation's outcome in a hypothetical run (`actions::HypotheticalChance`), one of `count`.
+    fn chance(&mut self, count: u32) -> u32 {
+        let run = speculate::Run::of(self);
+        let cursor = self.cursor;
+        self.g.hypothetical_chance.as_mut().map_or(0, |chance| chance.choose(count, cursor, run))
     }
     pub fn record(&mut self, event: Event) {
         self.record_only(event);
@@ -1899,7 +2188,7 @@ impl<'a> Cx<'a> {
         let Some(frame) = self.g.state.agenda.get(self.frame) else { return Cause::Rules };
         match frame.kind {
             FrameKind::Act { player } => Cause::Player(player),
-            FrameKind::BeginStep | FrameKind::Opening => Cause::Turn,
+            FrameKind::BeginStep | FrameKind::Opening | FrameKind::EmptyMana => Cause::Turn,
             FrameKind::Resolve { .. } => match self.resolving() {
                 Some(item) if item.kind == StackKind::Spell => Cause::Spell(item.object),
                 Some(item) => Cause::Ability { source: item.object, ability: item.ability },
@@ -1936,14 +2225,46 @@ impl<'a> Cx<'a> {
     /// activation even if this one suspends or cannot pay its costs (CR 605.3, 107.3k, 611.2b).
     pub(crate) fn with_mana_interval<T>(&mut self, source: ObjectId, f: impl FnOnce(&mut Self) -> T) -> T {
         let head = self.g.log.len() as u32;
-        let outer_interval = self.g.mana_interval.replace(ManaInterval { source, since: head, tapped_since: head, resolution: head, cost_objects: Vec::new() });
+        let outer_interval = self.g.mana_interval.replace(ManaInterval { source, since: head, tapped_since: head, resolution: head, cost_objects: Vec::new(), nested: Vec::new(), found: Vec::new() });
         let outer_x = self.g.mana_activation_x.take();
         let outer_rider = std::mem::take(&mut self.g.mana_rider);
+        // A mana ability activated or resolving within an instruction (paying a cost the resolving ability asks for) is
+        // another ability's: the continuous effects it makes are never parts of the instruction's (CR 613.6, `effect_scope`).
+        let outer_effect = self.g.effect_scope.take();
         let done = f(self);
+        self.g.effect_scope = outer_effect;
         self.g.mana_rider = outer_rider;
         self.g.mana_activation_x = outer_x;
         self.g.mana_interval = outer_interval;
+        let end = self.g.log.len() as u32;
+        if let Some(outer) = &mut self.g.mana_interval
+            && end > head
+        {
+            outer.nested.push((head, end));
+        }
         done
+    }
+
+    /// Whether a mana ability is being activated or is resolving (CR 605.3, 605.4a): what happens now is part of it, and the
+    /// triggered mana abilities it triggers (CR 605.1b) resolve as it ends rather than wait on the stack.
+    pub(crate) fn within_mana_ability(&self) -> bool {
+        self.g.mana_interval.is_some()
+    }
+
+    /// A triggered mana ability that an event of the mana ability under way triggered (CR 605.1b), kept to resolve as that
+    /// ends (CR 605.4a, `ManaInterval::found`). False, and kept nowhere, when no mana ability is under way.
+    pub(crate) fn mana_trigger_found(&mut self, trigger: cantrip_state::PendingTrigger) -> bool {
+        let head = self.g.log.len() as u32;
+        let Some(interval) = &mut self.g.mana_interval else { return false };
+        interval.found.push((head, trigger));
+        true
+    }
+
+    /// The first of the triggered mana abilities kept for the mana ability under way (`mana_trigger_found`) that was found by
+    /// the history's position `at`, taken out to resolve.
+    pub(crate) fn take_mana_trigger_found(&mut self, at: u32) -> Option<cantrip_state::PendingTrigger> {
+        let interval = self.g.mana_interval.as_mut()?;
+        if interval.found.first().is_some_and(|&(head, _)| head <= at) { Some(interval.found.remove(0).1) } else { None }
     }
 
     /// CR 107.4h: current characteristics at production, including LKI if the source has left (CR 608.2h).
@@ -1994,7 +2315,7 @@ impl<'a> Cx<'a> {
     /// Execute the remaining instructions of a resolved effect using its creation text.
     pub(crate) fn effect_text<T>(&mut self, effect: &ContinuousEffect, f: impl FnOnce(&mut Self) -> T) -> T {
         self.own_text(true, |cx| {
-            cx.g.effect_words.set(Some((effect.source, effect.words)));
+            cx.g.effect_words.set(Some((effect.source, effect.words, effect.kind.replacement_value())));
             f(cx)
         })
     }
@@ -2025,12 +2346,20 @@ impl Drop for OthersText<'_> {
 }
 
 impl Query for Game {
+    fn activation_under_way(&self) -> Option<ActivationUnderWay> {
+        self.activation
+    }
+
     fn can_attach_to(&self, attachment: ObjectId, host: ObjectId) -> bool {
         crate::attach::host_allows(self, attachment, host, true)
     }
 
-    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId) -> bool {
-        layers::enchanting_forbidden(self.cards, &self.state, &self.log, host, aura)
+    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId, attaching: bool) -> bool {
+        layers::enchanting_forbidden(self.cards, &self.state, &self.log, host, aura, attaching)
+    }
+
+    fn ability_giver(&self, asker: &Asker) -> Option<ObjectId> {
+        layers::ability_giver(self.cards, &self.state, &self.log, asker.by?)
     }
 
     fn can_untap(&self, permanent: ObjectId) -> bool {
@@ -2041,12 +2370,24 @@ impl Query for Game {
         static_rules::goaders(self, self.cards, creature)
     }
 
+    fn colorless_as_damage_source(&self, source: ObjectId, colors: ColorSet) -> bool {
+        static_rules::colorless_as_damage_source(self, self.cards, source, colors)
+    }
+
     fn has_granted_way(&self, card: ObjectId) -> bool {
         actions::has_granted_way(self, self.cards, card)
     }
 
+    fn mana_could_pay(&self, mana: &[(Mana, u32, bool)], at_most: u32, cost: &ManaCost) -> bool {
+        crate::actions::mana_could_pay(mana, at_most, cost)
+    }
+
     fn producible_types(&self, permanent: ObjectId) -> (ColorSet, bool) {
         actions::producible_types_in(self, permanent)
+    }
+
+    fn speculate_resolution(&self, item: Target, settled: &dyn Fn(&cantrip_api::Speculated<'_>) -> bool, visit: &mut dyn FnMut(&cantrip_api::Speculated<'_>) -> std::ops::ControlFlow<()>) -> cantrip_api::Speculation<()> {
+        speculate::speculate(self, item, settled, visit)
     }
 
     fn state(&self) -> &GameState {
@@ -2099,12 +2440,21 @@ impl Query for Game {
 }
 
 impl Query for Cx<'_> {
+    /// A lasting replacement effect's `then` reads the number it fixed (`Cx::effect_text`).
+    fn replacement_value(&self) -> u32 {
+        self.g.effect_words.get().map_or(0, |(_, _, value)| value)
+    }
+
     fn can_attach_to(&self, attachment: ObjectId, host: ObjectId) -> bool {
         crate::attach::host_allows(self, attachment, host, true)
     }
 
-    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId) -> bool {
-        layers::enchanting_forbidden(self.g.cards, &self.g.state, &self.g.log, host, aura)
+    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId, attaching: bool) -> bool {
+        layers::enchanting_forbidden(self.g.cards, &self.g.state, &self.g.log, host, aura, attaching)
+    }
+
+    fn ability_giver(&self, asker: &Asker) -> Option<ObjectId> {
+        layers::ability_giver(self.g.cards, &self.g.state, &self.g.log, asker.by?)
     }
     fn mana_ability_cost_objects(&self, component: usize, part: cantrip_api::CostPart) -> Vec<ObjectId> {
         self.g.mana_interval.as_ref().into_iter().flat_map(|i| &i.cost_objects)
@@ -2120,6 +2470,10 @@ impl Query for Cx<'_> {
         static_rules::goaders(self, self.cards(), creature)
     }
 
+    fn colorless_as_damage_source(&self, source: ObjectId, colors: ColorSet) -> bool {
+        static_rules::colorless_as_damage_source(self, self.cards(), source, colors)
+    }
+
     fn has_granted_way(&self, card: ObjectId) -> bool {
         actions::has_granted_way(self, self.cards(), card)
     }
@@ -2132,12 +2486,24 @@ impl Query for Cx<'_> {
         Cx::instructing(self)
     }
 
+    fn activation_under_way(&self) -> Option<ActivationUnderWay> {
+        self.g.activation
+    }
+
     fn effect_controller(&self) -> Option<PlayerId> {
         Cx::effect_controller(self)
     }
 
+    fn mana_could_pay(&self, mana: &[(Mana, u32, bool)], at_most: u32, cost: &ManaCost) -> bool {
+        crate::actions::mana_could_pay(mana, at_most, cost)
+    }
+
     fn producible_types(&self, permanent: ObjectId) -> (ColorSet, bool) {
         actions::producible_types(self, permanent)
+    }
+
+    fn speculate_resolution(&self, item: Target, settled: &dyn Fn(&cantrip_api::Speculated<'_>) -> bool, visit: &mut dyn FnMut(&cantrip_api::Speculated<'_>) -> std::ops::ControlFlow<()>) -> cantrip_api::Speculation<()> {
+        speculate::speculate(self.g, item, settled, visit)
     }
 
     fn state(&self) -> &GameState {
@@ -2208,7 +2574,7 @@ impl Query for Cx<'_> {
     /// (CR 113.7a, 612.1). A spell reads its own, which a text change on the stack does change.
     fn words(&self, id: ObjectId) -> Words {
         if self.g.own_text.get()
-            && let Some((source, words)) = self.g.effect_words.get()
+            && let Some((source, words, _)) = self.g.effect_words.get()
             && source == id
         {
             return words;
@@ -2432,6 +2798,10 @@ impl cantrip_api::Game for Cx<'_> {
         replace::would_connive(self, creature, count);
     }
 
+    fn would_explore(&mut self, creature: ObjectId) {
+        replace::would_explore(self, creature);
+    }
+
     fn discard(&mut self, card: ObjectId) {
         ops::discard(self, card);
     }
@@ -2633,6 +3003,7 @@ impl cantrip_api::Game for Cx<'_> {
         let value = match value {
             ChosenValue::Color(color) => cantrip_state::Kept::Color(color),
             ChosenValue::Number(number) => cantrip_state::Kept::Number(number),
+            ChosenValue::Name(name) => cantrip_state::Kept::Name(name),
         };
         ops::remember_chosen(self, by, value);
     }
@@ -2643,6 +3014,10 @@ impl cantrip_api::Game for Cx<'_> {
 
     fn remember_chosen_player(&mut self, by: Linked, player: PlayerId) {
         ops::remember_chosen(self, by, cantrip_state::Kept::Player(player));
+    }
+
+    fn remember_secret_subtype(&mut self, by: Linked, subtype: Subtype, player: PlayerId) {
+        ops::remember_chosen(self, by, cantrip_state::Kept::SecretSubtype(subtype, player));
     }
 
     fn move_together(&mut self, moves: &[(ObjectId, Zone)], reason: MoveReason) -> Vec<ObjectId> {
@@ -2668,6 +3043,16 @@ impl cantrip_api::Game for Cx<'_> {
 
     fn put_all_onto_battlefield_by(&mut self, objects: &[(ObjectId, PlayerId, bool, PlayerId)], counters: &[(CounterKind, i32)]) -> Result<Vec<ObjectId>, Suspend> {
         ops::put_onto_battlefield_by(self, objects, counters).map_err(|_| Suspend)
+    }
+
+    fn put_onto_battlefield_and_into_hand(
+        &mut self,
+        onto: &[(ObjectId, PlayerId, bool, PlayerId)],
+        into_hand: &[ObjectId],
+        reason: MoveReason,
+        revealed: bool,
+    ) -> Result<Vec<ObjectId>, Suspend> {
+        ops::put_onto_battlefield_and_into_hand(self, onto, into_hand, reason.into(), revealed).map_err(|_| Suspend)
     }
 
     fn put_onto_battlefield_attacking(&mut self, object: ObjectId, controller: PlayerId, defender: Target, counters: &[(CounterKind, i32)]) -> Result<ObjectId, Suspend> {
@@ -2731,6 +3116,10 @@ impl cantrip_api::Game for Cx<'_> {
         static_rules::cant_draw(self, self.cards(), player, n)
     }
 
+    fn cant_gain_control(&self, player: PlayerId, permanent: ObjectId) -> bool {
+        static_rules::cant_gain_control(self, self.cards(), permanent, player)
+    }
+
     fn entering_chars(&mut self, entering: &Entering) -> Chars {
         ops::as_it_would_exist(self, entering).chars
     }
@@ -2748,7 +3137,7 @@ impl cantrip_api::Game for Cx<'_> {
     }
 
     fn create_tokens_with_counters(&mut self, def: CardId, controller: PlayerId, count: u32, tapped: bool, counters: &[(CounterKind, i32)], words: Words) -> Result<Vec<ObjectId>, Suspend> {
-        let tokens: Vec<(CardId, PlayerId)> = (0..count).map(|_| (def, controller)).collect();
+        let tokens = vec![(def, controller); ops::tokens_asked(count)];
         ops::create_tokens_worded(self, &tokens, tapped, None, counters, words, None, None).map_err(|_| Suspend)
     }
 
@@ -2763,6 +3152,10 @@ impl cantrip_api::Game for Cx<'_> {
 
     fn create_token_copies_together(&mut self, copies: &[(Copiable, PlayerId)]) -> Result<Vec<ObjectId>, Suspend> {
         ops::create_token_copies_together(self, copies).map_err(|_| Suspend)
+    }
+
+    fn create_tapped_token_copies_together(&mut self, copies: &[(Copiable, PlayerId)]) -> Result<Vec<ObjectId>, Suspend> {
+        ops::create_token_copies_together_tapped(self, copies, true).map_err(|_| Suspend)
     }
 
     fn create_token_copies_tapped(&mut self, values: Copiable, controller: PlayerId, count: u32, tapped: bool) -> Result<Vec<ObjectId>, Suspend> {
@@ -2863,14 +3256,15 @@ impl cantrip_api::Game for Cx<'_> {
         let acquired = self.resolving_acquired(source);
         // The creating text's words as it is now (CR 603.7, 113.7a): a resolving ability's as it was put on the stack.
         let words = Some(Query::words(&*self, source));
-        self.g.state.delayed_push(cantrip_state::Delayed { when, source, controller, ability, subject: Target::None, members, since, acquired, words, unless: None });
+        self.g.state.delayed_push(cantrip_state::Delayed { when, source, controller, ability, subject: Target::None, members, since, acquired, words, unless: None, chosen: None });
     }
 
     fn delayed_trigger(&mut self, when: DelayedWhen, source: ObjectId, controller: PlayerId, ability: AbilityRef, subject: Target) {
-        let since = self.g.log.len() as u32;
-        let acquired = self.resolving_acquired(source);
-        let words = Some(Query::words(&*self, source));
-        self.g.state.delayed_push(cantrip_state::Delayed { when, source, controller, ability, subject, members: cantrip_state::Span::default(), since, acquired, words, unless: None });
+        self.delayed(when, source, controller, ability, subject, None);
+    }
+
+    fn delayed_trigger_carrying(&mut self, when: DelayedWhen, source: ObjectId, controller: PlayerId, ability: AbilityRef, subject: Target, chosen: ChosenValue) {
+        self.delayed(when, source, controller, ability, subject, Some(chosen));
     }
 
     fn delayed_trigger_unless(&mut self, when: DelayedWhen, source: ObjectId, controller: PlayerId, ability: AbilityRef, subject: Target, payer: PlayerId, action: AbilityRef, until: Duration) {
@@ -2885,7 +3279,7 @@ impl cantrip_api::Game for Cx<'_> {
         let acquired = self.resolving_acquired(source);
         let words = Some(Query::words(&*self, source));
         let members = cantrip_state::Span::default();
-        self.g.state.delayed_push(cantrip_state::Delayed { when, source, controller, ability, subject, members, since, acquired, words, unless: Some(timestamp) });
+        self.g.state.delayed_push(cantrip_state::Delayed { when, source, controller, ability, subject, members, since, acquired, words, unless: Some(timestamp), chosen: None });
     }
 
     fn delayed_trigger_with(&mut self, when: DelayedWhen, source: ObjectId, controller: PlayerId, ability: AbilityRef, subject: Target, objects: &[ObjectId]) {
@@ -2894,7 +3288,7 @@ impl cantrip_api::Game for Cx<'_> {
         let since = self.g.log.len() as u32;
         let acquired = self.resolving_acquired(source);
         let words = Some(Query::words(&*self, source));
-        self.g.state.delayed_push(cantrip_state::Delayed { when, source, controller, ability, subject, members, since, acquired, words, unless: None });
+        self.g.state.delayed_push(cantrip_state::Delayed { when, source, controller, ability, subject, members, since, acquired, words, unless: None, chosen: None });
     }
 
     fn reflexive_trigger(&mut self, source: ObjectId, controller: PlayerId, ability: AbilityRef, subject: Target) {
@@ -3012,7 +3406,7 @@ impl cantrip_api::Game for Cx<'_> {
         // Counters the effect's controller puts on the player (CR 122.6, 608.2), a replacement of counters being put
         // applying (Vorinclex's "on a permanent or player").
         let by = self.doer();
-        counters::put_on_player(self, player, counters::PlayerCounts { experience: amount.min(u16::MAX as u32) as u16, ..Default::default() }, by);
+        counters::put_on_player(self, player, counters::PlayerCounts { experience: amount, ..Default::default() }, by);
     }
 
     fn give_poison(&mut self, player: PlayerId, amount: u32) {
@@ -3076,6 +3470,18 @@ impl cantrip_api::Game for Cx<'_> {
         self.emit(Event::ManifestedDread { player, graveyard: cards });
     }
 
+    fn explored(&mut self, permanent: ObjectId, player: PlayerId, revealed: ExploreReveal) {
+        self.emit(Event::Explored { permanent, player, revealed });
+    }
+
+    fn discovered(&mut self, player: PlayerId, n: u32) {
+        self.emit(Event::Discovered { player, n });
+    }
+
+    fn bent(&mut self, player: PlayerId, bending: Bending) {
+        self.emit(Event::Bent { player, bending });
+    }
+
     fn attach(&mut self, attachment: ObjectId, host: ObjectId) -> bool {
         ops::attach(self, attachment, host)
     }
@@ -3085,11 +3491,21 @@ impl cantrip_api::Game for Cx<'_> {
     }
 
     fn tap(&mut self, permanent: ObjectId) {
-        ops::tap(self, permanent);
+        let by = self.doer();
+        ops::tap(self, permanent, by);
     }
 
     fn tap_together(&mut self, permanents: &[ObjectId]) {
-        ops::tap_together(self, permanents);
+        let by = self.doer();
+        ops::tap_together(self, permanents, by);
+    }
+
+    fn tap_together_by_controllers(&mut self, permanents: &[ObjectId]) {
+        ops::tap_together_by_controllers(self, permanents);
+    }
+
+    fn tap_together_by(&mut self, by: PlayerId, permanents: &[ObjectId]) {
+        ops::tap_together(self, permanents, by);
     }
 
     fn untap(&mut self, permanent: ObjectId) {
@@ -3122,6 +3538,14 @@ impl cantrip_api::Game for Cx<'_> {
         ops::suspect(self, permanent);
     }
 
+    fn the_ring_tempts(&mut self, player: PlayerId, bearer: Option<ObjectId>) {
+        designations::ring_tempts(self, player, bearer);
+    }
+
+    fn unsuspect(&mut self, permanent: ObjectId) {
+        ops::unsuspect(self, permanent);
+    }
+
     fn fight(&mut self, first: ObjectId, second: ObjectId) {
         ops::fight(self, first, second);
     }
@@ -3138,8 +3562,8 @@ impl cantrip_api::Game for Cx<'_> {
         ops::create_tokens_worded(self, tokens, tapped, None, &[], words, None, attacking).map_err(|_| Suspend)
     }
 
-    fn create_token_attached(&mut self, def: CardId, controller: PlayerId, host: ObjectId) -> Result<Vec<ObjectId>, Suspend> {
-        ops::create_token_attached(self, def, controller, host).map_err(|_| Suspend)
+    fn create_tokens_attached(&mut self, tokens: &[(CardId, PlayerId, ObjectId)]) -> Result<Vec<ObjectId>, Suspend> {
+        ops::create_tokens_attached(self, tokens).map_err(|_| Suspend)
     }
 
     fn gain_life(&mut self, player: PlayerId, amount: i32) {
@@ -3209,9 +3633,26 @@ impl cantrip_api::Game for Cx<'_> {
             for (total, amount) in lost.0.iter_mut().zip(restricted.0) { *total += amount; }
         }
         // `Turn` is the longest intrinsic mana lifetime. An explicit loss is unrelated to step/phase boundaries,
-        // so no static `mana_kept` rule applies. This also removes source, snow and restriction provenance.
-        self.g.state.empty_mana(player, ManaLasts::Turn);
+        // so no static `mana_kept` rule applies. This also removes source, snow and restriction provenance. A static ability
+        // that turns the mana that would be lost into other mana does apply (CR 614.1a, Ozai, the Phoenix King): that mana stays,
+        // and nothing is lost. With more than one, the player chooses which applies (CR 616.1), and the others then have nothing
+        // to replace. This operation cannot stop at the question: until it is answered the run goes on with the first, and it is
+        // replayed with the answer (`Cx::ask_core`, as `replace::choose` is). Outside a frame no one can be asked.
+        let all = static_rules::mana_lost_becomes(self);
+        let mut becomes = static_rules::only_mana_lost_becomes(&all, player);
+        if static_rules::mana_lost_becomes_choice(&all, player) && self.g.state.would_lose_mana(player, ManaLasts::Turn, [false; 6]) {
+            let first = all.iter().find(|&&(p, _, _)| p == player).map(|&(_, mana, _)| mana);
+            becomes = if self.frame < self.g.state.agenda.len() { static_rules::choose_mana_lost_becomes(self, player, &all).unwrap_or(first) } else { first };
+        }
+        self.g.state.empty_mana_keeping(player, ManaLasts::Turn, [false; 6], becomes);
+        if becomes.is_some() {
+            lost = ManaPool::default();
+        }
         lost
+    }
+
+    fn activate_a_mana_ability_of(&mut self, player: PlayerId, source: ObjectId, of: &[ObjectId]) -> Result<Option<ObjectId>, Suspend> {
+        actions::activate_mana_ability_of(self, player, source, of).map_err(|_| Suspend)
     }
 
     fn become_day(&mut self) -> Result<(), Suspend> {
@@ -3283,13 +3724,21 @@ impl cantrip_api::Game for Cx<'_> {
         counters::mv(self, from, to, kind, amount)
     }
 
+    fn move_all_counters(&mut self, from: ObjectId, to: ObjectId) -> i32 {
+        counters::move_all(self, from, to)
+    }
+
+    fn move_counters_together(&mut self, moves: &[(ObjectId, ObjectId, CounterKind, i32)]) -> i32 {
+        counters::move_among(self, moves)
+    }
+
     fn remove_counters(&mut self, object: ObjectId, kind: CounterKind, amount: i32) -> i32 {
         let before = self.g.state.obj(object).counters(kind);
         counters::remove(self, object, kind, amount);
         before - self.g.state.obj(object).counters(kind)
     }
 
-    fn remove_counters_up_to(&mut self, player: PlayerId, source: ObjectId, object: ObjectId, maximum: u8) -> Result<u16, Suspend> {
+    fn remove_counters_up_to(&mut self, player: PlayerId, source: ObjectId, object: ObjectId, maximum: u32) -> Result<u32, Suspend> {
         counters::remove_up_to(self, player, source, object, maximum).map_err(|_| Suspend)
     }
 
@@ -3315,6 +3764,27 @@ impl cantrip_api::Game for Cx<'_> {
         let timestamp = self.g.state.timestamp();
         let words = self.granting_words(source, kind);
         self.g.state.effect_push(ContinuousEffect { source, controller, timestamp, affected: source, kind, duration, words });
+        self.state_changed();
+    }
+
+    fn control_until_resolved(&mut self, item: &StackItem, player: PlayerId) {
+        let controllers = resolve::player_controllers(self.s());
+        let timestamp = self.g.state.timestamp();
+        let kind = EffectKind::ControlsPlayer(player);
+        let duration = Duration::UntilResolved(item.serial);
+        self.g.state.effect_push(ContinuousEffect { source: item.object, controller: item.controller, timestamp, affected: item.object, kind, duration, words: Words::NONE });
+        self.g.takeback.controls_until_resolved = true;
+        self.state_changed();
+        ops::record_player_control(self, &controllers);
+    }
+
+    fn control_while_spell_resolves(&mut self, item: &StackItem, player: PlayerId, spell: ObjectId) {
+        if !self.g.state.stack.iter().any(|i| i.kind == StackKind::Spell && i.object == spell) {
+            return;
+        }
+        let timestamp = self.g.state.timestamp();
+        let kind = EffectKind::ControlNext { player, window: ControlWindow::Resolution };
+        self.g.state.effect_push(ContinuousEffect { source: item.object, controller: item.controller, timestamp, affected: spell, kind, duration: Duration::Indefinite, words: Words::NONE });
         self.state_changed();
     }
 
@@ -3351,8 +3821,8 @@ impl cantrip_api::Game for Cx<'_> {
         ops::change_a_target_to(self, of, to, chooser).map_err(|_| Suspend)
     }
 
-    fn choose_new_targets(&mut self, spell: ObjectId, chooser: PlayerId) -> Result<(), Suspend> {
-        ops::choose_new_targets(self, spell, chooser).map_err(|_| Suspend)
+    fn choose_new_targets(&mut self, of: Target, chooser: PlayerId) -> Result<(), Suspend> {
+        ops::choose_new_targets(self, of, chooser).map_err(|_| Suspend)
     }
 
     fn remove_spell(&mut self, spell: ObjectId, to: CounterTo) {
@@ -3393,6 +3863,10 @@ impl cantrip_api::Game for Cx<'_> {
         actions::may_pay(self, payer, source, subject, &cost, question).map_err(|_| Suspend)
     }
 
+    fn may_pay_exiling(&mut self, payer: PlayerId, source: ObjectId, with: &[ObjectId], cost: Cost, question: &'static Question) -> Result<bool, Suspend> {
+        actions::may_pay_exiling(self, payer, source, with, &cost, question).map_err(|_| Suspend)
+    }
+
     fn may_pay_cumulative_upkeep(&mut self, payer: PlayerId, source: ObjectId, subject: ObjectId, cost: Cost, question: &'static Question) -> Result<bool, Suspend> {
         actions::may_pay_cumulative_upkeep(self, payer, source, subject, &cost, question).map_err(|_| Suspend)
     }
@@ -3426,6 +3900,14 @@ impl cantrip_api::Game for Cx<'_> {
         actions::play_land_during_resolution(self, card).map_err(|_| Suspend)
     }
 
+    fn land_ways_during_resolution_by(&self, card: ObjectId, player: PlayerId) -> Vec<u8> {
+        actions::land_ways_during_resolution(self, card, player)
+    }
+
+    fn play_land_during_resolution_by(&mut self, card: ObjectId, player: PlayerId, way: u8) -> Result<Option<ObjectId>, Suspend> {
+        actions::play_land_during_resolution_by(self, card, player, way).map_err(|_| Suspend)
+    }
+
     fn cast_during_resolution(&mut self, card: ObjectId, instead: Option<ManaCost>) -> Result<bool, Suspend> {
         actions::cast_during_resolution(self, card, CastTerms { instead, ..Default::default() }).map_err(|_| Suspend)
     }
@@ -3437,6 +3919,14 @@ impl cantrip_api::Game for Cx<'_> {
 
     fn cast_ways_during_resolution_by(&mut self, card: ObjectId, player: PlayerId) -> Vec<CastWay> {
         actions::cast_ways_during_resolution(self, card, player)
+    }
+
+    fn cast_ways_during_resolution_as(&mut self, card: ObjectId, terms: CastTerms) -> Vec<CastWay> {
+        actions::cast_ways_as(self, card, terms)
+    }
+
+    fn chars_as_cast(&mut self, card: ObjectId, way: u8, player: PlayerId) -> Chars {
+        actions::spell_chars_as_cast(self, card, way, player)
     }
 
     fn cast_during_resolution_as(&mut self, card: ObjectId, terms: CastTerms) -> Result<bool, Suspend> {
@@ -3451,6 +3941,15 @@ impl cantrip_api::Game for Cx<'_> {
         self.permit(Playable::Card(card), card, player, grant);
     }
 
+    fn become_plotted(&mut self, card: ObjectId) {
+        if !self.g.state.obj(card).zone.is(ZoneKind::Exile) {
+            return;
+        }
+        let owner = self.g.state.obj(card).owner;
+        self.permit(Playable::Card(card), card, owner, PlayGrant::PLOT);
+        self.emit(Event::Plotted { card, player: owner });
+    }
+
     fn allow_play_exiled_with(&mut self, by: Linked, player: PlayerId, grant: PlayGrant, one: bool) {
         self.permit(Playable::ExiledWith { by, one }, by.object, player, grant);
     }
@@ -3461,6 +3960,14 @@ impl cantrip_api::Game for Cx<'_> {
 
     fn cast_transformed_during_resolution(&mut self, card: ObjectId) -> Result<bool, Suspend> {
         actions::cast_transformed_during_resolution(self, card).map_err(|_| Suspend)
+    }
+
+    fn could_cast_face_down_during_resolution(&mut self, card: ObjectId) -> bool {
+        actions::could_cast_face_down_during_resolution(self, card)
+    }
+
+    fn cast_face_down_during_resolution(&mut self, card: ObjectId) -> Result<Option<ObjectId>, Suspend> {
+        actions::cast_face_down_during_resolution(self, card).map_err(|_| Suspend)
     }
 
     fn become_monarch(&mut self, player: PlayerId) {
@@ -3514,6 +4021,10 @@ impl cantrip_api::Game for Cx<'_> {
     }
 
     fn end_sentence(&mut self) {
+        // The next sentence's continuous effect is another (CR 613.6), even within an instruction the engine holds open.
+        if self.g.effect_scope.is_some() {
+            self.g.effect_scope = Some(None);
+        }
         self.judge_if_due();
     }
 
@@ -3638,6 +4149,64 @@ mod tests {
         assert!(game.state == after && game.log == after_log, "the real game plays the same answers to the same position");
     }
 
+    /// A fork lets go of the branches a search will not go back to (`Game::prune`): the branch kept is gone back to as
+    /// before, and the answers of a branch let go, given again, are played out again to the position they led to.
+    #[test]
+    fn a_fork_pruned_keeps_the_lines_asked_for_and_plays_the_others_again() {
+        let mut game = deal();
+        while game.state.turn.number < 3 {
+            assert!(!play(&mut game, 1).is_empty());
+        }
+        let mut fork = game.fork_for_search();
+        let root = fork.checkpoint();
+        let (state, log) = (fork.state.clone(), fork.log.clone());
+        let kept_answers = play(&mut fork, 12);
+        let kept = fork.checkpoint();
+        let (kept_state, kept_log) = (fork.state.clone(), fork.log.clone());
+        // Another line: the same first answers, then a pass where the line kept cast, or no attack where it attacked.
+        let (at, other) = kept_answers
+            .iter()
+            .enumerate()
+            .find_map(|(i, (_, _, a))| match a {
+                Answer::Act(_) => Some((i, Answer::Pass)),
+                Answer::Attack(with) if !with.is_empty() => Some((i, Answer::Attack(Vec::new()))),
+                _ => None,
+            })
+            .expect("the line kept has a choice to make otherwise");
+        fork.goto(root);
+        replay(&mut fork, &kept_answers[..at]);
+        let branch = fork.checkpoint();
+        let request = fork.pending().cloned().expect("a request");
+        let mut gone_answers = vec![(request.id, request.player, other.clone())];
+        fork.answer(request.id, request.player, other).expect("legal");
+        gone_answers.extend(play(&mut fork, 8));
+        let gone = fork.checkpoint();
+        let (gone_state, gone_log) = (fork.state.clone(), fork.log.clone());
+        let nodes = fork.tree.len();
+
+        // From the line let go, the working state there: nothing is let go of the path it is on.
+        assert_eq!(fork.prune(&[kept]), 0, "the game is on the other line: it is kept with the line asked for");
+        fork.goto(branch);
+        let let_go = fork.prune(&[kept]);
+        assert!(let_go >= gone_answers.len(), "the other line is let go");
+        assert_eq!(fork.tree.len(), nodes, "ids are not reused");
+        fork.goto(kept);
+        assert!(fork.state == kept_state && fork.log == kept_log, "the line kept is gone back to");
+        fork.goto(root);
+        assert!(fork.state == state && fork.log == log);
+        // Played again, its requests are asked again, under new ids.
+        fork.goto(branch);
+        for (_, player, answer) in &gone_answers {
+            let request = fork.pending().cloned().expect("a request");
+            fork.answer(request.id, *player, answer.clone()).expect("legal");
+        }
+        assert!(fork.state == gone_state && fork.log == gone_log, "the line let go is played again to the same position");
+        assert_ne!(fork.checkpoint(), gone, "as new nodes");
+        assert_eq!(fork.tree.len(), nodes + gone_answers.len());
+        fork.goto(kept);
+        assert!(fork.state == kept_state && fork.log == kept_log);
+    }
+
     /// A fork cannot go back into the true past: the game's own nodes are before its root.
     #[test]
     #[should_panic(expected = "before the root of a game forked for search")]
@@ -3700,6 +4269,9 @@ mod tests {
 
 #[cfg(test)]
 mod snow_cost_tests;
+
+#[cfg(test)]
+mod colored_reduction_tests;
 
 #[cfg(test)]
 mod shared_exile_helpers_tests;

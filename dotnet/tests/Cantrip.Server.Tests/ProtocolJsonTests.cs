@@ -68,6 +68,7 @@ public sealed class ProtocolJsonTests
         """{"$type":"ChooseCardsPromptMessage","Player":1,"Owner":2,"Source":4,"Purpose":"Discard","Cards":[5,6],"Count":1,"CountKind":"Exactly","Words":["with different names"],"Verdict":{"Complete":false,"Addable":[6]},"Kind":"","MinimumPower":0,"Powers":[],"MinimumManaValue":0,"ManaValues":[]}""",
         """{"$type":"UnlessPaysPromptMessage","Player":2,"Source":4,"Subject":3,"Total":"{3}","Remaining":"{3}","RemainingGeneric":3,"RemainingColored":[],"Options":[{"Kind":"DeclineCost","Source":0}],"RemainingHybrid":[],"Verb":""}""",
         """{"$type":"UnlessPaysPromptMessage","Player":1,"Source":4,"Subject":4,"Total":"{0}","Remaining":"{0}","RemainingGeneric":0,"RemainingColored":[],"Options":[{"Kind":"PayCost","Source":0},{"Kind":"DeclineCost","Source":0}],"RemainingHybrid":[],"Verb":"RemoveCounters","ChoosingX":true,"X":2,"XCounter":"+1/+1"}""",
+        """{"$type":"UnlessPaysPromptMessage","Player":1,"Source":4,"Subject":4,"Total":"{0}","Remaining":"{0}","RemainingGeneric":0,"RemainingColored":[],"Options":[{"Kind":"PayCost","Source":0},{"Kind":"DeclineCost","Source":0}],"RemainingHybrid":[],"Verb":"CollectEvidenceX","ChoosingX":true,"X":3,"XCollectsEvidence":true}""",
         """{"$type":"DistributeCardsPromptMessage","Player":1,"Source":4,"Cards":[10,11],"Destinations":[{"Kind":"LibraryTop","Owner":1,"Min":0,"Max":2147483647,"Eligible":[10,11],"Ordered":true,"Randomized":false,"Groups":[],"GroupNames":[]},{"Kind":"LibraryBottom","Owner":1,"Min":0,"Max":2147483647,"Eligible":[10,11],"Ordered":true,"Randomized":false,"Groups":[[10],[11]],"GroupNames":["Creature","Land"]}],"MayShuffle":true}""",
         """{"$type":"ChooseTargetPromptMessage","Player":1,"Ability":8,"Source":3,"Text":"destroy target creature","Candidates":[{"Player":2,"Object":0},{"Player":0,"Object":5}],"Optional":false,"Count":1,"Targeted":true,"Minimum":0,"AnyNumber":false}""",
         """{"$type":"MayPromptMessage","Player":1,"Source":7,"Verb":"SearchLibrary","Amount":0}""",
@@ -83,6 +84,7 @@ public sealed class ProtocolJsonTests
         """{"$type":"MulliganPromptMessage","Player":1,"Mulligans":1,"Keeps":6}""",
         """{"$type":"ChooseNumberPromptMessage","Player":2,"Source":4,"Least":0,"Most":4294967295,"Heading":"Put counters"}""",
         """{"$type":"ChooseCostPaymentPromptMessage","Player":1,"Source":4,"Choices":[{"Key":"0","Label":"Sacrifice Grizzly Bears as the additional cost","Objects":[8]},{"Key":"1","Label":"Pay 2 life","Objects":[]}]}""",
+        """{"$type":"ActivateManaAbilityPromptMessage","Player":2,"Source":4,"Options":[]}""",
         """{"$type":"RemoveCountersPromptMessage","Player":1,"Source":4,"Total":3,"Pools":[{"Object":5,"Counter":"-1/-1","Count":2},{"Object":6,"Counter":"+1/+1","Count":1}],"UpTo":true}""",
     ];
 

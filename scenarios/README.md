@@ -188,11 +188,35 @@ a graveyard, the first opponent in turn order). Every roll, flip and random choi
 `choose_at_random`) and is recorded as `DieRolled`, `CoinFlipped` or `ChosenAtRandom` in the event history, where triggers
 ("whenever you flip a coin", "win a flip", "roll a die") see it.
 
+## Shuffles: `[Shuffles]`
+
+A shuffle's result is random, so a scenario never asserts where one put a card. Where it must show that a shuffle came after
+a move or left a card where the move put it (CR 701.24g: Darksteel Colossus shuffled in under the cards Library of Leng put on top in the same discard), a
+`[Shuffles]` section fixes the game's first shuffles, one line each, in order (at most 32): `Reverse` reverses the order of
+what it shuffles instead - the cards on top before it end at the bottom - and `Keep` leaves that order as it is, so a card
+put on top as it is shuffled in stays on top (a token Chaos Warp shuffles into a library, over the card it reveals). The
+draws or the library then show where the cards are. Once they are used up shuffles are random again.
+
 ## Starting life: `[Life]`
 
 A scenario that needs a player near death says so instead of playing the life away: a `[Life]` section gives a starting life
 total (not the starting life of the format, so "half your starting life total" is unchanged), one player per line, `Bot1: 1`.
 A player it does not name starts at 20.
+
+## A variant's start: `[Variant]`
+
+```
+[Variant]
+Bot1: life 30; hand 5; maximum 9; emblem Chandra, Awakened Inferno emblem
+Bot2: hand 9
+```
+
+What a variant sets of a seat's start, the way Vanguard does (CR 902.3-902.5), one player per line, each part optional and
+separated by `;`: `life` is its starting life total, which "half your starting life total" reads (CR 103.4); `hand` its
+starting hand size, the cards it draws for its opening hand and for each mulligan (CR 103.5a); `maximum` its maximum hand
+size before any effect sets one (CR 402.2, 902.5b; Reliquary Tower's "no maximum" still replaces it); and each `emblem`
+an emblem it begins the game with in its command zone, by name (CR 114.4). A player it does not name starts as the format
+says. Unlike `[Life]`, which sets a life total after the deal, this is the start itself.
 
 ## The event limit: `[Event Limit]`
 
@@ -202,7 +226,7 @@ which only a loop played for a very long time reaches. A scenario of such a loop
 
 ## Starting conditions and the board
 
-A scenario may set its starting conditions - life totals (`[Life]`) and dice (`[Dice]`) - but every counter and every
+A scenario may set its starting conditions - life totals (`[Life]`), a variant's start (`[Variant]`) and dice (`[Dice]`) - but every counter and every
 piece of board state comes from game actions: a player near ten poison counters gets them from infect or toxic damage or
 a card that gives them, played in the script, never from a section that writes them.
 
@@ -222,9 +246,16 @@ prompt first, where the spell is still in hand and the stack empty, so check it 
 A cast an effect makes as it resolves — cascade's, Etali's — has no `Cast` line to say an X or a kicker on, so it is
 announced with X of 0 and unkicked, and paid out of the pool; its other questions (a target, teamwork's creatures)
 are answered by lines as usual. Where a "you may" makes the cast, `Bot1.Accept(X: 5)` announces that X (a miracle cost
-that includes {X}, CR 107.3a).
+that includes {X}, CR 107.3a), and where an effect requires it with no "you may" (Word of Command's "the player plays that
+card if able"), `Bot2.PayCost(X: 1)` does.
 
 A **refusal**, `! Bot1.Graveyard.Embereth Shieldbreaker.Cast`, says what must *not* be offered; see [Refusals](#refusals).
+
+An **answer the engine must refuse**, `~ Bot2.PayCost(X: 3)` or `~ Bot2.Target(Bot1.Battlefield.Ornithopter)`, is given as the line
+says, and the script fails unless the engine refuses it; the question is then asked again, for the next line to answer. A
+required cast's search refuses an answer an attempt has already failed by that its question could not leave out (Word of
+Command: a set of targets, an X between live ones; `cantrip_rules::required`). Only that refusal passes: an answer the engine
+refuses for anything else - one that is no legal answer to the question at all - fails the line, with the engine's reason.
 
 `Bot1.Undo` takes back the latest mana ability Bot1 activated, as the table offers it (`cantrip_engine::undo`): the
 game goes back to before it and Bot1 is asked again. It is offered while that activation and everything since only
@@ -251,8 +282,9 @@ default declines, so a scenario that does not care about such a card need say no
 | `Bot1.Hand.Lightning Bolt.Cast(Bot2)` | cast; arguments are targets |
 | `Bot1.Hand.Mind Twist.Cast(Bot2; X: 3)` | X is raised and pool mana applied automatically |
 | `Bot1.Hand.Wheel of Fortune.Cast` with `{R}{R}{R}{B}` floating | when the pool could pay in more than one way, the engine asks which mana; a script takes the first kind offered, which is the engine's own preference (restricted mana, then colourless, then colours the cost does not name) |
-| `Bot1.Battlefield.Chromatic Star.Activate(Color: Red; Spend: B)` | `Spend:` (on any cast or activation) names the pool mana to put towards a cost the pool could pay in more than one way, one per question in the order asked, comma-separated — a symbol (`W U B R G C`) for unrestricted mana, or the symbol and what restricts it (`R GainsHaste`, `C ArtifactSpells`, `R InstantOrSorcerySpells`, `B PlaneswalkerSpells`, `U Abilities`, `U LandAbilities`, `C ArtifactAbilities`, and for subtypes `R DragonSpells`, `G DragonOrOmenSpells`, `G ElfCreatureSpells`, `G ElfCreatureSpells, CantBeCountered`, `G LegendarySpells`, `G LegendarySpells, CantBeCountered`, `G NoTypeCreatureSpells` for a chosen type never chosen, `U NoncreatureSpells`, `B ManaValue4OrGreaterSpells`, `G ManaValue5OrGreaterOrXSpells`, `R ElementalSpellsOrAbilities`, `W EquipmentSpellsOrEquipAbilities`, `G ElementalCreatureSpellsOrAbilities`, `R CreatureSpells`, `G CreatureAbilities`, `C AbilitiesOfArtifacts`, `G CreatureSpellsOrAbilitiesOfCreatures`, `G CreatureSpellsOrAbilities`, `C ArtifactSpellsOrAbilitiesOfArtifacts`, `R AnyOf(ArtifactSpells+Abilities)`, `R ElementalSpellsOrAbilitiesOfPermanents`, `R SpellsFromExile`, `C NotSpellsFromHand`; the dump writes `Mana` the same way), or for ordinary mana a rule tells apart by the permanent that produced it (CR 106.3) the symbol and `from` that permanent (`W from Barracks of the Thousand`; a bare `W` is then the mana no rule tells apart) - mana a "when that mana is spent" delayed ability rides (Path of Ancestry's, CR 603.7a) is always told apart by its source - each rider's mana apart from every other's - and `Riding` or `NonRiding` before `from` says which of a source's mana when both are (`W Riding from Path of Ancestry`; `Riding` takes the first of that source's riders offered) — for a spell's cost, a mana ability's own mana cost (CR 602.2b), or an "unless pays" cost on `PayCost(Spend: B, R)`; unsaid takes the first kind offered |
+| `Bot1.Battlefield.Chromatic Star.Activate(Color: Red; Spend: B)` | `Spend:` (on any cast or activation) names the pool mana to put towards a cost the pool could pay in more than one way, one per question in the order asked, comma-separated — a symbol (`W U B R G C`) for unrestricted mana, or the symbol and what restricts it (`R GainsHaste`, `C ArtifactSpells`, `R InstantOrSorcerySpells`, `B PlaneswalkerSpells`, `U Abilities`, `U LandAbilities`, `C ArtifactAbilities`, and for subtypes `R DragonSpells`, `G DragonOrOmenSpells`, `G ElfCreatureSpells`, `G ElfCreatureSpells, CantBeCountered`, `G LegendarySpells`, `G LegendarySpells, CantBeCountered`, `G NoTypeCreatureSpells` for a chosen type never chosen, `U NoncreatureSpells`, `B ManaValue4OrGreaterSpells`, `G ManaValue5OrGreaterOrXSpells`, `R ElementalSpellsOrAbilities`, `W EquipmentSpellsOrEquipAbilities`, `G ElementalCreatureSpellsOrAbilities`, `R CreatureSpells`, `G CreatureAbilities`, `C AbilitiesOfArtifacts`, `G CreatureSpellsOrAbilitiesOfCreatures`, `G CreatureSpellsOrAbilities`, `C ArtifactSpellsOrAbilitiesOfArtifacts`, `R AnyOf(ArtifactSpells+Abilities)`, `R ElementalSpellsOrAbilitiesOfPermanents`, `R SpellsFromExile`, `C NotSpellsFromHand`; the dump writes `Mana` the same way), or for ordinary mana a rule tells apart by the permanent that produced it (CR 106.3) the symbol and `from` that permanent (`W from Barracks of the Thousand`; a bare `W` is then the mana no rule tells apart) - mana a "when that mana is spent" delayed ability rides (Path of Ancestry's, CR 603.7a) is always told apart by its source - each rider's mana apart from every other's - and `Riding` or `NonRiding` before `from` says which of a source's mana when both are (`W Riding from Path of Ancestry`; `Riding` takes the first of that source's riders offered), and `as` a type the unit is spent as though it were where a static ability lets it be (`W as R`, Sunglasses of Urza, CR 609.4b; a bare `W` is spent as white) — for a spell's cost, a mana ability's own mana cost (CR 602.2b), or an "unless pays" cost on `PayCost(Spend: B, R)`; unsaid takes the first kind offered |
 | `Bot1.Battlefield.Island.Activate` | activate an ability, including a mana ability while paying: a mana ability the line under the cursor offers is activated before the pool pays anything, so it can change what the pool's mana may pay for (a source it sacrifices or changes). A sacrifice or return cost's permanents are asked before its mana: their `Choose(..)` comes right after the `Cast`/`Activate` line, and the mana abilities that pay come after it - or tap them before the line, leaving the mana floating. The cards a cost discards or exiles from a hand or a graveyard, and tapped permanents, are asked once the mana is paid, since a mana ability activated while paying may have put them there or tapped them (CR 601.2g-h): their `Choose(..)` comes after the mana abilities |
+| `Bot2.Battlefield.Shivan Reef.Activate(Ability: {U} or {R}; Color: Red)` at a resolution | a mana ability a resolving effect has the player activate (CR 117.2e: Drain Power's "activates a mana ability of each land they control", `RequestKind::ActivateManaAbility`): the line names the permanent, the ability and its color as at priority. There is no declining it; unanswered by a line, the first ability offered is activated, of the first color it may add. A refusal (`! Bot2.Battlefield.Forest.Activate`) says the next such question does not offer it |
 | `Bot1.Sideboard.Lurrus of the Dream-Den.TakeCompanion` | pay {3} and put the companion Bot1 revealed into its hand (CR 116.2g), then pay with lines as for a cast; also in a refusal |
 | `Bot1.Battlefield.Cathar Commando.Activate(Bot2.Battlefield.Sol Ring)` | arguments are targets, as for `Cast` |
 | `Bot1.Battlefield.Tundra.Activate(Ability: {U})` | pick one of several abilities by part of its text |
@@ -265,7 +297,7 @@ default declines, so a scenario that does not care about such a card need say no
 | `Bot1.Battlefield.Black Lotus.Activate(Color: Blue)` | mana of any one color |
 | `Bot1.Battlefield.Urza, Lord High Artificer.Activate(Ability: Add; Tap: Sol Ring)` | choose the untapped permanent paying a mana ability's tap cost; a cost of several (Supportive Parents' two creatures) repeats the key: `Tap: Supportive Parents; Tap: Ornithopter` |
 | `Bot1.Channel.Activate` | a mana ability the player has of their own (CR 611.2a), or an action an effect lets them take at a later time (CR 116.2c: `Bot1.Guardian Angel.Activate`, paying {1}), named by the card that gave it and no zone: it has no source, so it is offered wherever that card has gone |
-| `Bot1.Battlefield.Squandered Resources.Activate(Sacrifice: Strip Mine; Color: C)` | a cost that sacrifices one of several permanents names which; `Color: C` (or `Colorless`) answers colorless where the ability's type can be it (CR 106.7) |
+| `Bot1.Battlefield.Squandered Resources.Activate(Sacrifice: Strip Mine; Color: C)` | a cost that sacrifices one of several permanents names which; `Color: C` (or `Colorless`) answers colorless where the ability's type can be it (CR 106.7). A mana ability's sacrifice comes with the activation, a lone candidate taken unnamed; one whose cost chooses no permanent (Black Lotus sacrificing itself) fails the line with `Sacrifice:`. Any other ability's is asked as its cost is paid (CR 601.2h, 602.2b), and `Sacrifice:` answers that question for it: `Bot1.Battlefield.Goblin Bombardment.Activate(Bot2; Sacrifice: Ornithopter)` sacrifices Ornithopter, not the first creature offered, with no `Choose(..)` line, and a check written after the line sees it sacrificed. A cost of several repeats the key, `Sacrifice: A; Sacrifice: B`, in the order the cost asks. The line fails where a name is not among the permanents the cost may take, where the cost asks for more than it names, and where it names one the cost never asks for. It answers only that ability's questions, not those of a mana ability activated while it is paid for |
 | `Bot3.Concede` | the player concedes the game (CR 104.3a: at any time) the moment the cursor reaches the line, whoever is asked; the question outstanding is asked again of the players left. Fails if the player has already left. Place it after the passes that bring the game to the question it is to interrupt |
 | `! Bot3.Choose(Gone.Forest)` | `Gone.` names an object that is no longer the object it was (CR 400.7): one that left the game with a player who left (CR 800.4a). In a refusal it shows the question does not offer it |
 | `Bot1.Pass` · `Bot1.PayCost` · `Bot1.Decline` · `Bot1.Undo` · `Bot1.Cancel` | priority, unless-costs, mana undo, cancel a spell or ability at any question before it is on the stack |
@@ -294,12 +326,12 @@ default declines, so a scenario that does not care about such a card need say no
 | `Bot1.Target(Sol Ring)` · `Bot1.Target()` | a triggered ability's target as it goes on the stack, or a chosen mode's as a modal spell is cast; `Target()` chooses none for "up to one" (default: none if optional, else the first candidate) |
 | `Bot1.Target()` | when choosing a new target, keep the original, even if it became illegal; naming the current target also means keep |
 | `Bot1.Target(Island; Mountain)` | a slot that takes several — "Untap X target lands", asked once the mana is paid — takes exactly that many, and they must be different permanents; "up to two target creatures" takes as many as the line gives, at most two |
-| `Bot1.Modes(1; 4)` · `Bot1.Modes(Destroy target artifact)` | a modal spell's modes as it is cast, or a modal triggered ability's as it goes on the stack, by number from 1 or part of their text (default: the first eligible); also the next room of a dungeon when there are two, `Bot1.Modes(Lost Well)` |
+| `Bot1.Modes(1; 4)` · `Bot1.Modes(Destroy target artifact)` | a modal spell's modes as it is cast, or a modal triggered ability's as it goes on the stack, by number from 1 or part of their text (default: the first eligible); also the next room of a dungeon when there are two, `Bot1.Modes(Lost Well)`; and the order a cast's cost reductions apply in (CR 601.2f), asked only where the orders leave different totals, each option named by what it leaves, `Bot1.Modes(so {2} is left)` (default: the cheapest) |
 | `Bot1.Name(Lightning Bolt)` | a card name, chosen as a permanent enters (Anointed Peacekeeper) or as a spell or ability resolves (Petrified Hamlet's land card name); any card the game knows of the kind asked for (default: the name the card suggests, such as the costliest nonland card in the hand looked at) |
 | `Bot1.Colors(Red; Green)` | colors chosen as a spell or ability resolves (CR 202.2b), by name and in the order asked for; a color repeats where the ability allows it, as Coalition Relic's one mana per charge counter does (default: the first on offer) |
 | `Bot1.Number(7)` | a number chosen between the least and the most offered, both included (CR 107.1, 614.12a: Nyota Uhura's "choose a number between 0 and 10"); `! Bot1.Number(7)` checks that 7 is refused by the current number question, which still needs an answer; `! Bot1.Number`, bare, says the player is not asked a number (default: the least) |
 | `Bot1.Replace(Archon of Emeria)` | which of two applicable replacement effects applies first (CR 616.1), by its source card's name or part of its hint (default: the first offered) |
-| `Bot1.Replace(2)` | when ordering simultaneous events with replacement choices, select the second offered event (one-based) |
+| `Bot1.Replace(2)` | select the second offered replacement effect, or the second simultaneous event with replacement choices (one-based) |
 | `Bot1.ChoosePlayer(Bot2)` | a player chosen without targeting (CR 608.2d, 614.12a), as True-Name Nemesis asks as it enters (default: the first in turn order) |
 
 A preparation card's spell (CR 722.3c) is named in a line by its own name, `Bot1.Exile.All Aboard.Cast(...)`, though no deck can hold it; it exists only as the copy in exile.
@@ -368,6 +400,9 @@ only fails after four turns, without saying why:
 ! Bot2.Block(Grizzly Bears > True-Name Nemesis)        protection from Bot2
 ```
 
+`! Bot1.Cancel` is checked at that player's next question: the spell or ability under way must not be offered to be
+taken back there (CR 733.1: a payment that made hidden information known may not be reversed).
+
 A play, cast or activation is checked the next time that player has priority (a refused mana ability sooner, at a
 payment that asks for mana, below), without answering it, and fails
 listing what was offered, written as script lines. It is matched as the line would be: the card in that zone, and
@@ -384,7 +419,10 @@ with `Color:` (`! Bot1.Battlefield.Chrome Mox.Activate(Color: Green)`) is offere
 ability may add: the colors it lets the player choose from, or the fixed mana it adds (`! Bot1.Battlefield.Llanowar Elves.Activate(Color: Blue)`);
 `Color: Colorless` (or `C`) likewise asks whether it may add colorless mana. One with `Sacrifice:`
 (`! Bot1.Battlefield.Krark-Clan Ironworks.Activate(Sacrifice: Hithlain Rope)`) refuses only a mana ability whose sacrifice
-that permanent could pay.
+that permanent could pay. Any other ability's sacrifice is asked only as its cost is paid, past where a refused action is
+judged, so `Sacrifice:` on a refused activation of an ability offered that is not a mana ability fails the line: refuse the
+permanent at the cost's question instead, after the line that activates it -
+`Bot1.Battlefield.Metalhead.Activate(Sacrifice: Mox Jet)` then `! Bot1.Choose(Metalhead)`.
 
 A refused question to a player who has lost the game (`! Bot2.Accept`) holds once the stack is empty and they were asked
 nothing: a player who has left the game is given no priority and no choice (CR 800.4a).
@@ -437,7 +475,8 @@ the cards it may find. The card must be in the library searched, or the refusal 
 a quality may always find nothing (CR 701.23b), so this is the only way to show a card is not one; the search itself
 is still answered by the next line, `Bot1.Search()` or another card. Several names that are all among the cards it may
 find are instead one answer, which the search's rule must refuse: `! Bot1.Search(A; B; C)` for "up to two", or two cards
-with a name in common for "with different names".
+with a name in common for "with different names". `! Bot1.Search()` says finding nothing is an answer the search must
+refuse: "a card", which has no quality to fail at (CR 701.23b), takes one while the library has any.
 
 `Choose(..)` and `Search(..)` lines are answered through the question's own selection rule (docs/engine-design.md,
 "Selection rules"), as a player picks: each name is the first card of that name that may be added to the ones named before
@@ -573,6 +612,8 @@ kind, place it where the action could otherwise be taken, with a wait or `BotN.P
   was cast with, absent where there was none; named and numbered as `Stack` lists them, top first. A spell cast face down
   (morph, disguise: CR 708.4) has no name, so it is listed as an empty name and keyed `Stack..ManaValue` (`Stack.#2.ManaValue`
   with two nameless spells, top first), with `Stack..FaceDown` (`true`) and `Stack..FaceDownName` (the card it is)
+- `Stack.<Name>.Subtypes` (with `.Count`) for each spell on the stack: its subtypes as the spell it is there, sorted, with what
+  an effect makes it on the stack (The Tomb of Aclazotz's "a Vampire in addition to its other types"); absent where it has none
 - `Delayed` (with `.Count`): the delayed triggered abilities still waiting (CR 603.7), each named for the object it came from:
   one used up or ended with its turn is gone from it
 - `Combat.AttackCost` (`{2}`), `.Remaining` and `.Attackers` (with `.Count`), while a declaration's cost to attack is being
@@ -606,17 +647,21 @@ kind, place it where the action could otherwise be taken, with a wait or `BotN.P
 - `BotN.CitysBlessing` and `BotN.EnduringStory` (`true`), once the player has the designation (CR 702.131c, 702.195b) and
   absent until then
 - `BotN.TurnsToSkip` (`3`), the turns an effect still makes the player skip (CR 500.11, 614.10), absent when none
-- `BotN.ControlledBy` (`Bot1`), the player controlling them now (CR 723), absent while they make their own decisions; and
-  `BotN.NextTurnControlledBy` (`Bot1, Bot3+extra`), the effects waiting to control them during their next turn, oldest
-  first, the last the one that works (CR 723.1a), `+extra` on one that gives an extra turn after it; absent when none
+- `BotN.ControlledBy` (`Bot1`), the player controlling them now (CR 723), through a whole turn or only through one combat phase (it is absent again once that combat phase ends), absent while they make their own decisions; and
+  `BotN.NextTurnControlledBy` (`Bot1, Bot3+extra, Bot1+combat, Bot1+resolving`), the effects waiting to control them during their next turn or combat phase, or while a spell on the stack resolves (Word of Command), oldest
+  first, the last made the one that works wherever their windows overlap (CR 723.1a), `+extra` on one that gives an extra turn after it, `+combat` on one for only their next combat phase; absent when none
 - `BotN.Speed` (`1` to `4`), once the player has a speed (CR 702.179) and absent while they have none (CR 702.179b)
 - `BotN.Dungeon` (`Undercity: Forge`) while in a dungeon, and `BotN.DungeonsCompleted` once one is completed (CR 309.7)
+- `BotN.RingTempted` (`2`), how many times the Ring has tempted the player (CR 701.54d) - how many abilities their Ring
+  emblem has (CR 701.54c; the emblem itself is `The Ring` in `BotN.Emblems`) - absent until it first has
 - `BotN.MayLookAtLibraryTop` (`true`) while the player may look at the top card of their library any time (CR 401.2; Bolas's
   Citadel, Gwenom, Remorseless), absent while nothing lets them
 - `BotN.Looked`, the cards the player has looked at, in the order they looked (a look at one card of a hand, Urza's Bauble),
   once they have looked at any and absent until then
 - `BotN.Surveilled`, each completed surveil in order as `<count> requested, <looked> looked` (CR 701.25a, 701.25d),
   absent until the player surveils
+- `BotN.DiceRolled`, each die the player rolled, oldest first, as `d<sides>: <result>` - `d20: 17` - with `(natural <n>)`
+  after a result a modifier changed (CR 706.2); absent until the player rolls one
 - `BotN.Hand`, `.Library`, `.Graveyard`, `.Battlefield`, `.Emblems` (CR 114, from the command zone), each with `.Count`
 - `BotN.Emblems.MadeBy`: the object that made each of BotN's emblems whose text names its maker (`Query::made_by`), in
   emblem order, wherever it is now; `BotN.Emblems.ExiledWithMakers`: the cards in exile linked to those makers, each emblem's
@@ -673,6 +718,7 @@ kind, place it where the action could otherwise be taken, with a wait or `BotN.P
 - `BotN.Battlefield.<Name>.Monstrous`, `true` for a monstrous permanent (CR 701.37b) and absent otherwise
 - `BotN.Battlefield.<Name>.Solved`, `true` for a solved permanent (a Case, CR 719.3b) and absent otherwise
 - `BotN.Battlefield.<Name>.Suspected`, `true` for a suspected permanent (CR 701.60b) and absent otherwise
+- `BotN.Battlefield.<Name>.RingBearer`, `true` for its controller's Ring-bearer (CR 701.54b) and absent otherwise
 - `BotN.Battlefield.<Name>.Saddled`, `true` for a permanent saddled this turn (CR 702.171b) and absent otherwise
 - `BotN.Battlefield.<Name>.Prepared`, `true` for a prepared permanent (CR 722.3a) and absent otherwise; while it is
   set, that permanent's preparation card is the copy in `Exile`
@@ -711,13 +757,29 @@ are compared as sets.
 library's order before a "then shuffle", shows the library was shuffled (Ashiok, Dream Render's forbidden search still
 shuffles). Use it only where no positive value can be known; never for a `Client.` key or `(absent)`.
 
-A key described above as absent is asserted absent with `(absent)`: `Bot2.Battlefield.Deep-Cavern Bat.Keywords =
-(absent)` holds when it has no keywords at all, and fails if the key is there. It also fails when the dump has no
-other key on the same object (`Bot2.Battlefield.Deep-Cavern Bat.`, or for a `.Counters.` key the permanent itself),
-so a misspelt or departed object cannot pass vacuously, and on a key the dump never writes - a parent such as
-`.Counters` (the dump writes `.Counters.MinusOneMinusOne`, one key per kind) or a misspelt property - which would be absent
-whatever the game did ("not a key the dump has"). An object itself, `Bot1.Battlefield.Ornithopter = (absent)`, holds when no
-object of that name is there (no `Ornithopter.` key, nor `Ornithopter#1.`). Anywhere else a missing key fails.
+A key described above as absent is asserted absent with `(absent)`, and it holds only for a key the dump could write
+there - anything else would be absent whatever the game did, and proves nothing:
+
+- A property of an object: `Bot2.Battlefield.Deep-Cavern Bat.Keywords = (absent)` holds when the Bat is there and has no
+  keywords at all, and fails if the key is there. The object must be there (a permanent is there by its `.Tapped`, a card
+  in a hand, graveyard, library, sideboard or exile by its `.Colors`), so a misspelt or departed object fails ("the dump
+  has no ... to look on"); and the last part must be a property the dump writes of an object in that zone (those listed
+  above: a card outside the battlefield has only `.Colors`, `.Power`, `.Toughness`, `.Subtypes` and counters), so a
+  misspelt property (`.Taped`) or a parent (`.Counters`) fails ("not a key the dump writes of ...", with the keys the
+  object has).
+- A counter kind: `Bot1.Battlefield.Wall of Vines.Counters.PlusOnePlusOne = (absent)` holds when the Wall is there with
+  no +1/+1 counters. The kind must be one the dump names (`CounterKind`'s dump names: `PlusOnePlusOne`,
+  `MinusOneMinusOne`, `Stun`, ...): `Counters.PlusOne` fails ("not a counter kind the dump knows", with the kinds like it),
+  as it would be absent even with +1/+1 counters on the Wall.
+- An object itself: `Bot1.Battlefield.Ornithopter = (absent)` holds when no object of that name is there (no
+  `Ornithopter`, nor `Ornithopter#1`), and the name, without its `#2`, is one an object can have, exactly as written: a
+  card's or a token's name (a face's, a door's, a Room's doors joined by ` // `), or none (a face-down permanent). A
+  misspelt name (`Ornithoptr`, `ornithopter`) fails ("no card or token is named ..."). A name may hold a `.` (`Dr.
+  Madison Li`, `All Good Things...`); which object a longer key is of is the longest such name the dump has there.
+- A key of a player or of the game (`Bot1.Speed`, `Monarch`, `Stack.Blitz Automaton.Prototyped`): it must be one the dump
+  writes (listed above), and for a player's or a spell's key the dump must have that player or spell.
+
+Anywhere else a missing key fails.
 
 ## Handing a position over
 
@@ -742,6 +804,10 @@ Snow source mana (CR 107.4h) retains its production-time quality. `Spend:` items
 `BotN.Sees.BotM.LibraryTop` is the current top card name visible to that viewer, or `(hidden)`; it uses the engine visibility projection, including CR 401.5's announcement barrier.
 `BotN.Sees.BotM.LibraryTopObject` is that visible card's object ID, or `(hidden)`. Assert its initial ID beside a later inequality to prove identity renewal (CR 401.6, 701.20d) without exposing a hidden card.
 `BotN.Sees.BotM.Hand` (with `.Count`, unordered) lists the cards of another player's hand that viewer sees now, by name, through the same visibility projection: a card a reveal in effect shows everyone (CR 701.20a; Firestorm Phoenix's "plays with that card revealed in their hand"), the hand of a player they control (CR 723.4). Empty while they see none of it; written only for another player's hand.
+`BotN.Sees.BotM.FaceDown` (with `.Count`, unordered) lists the face-down permanents another player controls whose faces that viewer knows now, by name, through `visibility::knows_face`: those a rule lets them look at (CR 708.5; Found Footage, Lumbering Laundry's ability), those of a player they control (CR 723.4), every one once the game is over. Empty while they know none; written only for another player's permanents.
 
 `BotN.Exertions` (with `.Count`) lists that player's exertions this turn in event order, one name per
 exertion (CR 701.43b). It differs from a permanent's `.Exerted`, which marks a pending missed untap.
+`BotN.Taps` (with `.Count`) lists the permanents that player tapped this turn in event order, one name per tap (CR 701.26a):
+the player whose effect, cost or attack declaration tapped it, which is not always its controller (Power Sink makes the
+countered spell's controller tap their own lands). A permanent that was already tapped is not tapped again, and is not listed.

@@ -294,7 +294,7 @@ static RESULT_HISTORY_WATCHER: CardDef = CardDef {
 
 fn red_source_damage(q: &dyn Query, me: &Asker, event: &Event) -> Option<Fired> {
     if let Event::Damage { source, target, kind, controller, .. } = *event
-        && controller == me.controller && kind.colors().has(Color::Red)
+        && controller == me.controller && q.damage_colors(source, kind.own_colors()).has(Color::Red)
     {
         assert!(q.state().players.iter().all(|p| p.life == 20), "one-or-more damage triggers before results too");
         Some(Fired { subject: target, data: [0, source.0] })
@@ -505,10 +505,14 @@ fn game() -> Game {
     g
 }
 
+/// A permanent of `def`, with an X of its own (which none of these cards reads): two of one card here are told apart by
+/// what they were cast with, so their effects are not identical and the player is asked to order them as the rules have
+/// it (RX-12 stacks identical ones unasked, `identical_replacement_tests`). These tests are about when and in what order
+/// those questions are asked.
 fn put(g: &mut Game, def: &'static CardDef, controller: PlayerId) -> ObjectId {
     let id = g.state.push_obj(Obj::new(g.cards.id_of(def), controller, Zone::BATTLEFIELD));
     let timestamp = g.state.timestamp();
-    g.state.update_obj(id, |o| o.timestamp = timestamp);
+    g.state.update_obj(id, |o| { o.timestamp = timestamp; o.x = id.0; });
     g.state.zone_push(Zone::BATTLEFIELD, id);
     g.state.see_statics();
     id
@@ -1198,7 +1202,7 @@ fn proliferate_from_engine_and_combat_trigger_uses_complete_mixed_batches() {
             let current = 1 + 4 * round;
             let request = g.pending().cloned().unwrap();
             assert!(matches!(request.kind, RequestKind::ChooseTarget { .. }));
-            assert_eq!(g.state.player(ACTIVE).poison(), current);
+            assert_eq!(g.state.player(ACTIVE).poison(), u32::from(current));
             assert_eq!(g.state.obj(creature).counters(CounterKind::PlusOne), i32::from(current));
             g.answer(request.id, ACTIVE, Answer::Targets(vec![Target::Object(creature), Target::Player(ACTIVE)])).unwrap();
             g.run();
@@ -1206,12 +1210,12 @@ fn proliferate_from_engine_and_combat_trigger_uses_complete_mixed_batches() {
                 let request = g.pending().cloned().unwrap();
                 assert_eq!(request.player, player);
                 assert!(matches!(request.kind, RequestKind::ChooseReplacement { .. }));
-                assert_eq!(g.state.player(ACTIVE).poison(), current);
+                assert_eq!(g.state.player(ACTIVE).poison(), u32::from(current));
                 assert_eq!(g.state.obj(creature).counters(CounterKind::PlusOne), i32::from(current));
                 g.answer(request.id, player, Answer::Index(0)).unwrap();
                 g.run();
             }
-            assert_eq!(g.state.player(ACTIVE).poison(), current + 4);
+            assert_eq!(g.state.player(ACTIVE).poison(), u32::from(current + 4));
             assert_eq!(g.state.obj(creature).counters(CounterKind::PlusOne), i32::from(current + 4));
         }
         assert_eq!(g.state.player(FIRST).life, if combat { 19 } else { 20 });

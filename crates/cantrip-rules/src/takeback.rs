@@ -20,6 +20,14 @@
 //!
 //! Which mana abilities stay is read from what they did, never from the card: each activation's events in the history
 //! (`reveals`), and the mana that paid for the ones that stay (`Step::Spend`).
+//!
+//! The action's own payment never gets here with anything hidden shown: by the owner's ruling of 2026-11-21 a part of it
+//! that would make hidden information known - a card discarded, exiled or revealed from a hand, a card put into a library,
+//! the cards Ashiok, Wicked Manipulator exiles from the top of a library in place of the life a cost pays - is chosen as it
+//! is paid and carried out only as the action is committed, when nothing more may give it up (`actions::Later`,
+//! `committing`). A part that can't wait, because a step paid after it reads what it does, is carried out at once, and then
+//! the action is past taking back: its player is offered no cancel after it (`may_take_back`, `paid`). The rest of the
+//! action can't be undone from under that part (the journal undoes in order only), so the player goes on and completes it.
 
 use std::collections::VecDeque;
 
@@ -90,6 +98,19 @@ pub(crate) struct Trail {
     open: Vec<usize>,
     /// The payments under way, innermost last.
     paying: Vec<usize>,
+    /// The positions in the history of the events a step of an action's own payment made that no undo may hide again
+    /// (`reveals`, `paid`), in the order made.
+    fixed: Vec<usize>,
+    /// The parts of an action's payment chosen to be carried out as it is committed are being carried out
+    /// (`actions::commit`): nothing asked meanwhile may give the action up (`may_take_back`).
+    committing: bool,
+    /// How many casts an effect requires are being made (`CastTerms::if_able`): nothing asked meanwhile may give them up
+    /// (`may_take_back`).
+    required: u32,
+    /// Where the journal stood as each action under way began that a take-back may wind back to its start (`action_begins`),
+    /// outermost first: a cast or a payment an effect makes, a mana ability activated for one, a declaration of attackers
+    /// or blockers with its costs. One that ended without saying so (left by a question) stays until the run ends.
+    actions: Vec<u32>,
 }
 
 /// Where the trail stood: what an action begun then has added since.
@@ -99,8 +120,11 @@ pub(crate) struct Since {
     asks: usize,
     pays: usize,
     riders: usize,
+    fixed: usize,
     /// How many objects the game had.
     objects: usize,
+    /// How many actions were under way (`Trail::actions`).
+    actions: usize,
 }
 
 impl Since {
@@ -127,6 +151,11 @@ pub(crate) struct Script {
 pub(crate) struct Takeback {
     trail: Trail,
     script: Option<Script>,
+    /// The searches of the required casts under way (`required`), innermost last.
+    pub(crate) search: Vec<crate::required::Search>,
+    /// Whether the run has made a control of a player that lasts until a resolution is over (`Duration::UntilResolved`):
+    /// only then is one looked for to end as the resolution finishes (`resolve::resolve`).
+    pub(crate) controls_until_resolved: bool,
 }
 
 /// Bookkeeping of a run: a copy of a game begins with none.
@@ -146,13 +175,89 @@ impl Takeback {
         t.riders.clear();
         t.open.clear();
         t.paying.clear();
+        t.fixed.clear();
+        t.committing = false;
+        t.required = 0;
+        t.actions.clear();
+        if !self.search.is_empty() {
+            self.end_searches();
+        }
+        self.controls_until_resolved = false;
+    }
+
+    /// The searches of required casts a run had under way are over with it: off the ordinary path, where there are none.
+    #[cold]
+    #[inline(never)]
+    fn end_searches(&mut self) {
+        self.search.clear();
     }
 }
 
 /// Where the trail stands now.
-pub(crate) fn since(g: &Game) -> Since {
+fn since(g: &Game) -> Since {
     let t = &g.takeback.trail;
-    Since { runs: t.runs.len(), asks: t.asks.len(), pays: t.pays.len(), riders: t.riders.len(), objects: g.state.objects.len() }
+    Since { runs: t.runs.len(), asks: t.asks.len(), pays: t.pays.len(), riders: t.riders.len(), fixed: t.fixed.len(), objects: g.state.objects.len(), actions: t.actions.len() }
+}
+
+/// An action begins that a take-back may wind back to where the journal stands now (CR 733.1): where the trail stands, for
+/// `finished` or `take_back` to end it with.
+pub(crate) fn action_begins(g: &mut Game) -> Since {
+    let since = since(g);
+    let mark = g.state.mark().0;
+    g.takeback.trail.actions.push(mark);
+    since
+}
+
+/// The action begun at `since` is over, neither finished as a payment nor taken back (a mana ability activated as an effect
+/// or a payment asks): no take-back winds back to its start any more.
+pub(crate) fn action_over(g: &mut Game, since: Since) {
+    g.takeback.trail.actions.truncate(since.actions);
+}
+
+/// Whether no action still under way began before the journal's `mark`: then nothing the run goes on to do can be taken back
+/// to before it (`take_back` reverts only to an action's start).
+pub(crate) fn none_under_way_since_before(g: &Game, mark: Mark) -> bool {
+    g.takeback.trail.actions.iter().all(|&m| m >= mark.0)
+}
+
+/// A step of an action's own payment, begun at `from` in the history, is paid (CR 601.2h, 602.2b): what it did that made
+/// hidden information known (`reveals`) may not be reversed (CR 733.1 and the owner's ruling beside it), and the action may
+/// no longer be taken back by its player (`may_take_back`). What a mana ability activated within it did is that ability's,
+/// kept by a take-back as it is (`kept`).
+pub(crate) fn paid(g: &mut Game, from: usize) {
+    let end = g.log.len();
+    for i in from.min(end)..end {
+        if reveals(g, &g.log[i].event) && !g.takeback.trail.fixed.contains(&i) {
+            g.takeback.trail.fixed.push(i);
+        }
+    }
+}
+
+/// Whether the action under way may still be taken back by its player (CR 733.1): no step of its own payment, or of the
+/// payment of a mana ability still being activated for it, has made hidden information known (`paid`). A mana ability that
+/// did and was activated stays through a take-back (`kept`), so what it did leaves the action free to be given up.
+pub(crate) fn may_take_back(g: &Game) -> bool {
+    let t = &g.takeback.trail;
+    !t.committing && t.required == 0 && t.fixed.iter().all(|&i| t.runs.iter().any(|r| r.done && r.log.0 <= i && i < r.log.1))
+}
+
+/// A cast an effect requires begins, or ends, being made (`CastTerms::if_able`, CR 608.2g): while it is, its caster may not
+/// give it up (`may_take_back`), but where it can't go on (CR 733.1).
+pub(crate) fn require(g: &mut Game, on: bool) {
+    let t = &mut g.takeback.trail;
+    t.required = if on { t.required + 1 } else { t.required.saturating_sub(1) };
+}
+
+/// The parts of an action's payment chosen to be carried out as it is committed begin, or end, being carried out
+/// (`actions::commit`): while they are, the action may not be given up (`may_take_back`).
+pub(crate) fn committing(g: &mut Game, on: bool) {
+    g.takeback.trail.committing = on;
+}
+
+/// The action begun at `since` was made: what its payment fixed (`paid`) is no part of whatever the run goes on to do.
+pub(crate) fn finished(g: &mut Game, since: Since) {
+    g.takeback.trail.fixed.truncate(since.fixed);
+    g.takeback.trail.actions.truncate(since.actions);
 }
 
 /// A mana ability's activation begins.
@@ -315,6 +420,7 @@ fn reveals(g: &Game, event: &Event) -> bool {
         | Event::Scried { .. }
         | Event::Surveilled { .. }
         | Event::ManifestedDread { .. }
+        | Event::Explored { .. }
         | Event::TurnedFaceUp { .. } => true,
         _ => false,
     }
@@ -553,8 +659,10 @@ fn truncate(g: &mut Game, since: Since) {
     t.asks.truncate(since.asks);
     t.pays.truncate(since.pays);
     t.riders.truncate(since.riders);
+    t.fixed.truncate(since.fixed);
     t.open.retain(|&r| r < since.runs);
     t.paying.retain(|&p| p < since.pays);
+    t.actions.truncate(since.actions);
 }
 
 /// Spends mana from `player`'s pool for a mana ability's payment of its own mana cost, as `GameState::spend_mana` does,

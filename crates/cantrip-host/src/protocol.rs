@@ -386,6 +386,27 @@ pub enum ManaSpendFilterView {
     Card,
     /// Only to pay cumulative upkeep costs (CR 702.24a).
     CumulativeUpkeep,
+    /// Spells with one of the subtypes named beside it, or the special action of unlocking a door: "Room spells and unlock
+    /// doors" (CR 709.5e).
+    SubtypeSpellsOrUnlockingDoors,
+    /// Enchantment spells.
+    EnchantmentSpells,
+    /// Only to unlock a door (CR 709.5e), a special action (CR 116.2).
+    UnlockingDoors,
+    /// Only to turn a permanent face up (CR 116.2b, 702.37e, 708), a special action: a morph, disguise or mana cost.
+    TurningFaceUp,
+    /// Only to turn a creature face up: the permanent is a creature as it is turned up (CR 708.2).
+    TurningCreaturesFaceUp,
+    /// Enchantment spells, unlocking doors, or turning a permanent face up: "an enchantment spell, unlock a door, or turn a
+    /// permanent face up" (`ManaRestriction::AnyOf`).
+    EnchantmentSpellsOrUnlockingDoorsOrTurningFaceUp,
+    /// Only to cast a face-down spell (CR 708.4): a morph or disguise card cast face down.
+    FaceDownSpells,
+    /// Face-down spells, or turning a creature face up: "cast a face-down spell or turn a creature face up".
+    FaceDownSpellsOrTurningCreaturesFaceUp,
+    /// Creature spells with the mana value named beside it or greater, or with {X} in their mana costs: "creature spells with
+    /// mana value 4 or greater or creature spells with {X} in their mana costs" (Helga, Skittish Seer).
+    CreatureManaValueOrXSpells,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -501,7 +522,7 @@ pub struct RestrictedManaView {
     /// chosen type never chosen, which no spell has. With no filter and `GainsHaste`: the subtypes a creature spell must
     /// have one of to gain haste ("a Dragon creature spell"); empty for any creature spell.
     pub spend_subtypes: Vec<String>,
-    /// For `ManaValueSpells` and `ManaValueOrXSpells`: the least mana value the spell may have; 0 otherwise.
+    /// For `ManaValueSpells`, `ManaValueOrXSpells` and `CreatureManaValueOrXSpells`: the least mana value the spell may have; 0 otherwise.
     pub spend_mana_value: i32,
     /// For `Card`: the card it may be spent to cast, as the viewer's handle for it or for the spell it became as it is cast
     /// (`view::restriction_card`); none otherwise.
@@ -617,6 +638,10 @@ pub struct ObjectView {
     pub solved: bool,
     /// A suspected permanent (CR 701.60b): it has menace and "This creature can't block" while it is.
     pub suspected: bool,
+    /// A Ring-bearer (CR 701.54b): its controller's, the creature the Ring last tempted them to choose. Their Ring's
+    /// abilities (CR 701.54c) are about it.
+    #[serde(default)]
+    pub ring_bearer: bool,
     /// A phased-out permanent (CR 702.26b): still a permanent, known to the players, but treated as though it does not exist
     /// until it phases in.
     pub phased_out: bool,
@@ -794,6 +819,12 @@ pub struct ActionOptionMessage {
     pub target_candidates: Vec<TargetMessage>,
     /// For a mana ability: the mana it would add.
     pub produces: Vec<ManaTypeView>,
+    /// That the engine could not rule out paying for the action: true on every action offered, since the engine offers only
+    /// those (`cantrip_rules` judges a cost against an upper bound of what the payer could do, `ManaFeed`). Not exhaustive
+    /// and never a guarantee: an action no line of play can pay for may be offered - an escape with too few other cards
+    /// beside a painland, whose mana ability's own effect is not worked out ahead of the payment - and is taken back as it
+    /// is paid (CR 601.2h, 733.1), the seat asked the same priority again with nothing told (`docs/host-protocol.md`). An
+    /// action that can be paid is always offered.
     pub affordable: bool,
     pub produces_of_any_one_color: i32,
     pub has_x: bool,
@@ -1061,12 +1092,25 @@ pub enum PromptPayload {
     ChooseStartingPlayerPromptMessage(ChooseStartingPlayerPrompt),
     MulliganPromptMessage(MulliganPrompt),
     ChooseNumberPromptMessage(ChooseNumberPrompt),
+    ActivateManaAbilityPromptMessage(ActivateManaAbilityPrompt),
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PriorityPrompt {
     pub player: i32,
+    pub options: Vec<ActionOptionMessage>,
+}
+
+/// A mana ability a resolving spell or ability has the player activate (CR 117.2e, 605.3a): "target player activates a mana
+/// ability of each land they control" (Drain Power). `Source` is what instructs it and `Options` the mana abilities it
+/// allows that can be activated now, each taken with a `TakeActionAnswer` as a priority's mana ability is. There is no
+/// declining it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ActivateManaAbilityPrompt {
+    pub player: i32,
+    pub source: ViewHandle,
     pub options: Vec<ActionOptionMessage>,
 }
 
@@ -1417,6 +1461,10 @@ pub struct UnlessPaysPrompt {
     /// removes `X` of them, and `Total` has no part of it. Empty for an X of mana, and for any other cost.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub x_counter: String,
+    /// For an X that is "collect evidence X" (CR 701.59a, 107.3f): paying exiles cards with total mana value `X` or more from
+    /// the payer's graveyard, and `Total` has no part of it. False for any other payment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub x_collects_evidence: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1483,10 +1531,11 @@ pub struct MayPrompt {
     pub no_default: bool,
     /// What an optional replacement of damage would replace (`Purpose::AskDamage`, CR 614.1a), in words as
     /// `ChooseReplacementPrompt::event` has them ("3 damage from Pyroclasm to your opponent's Ornithopter"); empty for any
-    /// other "you may".
+    /// other "you may". For an optional replacement of a move (`Purpose::AskMove`), the name of the card it would move, where
+    /// the seat may look at it ("Lightning Bolt", as Library of Leng asks about each card discarded).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub event: String,
-    /// The object that damage would be dealt to, or no handle (a player, or no damage).
+    /// The object that damage would be dealt to, or the object a move would move, or no handle (a player, or neither).
     #[serde(default, skip_serializing_if = "no_handle")]
     pub subject: ViewHandle,
 }
@@ -1513,6 +1562,10 @@ pub struct ChooseModesPrompt {
     pub detail: String,
     pub extra_modes_cost: bool,
     pub texts: Vec<String>,
+    /// Each mode's pawprints, index for index, where the choice is counted in them (CR 700.2i, 107.18): then `at_most` is the
+    /// most pawprints the modes chosen may add up to, any number of modes may be chosen, none among them, and the same mode
+    /// more than once. Empty for every other choice of modes.
+    pub pawprints: Vec<i32>,
 }
 
 /// A bounded scalar choice, used when enumerating every number would exceed the small modes presentation.
@@ -1936,6 +1989,7 @@ impl PromptPayload {
             PromptPayload::RemoveCountersPromptMessage(p) => p.player,
             PromptPayload::ChooseStartingPlayerPromptMessage(p) => p.player,
             PromptPayload::MulliganPromptMessage(p) => p.player,
+            PromptPayload::ActivateManaAbilityPromptMessage(p) => p.player,
         }
     }
 
@@ -1966,6 +2020,7 @@ impl PromptPayload {
             PromptPayload::RemoveCountersPromptMessage(_) => "RemoveCountersPromptMessage",
             PromptPayload::ChooseStartingPlayerPromptMessage(_) => "ChooseStartingPlayerPromptMessage",
             PromptPayload::MulliganPromptMessage(_) => "MulliganPromptMessage",
+            PromptPayload::ActivateManaAbilityPromptMessage(_) => "ActivateManaAbilityPromptMessage",
         }
     }
 
@@ -2044,6 +2099,20 @@ impl PromptPayload {
             PromptPayload::UnlessPaysPromptMessage(_) => {
                 AnswerPayload::TakeActionAnswer(TakeActionAnswer::new(ActionKindView::DeclineCost, ViewHandle::NONE))
             }
+            // The mana ability must be activated (CR 117.2e): the first offered, of the first color it may add, with the
+            // first permanents its cost may take.
+            PromptPayload::ActivateManaAbilityPromptMessage(p) => match p.options.first() {
+                Some(o) => {
+                    let mut answer = TakeActionAnswer::take(o);
+                    answer.color = o.color_choices.first().copied();
+                    if !o.targets_optional {
+                        answer.targets = o.target_candidates.iter().take(o.targets_required.max(0) as usize).cloned().collect();
+                    }
+                    answer.sacrifice = o.sacrifice_candidates.first().copied();
+                    AnswerPayload::TakeActionAnswer(answer)
+                }
+                None => AnswerPayload::PassAnswer(PassAnswer {}),
+            },
             PromptPayload::DistributeCardsPromptMessage(p) => AnswerPayload::CardsDistributedAnswer(CardsDistributedAnswer {
                 placements: greedy_distribution(p),
                 shuffle: false,

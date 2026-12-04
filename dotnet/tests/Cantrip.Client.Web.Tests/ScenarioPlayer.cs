@@ -494,7 +494,8 @@ public sealed class ScenarioPlayer
                     string label = state.Modes is { } asked && mode < asked.Count
                         ? asked[mode]
                         : throw new NotDrivenException($"mode {mode}, which the page does not list", state);
-                    await ClickButtonNamedAsync(label);
+                    // A mode that may be chosen more than once is drawn "×N  <text>" once it has been chosen N times.
+                    await ClickModeAsync(label);
                 }
 
                 TableState after = await _page.SettledAsync();
@@ -831,6 +832,16 @@ public sealed class ScenarioPlayer
                         $"No {action.Mana} of {action.Filter}/{action.Effect} from {action.Source} in the pool to click: "
                         + string.Join(", ", me.Mana.Select(c => $"{c.Count} {c.Type}{(c.Caption.Length > 0 ? $" ({c.Caption})" : string.Empty)}")));
                 await _page.TapAsync(chip.X, chip.Y);
+
+                // A chip answering with more than one option - its mana spent as its own type, or as though it were another
+                // (CR 609.4b) - opens a menu of them: the row the answer is, by its option.
+                if (chip.Assignments > 1)
+                {
+                    _lastMenu = string.Empty;
+                    TableState menu = await _page.SettledAsync(s => s.Controls.Any(c => c.Kind == "item"));
+                    await ChooseRowAsync(action, menu, line);
+                }
+
                 return;
             }
 
@@ -1195,7 +1206,11 @@ public sealed class ScenarioPlayer
         // A card in a graveyard is drawn twice while the graveyards are open (the pile, and the list a player reads it in) and only
         // as the pile's top card while they are shut: a click on the pile opens or shuts the list and acts on nothing, so the card
         // is clicked in the list, which is opened as a person opens it.
-        CardState? card = state.Cards.Where(c => c.Visible && c.Handle == handle).MaxBy(c => c.W);
+        // A card the question's choice window offers is clicked there, as a person picks it: the same card can be drawn elsewhere
+        // too, bigger - one exiled with a permanent is tucked under it on the battlefield (Baron Helmut Zemo's boast exiles its
+        // cards with it, and then offers them in the window) - where a click picks nothing.
+        CardState? card = state.Cards.Where(c => c.Visible && c.Handle == handle && c.Place == "choice").MaxBy(c => c.W)
+            ?? state.Cards.Where(c => c.Visible && c.Handle == handle).MaxBy(c => c.W);
         if (card is { Place: "" or "graveyard" or "opponent-graveyard", Row: "" } && !state.GraveyardsOpen)
         {
             card = null;
@@ -1566,6 +1581,25 @@ public sealed class ScenarioPlayer
         TableState state = await _page.SettledAsync();
         ControlState button = state.Controls.FirstOrDefault(c => c.Kind == "button" && c.Label == label)
             ?? throw new Xunit.Sdk.XunitException($"No button '{label}'. There are: {string.Join(", ", state.Controls.Where(c => c.Kind == "button").Select(c => c.Label))}");
+        await _page.TapAsync(button.X, button.Y);
+    }
+
+    private async Task ClickModeAsync(string label)
+    {
+        TableState state = await _page.SettledAsync();
+        bool Named(ControlState c) => c.Kind == "button"
+            && (c.Label == label || (c.Label.StartsWith('×') && c.Label.EndsWith("  " + label, StringComparison.Ordinal)));
+        // A long list (every creature type) shows a box to type in and buttons for the best matches only: the option is typed,
+        // as a person finds it, and then its button pressed.
+        if (!state.Controls.Any(Named) && state.Controls.FirstOrDefault(c => c.Kind == "textbox") is { } box)
+        {
+            await _page.TapAsync(box.X, box.Y);
+            await _page.Page.Keyboard.TypeAsync(label);
+            state = await _page.SettledAsync();
+        }
+
+        ControlState button = state.Controls.FirstOrDefault(Named)
+            ?? throw new Xunit.Sdk.XunitException($"No button for the mode '{label}'. There are: {string.Join(", ", state.Controls.Where(c => c.Kind == "button").Select(c => c.Label))}");
         await _page.TapAsync(button.X, button.Y);
     }
 

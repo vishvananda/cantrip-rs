@@ -13,7 +13,7 @@ Requests and replies (a reply is `{"Ok": {...}}` or `{"Rejected": {"Code": "..."
 
 | Request | Reply |
 | --- | --- |
-| `{"Cmd":"NewGame","Seats":[{"Name":"Alice","Deck":["Island", ...],"Sideboard":["Negate", ...],"Companion":"Lurrus of the Dream-Den","Commanders":["...", ...]}, ...],"Seed":123,"Shuffle":true,"FirstPlayer":1,"Chooser":null,"BasicLandsOutside":[],"MinimumDeckSize":60,"Commander":false}` | `{"GameId":1,"Decklists":{"1":[ObjectView, ...], ...}}` - decks are library card names, top first when unshuffled; `Commanders` is the optional per-seat list placed in that seat's command zone, outside its library; `Commander` explicitly enables Commander rules (40 life, commander tax and combat-damage loss), never inferred from deck size; `Sideboard` is the cards the seat owns outside the game (CR 100.4, 400.11a), which only that seat sees (`ZoneKindView.Sideboard`, a zone per seat in each view) and which a card that brings one into the game chooses among (North Wind Avatar); `Companion` (or null) is the seat's companion chosen at deck building, dealt into its sideboard and revealed before the game (below); `BasicLandsOutside` gives a Limited game's sideboards any number of those basic lands; `MinimumDeckSize` is the format's minimum deck size, which the server says from the table's format (CR 100.2a-b) and a deal without is `Rejected` with `InvalidSetup`; `FirstPlayer` fixes who goes first, `Chooser` asks that seat instead (CR 103.1); a printed `ObjectView` per library card, in deck order, for the welcome. A card the engine has not ported, in a deck or a sideboard, is `Rejected` with `InvalidSetup`, naming it, as is a deal of fewer than two seats or more than eight (`MAX_SEATS`) |
+| `{"Cmd":"NewGame","Seats":[{"Name":"Alice","Deck":["Island", ...],"Sideboard":["Negate", ...],"Companion":"Lurrus of the Dream-Den","Commanders":["...", ...]}, ...],"Seed":123,"Shuffle":true,"FirstPlayer":1,"Chooser":null,"BasicLandsOutside":[],"MinimumDeckSize":60,"Commander":false}` | `{"GameId":1,"Decklists":{"1":[ObjectView, ...], ...}}` - decks are library card names, top first when unshuffled; `Commanders` is the optional per-seat list placed in that seat's command zone, outside its library; `Commander` explicitly enables Commander rules (40 life, commander tax and combat-damage loss), never inferred from deck size; `Sideboard` is the cards the seat owns outside the game (CR 100.4, 400.11a), which only that seat sees (`ZoneKindView.Sideboard`, a zone per seat in each view) and which a card that brings one into the game chooses among (North Wind Avatar); `Companion` (or null) is the seat's companion chosen at deck building, dealt into its sideboard and revealed before the game (below); `BasicLandsOutside` gives a Limited game's sideboards any number of those basic lands; `MinimumDeckSize` is the format's minimum deck size, which the server says from the table's format (CR 100.2a-b) and a deal without is `Rejected` with `InvalidSetup`; `FirstPlayer` fixes who goes first, `Chooser` asks that seat instead (CR 103.1); a seat may say what a variant sets of its start, each optional and the format's where absent (`SeatVariant`): `StartingLife` (CR 103.4), `StartingHandSize` (the cards drawn for the opening hand and each mulligan, 0 to 254; CR 103.5a), `MaximumHandSize` (before any effect sets one, 0 or more; CR 402.2, 902.5b) and `Emblems`, the names of emblems it begins the game with in its command zone (definitions with no card type; CR 902.3, 114.4), a deal naming something else or a size out of range being `Rejected` with `InvalidSetup`; a printed `ObjectView` per library card, in deck order, for the welcome. A card the engine has not ported, in a deck or a sideboard, is `Rejected` with `InvalidSetup`, naming it, as is a deal of fewer than two seats or more than eight (`MAX_SEATS`) |
 | `{"Cmd":"NewGame","Seats":[{"Name":"You","Deck":[]}, ...],"Seed":1,"Scenario":{"Name":"...","Text":"...","Driven":[1]}}` | the same: a table playing a `.cantrip` scenario, its decks, order and dice the scenario's; the `Driven` seats are answered by the table and every other by the script, and each step carries a `Scenario` object (`docs/scenarios-in-the-browser.md`) |
 | `{"Cmd":"NewGame", ..., "Public":true}` | the same, either kind of deal: every step also carries a `Public` object, the game as a viewer who is no player sees it ("The public view", below). Without it, or with `false`, nothing of that is worked out |
 | `{"Cmd":"Start","GameId":1}` | a step |
@@ -83,6 +83,30 @@ so nothing about hidden objects goes to the client. An id the question does not 
 source or index, is refused with `IllegalAnswer`; an answer without one (0) is taken where only one option has its kind,
 source and index, and refused where several do. The rows themselves say what tells them apart (`Description`: "Pay {E} rather
 than its mana cost (Lurrus of the Dream-Den)", "Mystic Forge"). The C# protocol is version 194 for this.
+
+A number in any answer that does not fit what it names - a negative `AbilityIndex`, mode, replacement index, trigger place
+or divided share, one past the engine's range (an `AbilityIndex` or mode over 255, a seat past the last a player can have) -
+is refused with `IllegalAnswer`. It is never clamped, wrapped or truncated into another, in-range answer the seat did not
+give. A mana restriction in a `TakeActionAnswer` is taken only as it writes back: `Filter`, `Effect`, `SpendSubtypes` and
+`SpendManaValue` exactly as the restriction is sent (`RestrictedManaView`, the option's), and unrestricted mana with all four
+empty; anything else - a `SpendManaValue` no restriction holds, a subtype the engine does not have, an effect, subtypes or a
+mana value beside a filter that has none - is refused with `IllegalAnswer`, never read as the restriction its other fields
+name. So is a seat number no player of the game has, wherever a request names one: a `View`, `Concede` or `End`'s `Winner`
+for it is `Rejected` (257 is never seat 1), and a `NewGame` whose `FirstPlayer`, `Chooser` or scenario `Driven` seat is no
+seat of its game is `Rejected` with `InvalidSetup`.
+
+**What a priority offers is not a promise it can be paid.** The engine offers every action it cannot rule out paying for,
+and leaves out only those it can (CR 601.2a, 602.2): an action that can be paid is always offered. The judgment is an upper
+bound, not exhaustive: what a mana ability could feed the rest of a cost before it is paid (CR 601.2g-h) is counted from what
+its cost sacrifices, discards or returns, but where its own effect does more than add its mana (a painland's or a Talisman's
+damage, Ancient Tomb's, Gemstone Mine's sacrifice of itself) that effect is not worked out ahead of the payment, and the cost
+is taken as one it might feed - working it out would mean playing the activation, costs and all, on a copy of the game for
+every answer it could be given, at every priority. So an escape with too few other cards in the graveyard, beside an untapped
+Battlefield Forge, is offered (issue #3320). Announced, it is taken back as it is paid (CR 601.2h, 733.1), and the seat is
+asked the same priority again, with the same action on it and no events (a run given up is told to nobody). An option's
+`Affordable` is true on every action offered and says no more than that. A seat that announces actions by itself must not
+take one again at the same position: the client's bots remember an action taken back with nothing told since and leave it
+alone until an event arrives (`Cantrip.Client.TakenBack`).
 
 A pay-costs prompt that `AnnouncesXOrKicks` (CR 601.2b) is answered with an `AnnounceAnswer` whose `Value` is the X, or the
 times kicked, from the prompt's `LeastAnnounced` to its `MostAnnounced` - one answer however high it goes, so a page steps the
@@ -181,12 +205,19 @@ Martyr, CR 614.1a) is asked once for each part of the damage it could replace - 
 worded `MayPromptMessage` (`Purpose::AskDamage` in the engine) whose `Event` is that damage in words, as the effects so far
 have left it ("2 damage from Pyroclasm to your opponent's Ornithopter"), and whose `Subject` is the object it would be dealt
 to (no handle for a player). Both are empty for any other "you may". The web client shows `Event` as the prompt's detail.
-Version 234.
+Version 234. An optional replacement of a move is asked the same way, once for each object it could move (Library of
+Leng's "you may put it on top of your library", asked for each card one discard discards; `Purpose::AskMove`): `Event` is
+the card's name and `Subject` its handle, both only where the seat may look at the card, and empty otherwise. No fields
+changed, so no new version.
 
 **A resolving payment of counters says what X removes.** An `UnlessPaysPromptMessage` whose X is "remove any number of
 [kind] counters from" the source (Tetravus, CR 118.3) rather than mana has `XCounter`, the counters' kind as the table names
 them ("+1/+1"): paying removes `X` of them, and `Total` is `{0}`, the payment having no mana. Empty for any other payment.
 The web client captions the X with it ("X = 2, so remove 2 +1/+1 counters from Tetravus"). Version 235.
+`XCollectsEvidence` is set where the X is "collect evidence X" (Incinerator of the Guilty, CR 701.59a, 107.3f): paying exiles
+cards with total mana value `X` or more from the payer's graveyard, chosen next with a collect-evidence `ChooseCardsPromptMessage`,
+and `Total` is `{0}`. The web client captions it "X = 3, so collect evidence 3", and the language-model client asks X as mana
+value up to what the graveyard's cards add up to. False for any other payment. Version 246.
 
 **Checking a declaration of blockers.** A declaration of blockers (`DeclareBlockersPromptMessage`) is judged by one validator
 in the engine (`BlockRequirements::judge`, `crates/cantrip-state/src/blocks.rs`) against every restriction, requirement and
@@ -225,6 +256,25 @@ artifact", `ManaRestriction::Card`) is the `ManaSpendFilterView` `Card`, with th
 `RestrictedManaView`, on `AssignMana` options and on the `TakeActionAnswer` that spends it: the seat's handle for the card
 where it is, or for the spell it became as it is cast, and none for a card gone anywhere else. The host reads the card back
 from the option offered, never from what the handle names now. Version 240.
+
+**Pawprints.** A modal spell whose modes are counted in pawprints (CR 700.2i, 107.18: the Seasons of Bloomburrow, "Choose up
+to five {P} worth of modes. You may choose the same mode more than once.") asks a `ChooseModesPromptMessage` with `Pawprints`
+(key 14), each mode's {P} index for index, `AtMost` the most they may add up to, `Count` 0 and `MayRepeat` set: any number of
+modes, none among them, the same one again, so long as their pawprints add up to no more than `AtMost`; the host refuses an
+answer that adds up to more. `Pawprints` is empty for every other choice of modes. The web client counts the {P} spent and
+lets a mode be pressed while it still fits; the automatic seats spend them all on a spread of the modes worth most. Version 243.
+
+**Mana for Rooms and doors.** Mana that may be spent only to cast Room spells and unlock doors (CR 106.6, 709.5e: Smoky
+Lounge's "Spend this mana only to cast Room spells and unlock doors") is the `ManaSpendFilterView`
+`SubtypeSpellsOrUnlockingDoors`, with the subtypes beside it as for `SubtypeSpells`. Unlocking a door is a special action
+(CR 116.2), so the restriction says so itself rather than through an ability kind. The pool chip reads "room spells & unlocking
+doors", its tooltip "Spend this mana only to cast Room spells or unlock doors." Version 244.
+
+**Mana for special actions and spell classes.** Mana that may be spent only to cast enchantment spells (`EnchantmentSpells`),
+to unlock a door (`UnlockingDoors`, CR 709.5e), to turn a permanent face up (`TurningFaceUp`, CR 116.2b, 702.37e, 708) or
+to turn a creature face up (`TurningCreaturesFaceUp`: the permanent is a creature as it is turned up, CR 708.2) is the
+`ManaSpendFilterView` of that name; "an enchantment spell, unlock a door, or turn a permanent face up" (Creeping Peeper) is the
+one union `EnchantmentSpellsOrUnlockingDoorsOrTurningFaceUp`. Mana that may be spent only to cast face-down spells (`FaceDownSpells`, CR 708.4) is that filter, and "cast a face-down spell or turn a creature face up" (Tin Street Gossip) the union `FaceDownSpellsOrTurningCreaturesFaceUp`; mana that may be spent only to cast creature spells with a least mana value, or with {X} in their mana costs (Helga, Skittish Seer), is `CreatureManaValueOrXSpells` with the number in `spend_mana_value`, as `ManaValueSpells` and `ManaValueOrXSpells` have it. Version 245.
 
 An unrestricted `SeparatePiles` selection (`AnyNumber`, no parts or candidate restriction) uses the existing non-targeted
 `ChooseTargetPromptMessage` presentation; its `TargetsChosenAnswer` is translated to the engine's card selection and
@@ -332,6 +382,7 @@ shipping host compiles neither the AI player nor zstd; a host built without it r
 | `--ai-record-threads N` | 2 | recording workers, each with its own shard |
 | `--ai-record-games N` | 0 (no limit) | games a shard holds before the next is started |
 | `--ai-record-mb N` | 64 | compressed megabytes a shard holds before the next is started |
+| `--ai-record-traces` | off (or `CANTRIP_AI_TRACES=1`, for a table whose command line cannot say it) | each dealt game's trace too, a JSON line each into `DIR/traces/` (`cantrip_ai::trace`, with the table's deal: sideboards, companions, the shuffle, who chooses), so `cantrip-reanalyse` and `cantrip-explore audit` can stand its positions in again. Made from the finished game and written only where it replays as the game up to where it ends; a mana ability activated by hand to pay a cost has no factored form (unless the autotapper would make the same one), so the trace is cut short there and holds the positions before it (`TracesCutShort` in the report) |
 
 A shard recorded here labels each step with the option chosen: its visit field is a one-hot. Self-play shards come
 from `cantrip-selfplay` instead (`docs/ai-host.md`, "Self-play"), not from this host. They have the same layout, with
@@ -365,7 +416,7 @@ rather than an ordinary symbol. Use `OptionId` and the exact flags/type/restrict
 `PayCostsPromptMessage` and `UnlessPaysPromptMessage` append `RemainingSnow` as an unsigned count. The oracle-form
 `Total` and `Remaining` strings display {S} directly. Ordinary pool/cost behavior keeps false/zero defaults.
 
-When choosing new targets for a spell or ability, protocol 230 sets `ChooseTargetPrompt.KeepOriginal` on the per-target prompt. An empty target answer keeps the identified original target, including one that has become illegal; it is never sent as a candidate solely to represent keeping it (CR 115.7d, 707.10c). The prompt text identifies the original occurrence, and the client labels the empty answer “Keep current target.”
+When choosing new targets for a spell or ability, protocol 230 sets `ChooseTargetPrompt.KeepOriginal` on the per-target prompt. An empty target answer keeps the identified original target, including one that has become illegal; it is never sent as a candidate solely to represent keeping it (CR 115.7d, 707.10c). The prompt text identifies the original occurrence, and the client labels the empty answer “Keep current target.” For an activated or triggered ability on the stack - choosing its new targets, or changing its target (CR 115.7a) - `Ability` is the handle of that ability's stack entry (the one a "target spell or ability" candidate names it by) and `Source` its source, so a client names and points at that ability apart from another of its source's on the stack and from a source that has left (CR 113.7a). For a spell `Ability` is `Source`, the spell; for an ability's copy whose targets are chosen as it is made (CR 707.10c), which is on no stack yet, it is `Source` too, and the text says the targets are the copy's.
 
 For a mana activation, `ColorChoices` names the colors the answer may choose independently of the resulting yield.
 `Produces` is fixed mana and `ProducesOfAnyOneColor` is the additional amount of the chosen color. A replacement can
@@ -385,6 +436,21 @@ zone; a life event's source is `ViewHandle.None`, named for whose life total it 
 `CostPaymentChosenAnswer` whose `Key` is the event's zero-based index in decimal (not a `ReplacementChosenAnswer`,
 whose index is a byte); the first event is the default. The replacement for that event is then asked as usual.
 
+**A mana ability an effect has a player activate.** A resolving spell or ability that instructs a player to activate a mana
+ability (CR 117.2e, 605.3a: Drain Power's "target player activates a mana ability of each land they control", asked once for
+each activation) asks an `ActivateManaAbilityPromptMessage`: `Source` the spell or ability, `Options` the mana abilities it
+allows that can be activated now (`ActivateAbility` options, as a priority's mana abilities are: `ColorChoices`,
+`SacrificeCandidates`, `Description`). It is answered with a `TakeActionAnswer` naming one, its color and its sacrifice; there
+is no declining it, and its default answer is the first option. A mana cost of the ability is paid in the usual
+`PayCostsPromptMessage`. The web client captions it "Drain Power: activate a mana ability" and offers the permanents as
+priority does. Version 247.
+
 Protocol 241 adds the cumulative-upkeep-only mana spend filter (CR 106.6, 702.24a); prior filter values are unchanged.
 
 Protocol 242 adds `producesAlternatives` to action options: complete, mutually exclusive mana bundles for one activation. The player chooses the bundle as the ability resolves; existing `produces` contains only mana common to all bundles.
+
+Protocol 243 adds `Pawprints` (key 14) to `ChooseModesPromptMessage` (see **Pawprints** above); every other choice of modes sends it empty.
+
+Protocol 244 adds the Room-spells-and-unlocking-doors mana spend filter (`SubtypeSpellsOrUnlockingDoors`, CR 106.6, 709.5e); prior filter values are unchanged.
+
+Protocol 245 adds the `EnchantmentSpells`, `UnlockingDoors`, `TurningFaceUp`, `TurningCreaturesFaceUp`, `EnchantmentSpellsOrUnlockingDoorsOrTurningFaceUp`, `FaceDownSpells`, `FaceDownSpellsOrTurningCreaturesFaceUp` and `CreatureManaValueOrXSpells` mana spend filters (CR 106.6, 116.2, 702.37e, 708.4, 709.5e); prior filter values are unchanged.

@@ -30,6 +30,16 @@ pub const ANY_DAMAGE: GrantedPreventionDef = GrantedPreventionDef { hint: "preve
 /// Peace). The card gives its own words (`.text(..)`).
 pub const COMBAT_DAMAGE: GrantedPreventionDef = GrantedPreventionDef { hint: "prevents all combat damage", damage: "combat damage", of_it: None, applies: combat, portion: None, then: None, gain_prevented: false, text: "" };
 
+/// Damage "by a creature" (CR 615.1, 109.2, 608.2h): the source is a creature if it is a creature on the battlefield, or was
+/// one there as it last existed (a sacrificed Mogg Fanatic). A creature card in a hand or a graveyard is not a creature (a
+/// discarded Trumpeting Carnosaur), nor is a creature spell on the stack. A departed object's row keeps the zone it left from,
+/// and `Query::chars` reads it as it last existed there, or as it last existed phased in (CR 702.26b).
+/// Uncle Istvan and Eerie Interference print it.
+pub fn damage_by_a_creature(q: &dyn Query, d: &DamageEvent) -> bool {
+    let zone = q.state().obj(d.source).zone;
+    (zone.is(ZoneKind::Battlefield) || zone.is(ZoneKind::PhasedOut)) && q.chars(d.source).is(CardType::Creature)
+}
+
 fn dealt_by(_: &dyn Query, _: &Asker, source: ObjectId, d: &DamageEvent) -> bool {
     d.source == source
 }
@@ -184,7 +194,7 @@ pub fn damage_sources(q: &dyn Query) -> Vec<ObjectId> {
         let (about_it, names_source) = match e.kind {
             EffectKind::Replacement { card, index, .. } => (true, q.names_its_source(Waiting::Replacement(card, index))),
             // About a player: its `affected` object is only its source.
-            EffectKind::ReplacementRule { card, index } => (false, q.names_its_source(Waiting::Replacement(card, index))),
+            EffectKind::ReplacementRule { card, index, .. } => (false, q.names_its_source(Waiting::Replacement(card, index))),
             // About the object damage to which it prevents, or one it names more than so (Maze of Ith's creature, the chosen
             // source); one about no object - "all combat damage", damage to a player - has its source as `affected`.
             EffectKind::Prevention { card, index, to, .. } => {
@@ -352,9 +362,11 @@ pub fn next_time_source_of_colors_would_damage_you<const COLORS: u8>(g: &mut dyn
     next_time_source_would_damage_you(g, item, 0, rule)
 }
 
-/// Whether `id` is one of the colors `COLORS` (a `ColorSet`'s bits) as the text of `source` words them (CR 612).
+/// Whether `id` is one of the colors `COLORS` (a `ColorSet`'s bits) as the text of `source` words them (CR 612), as a source
+/// of damage (`Query::damage_source_chars`): colorless while a static ability makes it a colorless source of damage (Ghostly
+/// Flame), both as it is chosen (CR 609.7a) and as the shield rechecks it (CR 609.7b).
 fn is_of_colors<const COLORS: u8>(q: &dyn Query, source: ObjectId, id: ObjectId) -> bool {
-    let colors = q.chars(id).colors;
+    let colors = q.damage_source_chars(id).colors;
     Color::ALL.into_iter().any(|c| ColorSet(COLORS).has(c) && colors.has(q.words(source).color(c)))
 }
 
@@ -371,8 +383,9 @@ pub fn from_chosen_source_of_colors<const COLORS: u8>(q: &dyn Query, asker: &Ask
 
 /// A `PreventionDef::applies` for "prevent all damage that would be dealt to enchanted creature by sources of the chosen color"
 /// (CR 615.1, 303.4m): damage dealt to the creature the Aura is attached to by a source of the color the Aura's controller
-/// chose as it entered (`Entering::chosen_color`). Prismatic Ward and Chromatic Armor print it.
+/// chose as it entered (`Entering::chosen_color`), the source's color as a source of damage (`Query::damage_source_chars`).
+/// Prismatic Ward and Chromatic Armor print it.
 pub fn enchanted_creature_from_sources_of_chosen_color(q: &dyn Query, asker: &Asker, e: &DamageEvent) -> bool {
-    q.state().chosen_color(q.linked_to(asker)).is_some_and(|chosen| q.chars(e.source).colors.has(chosen))
+    q.state().chosen_color(q.linked_to(asker)).is_some_and(|chosen| q.damage_source_chars(e.source).colors.has(chosen))
         && matches!(e.target, Target::Object(o) if q.attached_to(asker.source) == Some(o))
 }

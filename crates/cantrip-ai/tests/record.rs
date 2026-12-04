@@ -17,11 +17,21 @@ use cantrip_script::GameScript;
 
 const MODES: [InfoMode; 3] = [InfoMode::Full, InfoMode::Decklist, InfoMode::Hidden];
 
-/// Answers the recorder skips, by "kind/why". A creature type chosen from all of them (some 300) has more options than
-/// a position's 128 tokens hold, and the encoder cuts options past the cap (`cantrip_obs::encode`); when the type
-/// chosen is one cut, the answer makes no sample. 58 answers of the whole corpus's 7404 scenarios, at present
-/// (`docs/known-issues.md`, KI-78).
-const EXPECTED: [&str; 1] = ["ChooseSubtype/chosen option cut by the cap"];
+/// Answers the recorder skips, by "kind/why": a step with more options than a position's 128 tokens hold, where the
+/// encoder cuts the options past the cap (`cantrip_obs::encode`) and the one chosen is among those cut, makes no sample
+/// (`docs/known-issues.md`, KI-141). A creature type chosen from all of them (some 300): 166 answers of the whole
+/// corpus's 28,895 scenarios, at present. Cards chosen from hundreds: the permanents Ulamog, the Defiler's annihilator
+/// sacrifices past 255 (`ulamog-the-defiler-annihilates-past-255-counters-and-permanents`), the cards discarded to hand
+/// size from a hand of 267, the targets of an "any number" slot among 730 creatures and a craft's materials among as many
+/// (the past-255 scenarios `scenarios_that_once_failed_record` lists): every pick of the answer that falls past the first
+/// options of its step.
+const EXPECTED: [&str; 5] = [
+    "ChooseSubtype/chosen option cut by the cap",
+    "ChooseCards/chosen option cut by the cap",
+    "DiscardToHandSize/chosen option cut by the cap",
+    "ChooseTarget/chosen option cut by the cap",
+    "Craft/chosen option cut by the cap",
+];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -172,6 +182,21 @@ fn scenarios_that_once_failed_record() {
             // Thrull Wizard asks for {B}, then, declined, for {3}: two asks from the same source about the same spell
             // with no answer between them, the second a new decision, not the first one's payment going on.
             "thrull-wizard-three-mana-saves-spell",
+            // Word of Command's forced cast can't be given up where its payment begins, only at a dead end, where the
+            // cancel is the only answer (CR 723.2, 733): the payment is paid at its start and given up there, two answers.
+            // A remake that announces X again is a new announcement, the engine having reversed the last.
+            "word-of-command-a-dead-x-is-refused-and-a-live-one-taken",
+            "word-of-command-remade-cast-reversed-at-the-question-it-failed-at-before",
+            // More than 255 permanents sacrificed and counters removed in one answer: the ask carries the engine's 32-bit
+            // count, not one cut to 255, so the answer's tokens are all walked; a step of hundreds of cards with choices
+            // already made keeps room for a token per place (`cantrip_obs::encode`).
+            "ulamog-the-defiler-annihilates-past-255-counters-and-permanents",
+            "rhys-the-evermore-removes-every-counter-past-255",
+            // The same for a discard to hand size, an "any number of targets" slot and a craft's materials, each more than
+            // 255 in one answer: 260 cards discarded, 300 Goblins targeted, 300 creatures exiled to craft.
+            "discard-to-hand-size-discards-every-card-past-255-over-the-maximum",
+            "rabid-attack-targets-past-255-of-any-number-of-creatures",
+            "altar-of-the-wretched-crafts-with-past-255-creatures",
         ]
         .iter()
         .map(|n| {

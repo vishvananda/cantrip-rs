@@ -722,7 +722,7 @@ public sealed partial class MainPage
                 if (assignments.Count == 1) { Send(client, AnswerFor(assignments[0])); }
                 else { Choose(client, assignments); }
                 RedrawNow();
-            }, Assign: assignments.Count == 1 ? assignments[0] : null);
+            }, Assign: assignments);
         }
     }
 
@@ -733,12 +733,14 @@ public sealed partial class MainPage
         (ManaSpendFilterView.NoncreatureSpells, _) => "noncreature spells",
         (ManaSpendFilterView.ManaValueSpells, _) => $"mana value {manaValue}+",
         (ManaSpendFilterView.ManaValueOrXSpells, _) => $"mana value {manaValue}+ or X",
+        (ManaSpendFilterView.CreatureManaValueOrXSpells, _) => $"creatures, mana value {manaValue}+ or X",
         (ManaSpendFilterView.SubtypeSpells or ManaSpendFilterView.SubtypeCreatureSpells or ManaSpendFilterView.SubtypeSpellsOrAbilities
             or ManaSpendFilterView.SubtypeCreatureSpellsOrAbilities or ManaSpendFilterView.SubtypeSpellsOrAbilitiesOfPermanents, _)
             when subtypes.Count == 0 => "no type chosen",
         (ManaSpendFilterView.SubtypeCreatureSpellsOrAbilities, _) => $"{CardActions.Subtypes(subtypes).ToLowerInvariant()} creatures & abilities",
         (ManaSpendFilterView.SubtypeSpellsOrAbilities, _) => $"{CardActions.Subtypes(subtypes).ToLowerInvariant()} spells & abilities",
         (ManaSpendFilterView.SubtypeSpellsOrEquipAbilities, _) => $"{CardActions.Subtypes(subtypes).ToLowerInvariant()} spells & equip abilities",
+        (ManaSpendFilterView.SubtypeSpellsOrUnlockingDoors, _) => $"{CardActions.Subtypes(subtypes).ToLowerInvariant()} spells & unlocking doors",
         (ManaSpendFilterView.SubtypeSpellsOrAbilitiesOfPermanents, _) =>
             $"{CardActions.Subtypes(subtypes).ToLowerInvariant()} spells & battlefield {CardActions.Subtypes(subtypes).ToLowerInvariant()} abilities",
         (ManaSpendFilterView.SubtypeSpells, ManaSpendEffectView.CantBeCountered) => $"{CardActions.Subtypes(subtypes).ToLowerInvariant()} spells · uncounterable",
@@ -765,6 +767,13 @@ public sealed partial class MainPage
         (ManaSpendFilterView.ArtifactSpellsOrAbilitiesOfArtifacts, _) => "artifacts & battlefield artifact abilities",
         (ManaSpendFilterView.ArtifactSpellsOrAbilities, _) => "artifact spells & source abilities",
         (ManaSpendFilterView.ArtifactSpellsOrAnyAbility, _) => "artifacts & abilities",
+        (ManaSpendFilterView.EnchantmentSpells, _) => "enchantments",
+        (ManaSpendFilterView.UnlockingDoors, _) => "unlocking doors",
+        (ManaSpendFilterView.TurningFaceUp, _) => "turning face up",
+        (ManaSpendFilterView.TurningCreaturesFaceUp, _) => "turning creatures face up",
+        (ManaSpendFilterView.EnchantmentSpellsOrUnlockingDoorsOrTurningFaceUp, _) => "enchantments, doors & turning face up",
+        (ManaSpendFilterView.FaceDownSpells, _) => "face-down spells",
+        (ManaSpendFilterView.FaceDownSpellsOrTurningCreaturesFaceUp, _) => "face-down spells & turning creatures face up",
         (_, ManaSpendEffectView.GainsHaste) => "haste",
         (_, ManaSpendEffectView.CantBeCountered) => "uncounterable",
         _ => "restricted",
@@ -792,6 +801,8 @@ public sealed partial class MainPage
             ManaSpendFilterView.ManaValueSpells => $"Spend this mana only to cast spells with mana value {manaValue} or greater.",
             ManaSpendFilterView.ManaValueOrXSpells =>
                 $"Spend this mana only to cast spells with mana value {manaValue} or greater or spells with {{X}} in their mana costs.",
+            ManaSpendFilterView.CreatureManaValueOrXSpells =>
+                $"Spend this mana only to cast creature spells with mana value {manaValue} or greater or creature spells with {{X}} in their mana costs.",
             ManaSpendFilterView.SubtypeSpells or ManaSpendFilterView.SubtypeCreatureSpells when subtypes.Count == 0 =>
                 "Spend this mana only to cast a spell of the chosen type. No type was chosen, so it can't be spent on any spell.",
             ManaSpendFilterView.SubtypeSpellsOrAbilities when subtypes.Count == 0 =>
@@ -806,6 +817,8 @@ public sealed partial class MainPage
                 $"Spend this mana only to cast {CardActions.Subtypes(subtypes)} creature spells or activate abilities of {CardActions.Subtypes(subtypes)} creature sources.",
             ManaSpendFilterView.SubtypeSpellsOrAbilities =>
                 $"Spend this mana only to cast {CardActions.Subtypes(subtypes)} spells or activate abilities of {CardActions.Subtypes(subtypes)} sources.",
+            ManaSpendFilterView.SubtypeSpellsOrUnlockingDoors =>
+                $"Spend this mana only to cast {CardActions.Subtypes(subtypes)} spells or unlock doors.",
             ManaSpendFilterView.SubtypeSpellsOrEquipAbilities =>
                 $"Spend this mana only to cast {CardActions.Subtypes(subtypes)} spells or activate equip abilities.",
             ManaSpendFilterView.SubtypeSpellsOrAbilitiesOfPermanents when subtypes.Count == 0 =>
@@ -838,6 +851,15 @@ public sealed partial class MainPage
             ManaSpendFilterView.ArtifactSpellsOrAbilities =>
                 "Spend this mana only to cast artifact spells or activate abilities of artifact sources.",
             ManaSpendFilterView.ArtifactSpellsOrAnyAbility => "Spend this mana only to cast an artifact spell or to activate an ability.",
+            ManaSpendFilterView.EnchantmentSpells => "Spend this mana only to cast enchantment spells.",
+            ManaSpendFilterView.UnlockingDoors => "Spend this mana only to unlock doors.",
+            ManaSpendFilterView.TurningFaceUp => "Spend this mana only to turn permanents face up.",
+            ManaSpendFilterView.TurningCreaturesFaceUp => "Spend this mana only to turn creatures face up.",
+            ManaSpendFilterView.EnchantmentSpellsOrUnlockingDoorsOrTurningFaceUp =>
+                "Spend this mana only to cast an enchantment spell, unlock a door, or turn a permanent face up.",
+            ManaSpendFilterView.FaceDownSpells => "Spend this mana only to cast face-down spells.",
+            ManaSpendFilterView.FaceDownSpellsOrTurningCreaturesFaceUp =>
+                "Spend this mana only to cast a face-down spell or turn a creature face up.",
             _ => "This mana may only be spent on certain things.",
         };
 
@@ -989,18 +1011,6 @@ public sealed partial class MainPage
                 : fromBottom < fromTop ? $"{Ordinal(fromBottom + 1)} from bottom"
                 : $"{Ordinal(fromTop + 1)} from top";
         }
-
-        static string Ordinal(int n) => (n % 100) switch
-        {
-            11 or 12 or 13 => $"{n}th",
-            _ => (n % 10) switch
-            {
-                1 => $"{n}st",
-                2 => $"{n}nd",
-                3 => $"{n}rd",
-                _ => $"{n}th",
-            },
-        };
     }
 
     /// <summary>A card with no handle of its own, as one known in a library, drawn under a stand-in handle.</summary>

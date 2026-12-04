@@ -11,6 +11,20 @@ pub fn your_creatures(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, 
     so_far.is(CardType::Creature) && q.controller(affected) == q.controller(source)
 }
 
+/// "Enchanted creatures you control" (CR 303.4, 613.1f): `your_creatures` with an Aura attached, whoever controls the Aura (a Role
+/// token counts), judged on what the earlier layers made each object. A non-Aura enchantment is not attached to anything, so it
+/// enchants nothing. A Tale for the Ages and Syr Armont, the Redeemer print it, as `StaticDef::affects`.
+pub fn enchanted_creatures_you_control(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, so_far: &Chars) -> bool {
+    your_creatures(q, source, affected, so_far)
+        && q.state().battlefield().iter().any(|&id| q.state().obj(id).attached_to == Some(affected) && q.chars(id).has_subtype(Subtype::Aura))
+}
+
+/// "During your turn, creatures you control ..." (CR 604.1, 613.1f): `your_creatures`, only while it is their controller's turn. Vibrating
+/// Sphere (+2/+0) and Bedrock Tortoise (hexproof) print it, as `StaticDef::affects`.
+pub fn your_creatures_during_your_turn(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, so_far: &Chars) -> bool {
+    q.controller(source) == q.state().turn.active && your_creatures(q, source, affected, so_far)
+}
+
 /// "[Color] legendary creatures you control" (CR 604.1, 613.1f, layer 6): `your_creatures` that are legendary and `COLOR`
 /// (`Color::Green as u8` and so on), all as the earlier layers made them, the color word read through the source's text
 /// (CR 612). Adventurers' Guildhouse (green), Cathedral of Serra (white), Seafarer's Quay (blue), Mountain Stronghold (red)
@@ -48,6 +62,12 @@ pub fn your_artifact_creatures(q: &dyn LayerQuery, source: ObjectId, affected: O
     so_far.is(CardType::Artifact) && your_creatures(q, source, affected, so_far)
 }
 
+/// "Land creatures you control" (CR 613.1): a creature under the source's controller's control that is a land, as the earlier layers
+/// made it (an earthbent land or an animated Mutavault among them). Aang at the Crossroads' back face and Blossoming Tortoise use it.
+pub fn your_land_creatures(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, so_far: &Chars) -> bool {
+    so_far.is(CardType::Land) && your_creatures(q, source, affected, so_far)
+}
+
 /// "Other artifact creatures you control" (CR 613.1f): `your_artifact_creatures` without the source itself, judged on what the
 /// earlier layers made the object. Krang, Utrom Warlord and Chrome Dome print it.
 pub fn other_artifact_creatures_you_control(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, so_far: &Chars) -> bool {
@@ -77,6 +97,22 @@ pub fn attacking_creatures_you_control(view: &dyn LayerQuery, source: ObjectId, 
         && state.attackers.iter().any(|a| a.id == affected)
 }
 
+/// "Creatures you control" while "you control a [land type]" (CR 613.1f) as `StaticDef::affects`, `SUBTYPE` a `Subtype` as `u16`
+/// (`lands::sub`), for a card whose static ability functions only from its owner's graveyard (CR 113.6b, 604.1). A card in a
+/// graveyard has no controller, so "you" is its owner (CR 109.5, 108.4a) - never the affected creature's controller: a creature
+/// that owner controls, while that owner controls a permanent of the subtype as the earlier layers made it. The subtype is read
+/// through the words of the source's text (CR 612.2). The Judgment Incarnations print it: Anger (Mountain) and Wonder (Island),
+/// and Valor (Plains), Filth (Swamp) and Brawn (Forest).
+pub fn your_creatures_while_you_control_subtype<const SUBTYPE: u16>(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, so_far: &Chars) -> bool {
+    let state = q.state();
+    let you = state.obj(source).owner;
+    if !so_far.is(CardType::Creature) || state.obj(affected).controller != you {
+        return false;
+    }
+    let word = q.words(source).subtype(crate::lands::printed(SUBTYPE));
+    state.battlefield().iter().any(|&id| state.obj(id).controller == you && q.chars(id).has_subtype(word))
+}
+
 /// "Attacking [subtype]s you control" (CR 506.4, 613.1f) as `StaticDef::affects`, `SUBTYPE` a `Subtype` as `u16` (`lands::sub`): an
 /// attacking creature of the source's controller that is that creature type as the earlier layers made it, the type read
 /// through the words of the source's text (CR 612.2). Dark Leo & Shredder (Ninjas) and Crossway Troublemakers (Vampires) print it.
@@ -103,6 +139,14 @@ pub fn your_planeswalkers(q: &dyn LayerQuery, source: ObjectId, affected: Object
     so_far.is(CardType::Planeswalker) && s.obj(affected).controller == s.obj(source).controller
 }
 
+/// "Artifacts you control" (CR 613.1f, layer 6): every artifact under the source's controller's control, judged on what the
+/// earlier layers made it - an artifact only because of another effect counts - and by control, not ownership. Mm'menon, the
+/// Right Hand, Ragost, Deft Gastronaut (in layer 4 too) and Food Fight use it as `StaticDef::affects`.
+pub fn your_artifacts(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, so_far: &Chars) -> bool {
+    let s = q.state();
+    so_far.is(CardType::Artifact) && s.obj(affected).controller == s.obj(source).controller
+}
+
 /// "Lands you control" (CR 613.1f, layer 6): every land under the source's controller's control, judged on what the earlier
 /// layers made it, and by control, not ownership. The emblem of Nissa, Who Shakes the World and Resonating Lute use it as
 /// `StaticDef::affects`.
@@ -120,6 +164,10 @@ pub fn your_creature_tokens(q: &dyn LayerQuery, source: ObjectId, affected: Obje
 
 /// `your_spells_of_types::<ANY_SPELL>`: every spell, whatever its card types (Hexing Squelcher).
 pub const ANY_SPELL: u16 = 0;
+
+/// `your_spells_of_types::<INSTANT_OR_SORCERY>`: "instant and sorcery spells you control" (Sphinx of the Final Word, Samut, Tyrant of
+/// Naktamun, Heartflame Duelist).
+pub const INSTANT_OR_SORCERY: u16 = TypeSet::of(&[CardType::Instant, CardType::Sorcery]).0;
 
 /// "[Creature / Instant and sorcery / No qualifier] spells you control" (CR 113.6, 601.2i, layer 6) as the `StaticDef::affects` of a
 /// static ability declared `.everywhere()`: a spell on the stack (an ability on the stack has no card types) controlled by the
@@ -190,6 +238,13 @@ pub fn itself_while_you_drew_two_or_more(q: &dyn LayerQuery, source: ObjectId, a
     source == affected && q.history().drawn(q.state().obj(source).controller) >= 2
 }
 
+/// "... as long as you've committed a crime this turn" (CR 611.3a, 700.13) as a static ability's `StaticDef::affects`: only the
+/// source itself, and only while its controller has committed a crime this turn. The layers ask again whenever characteristics are
+/// computed, so it turns on with the crime and off as the turn ends. Nimble Brigand and Slickshot Vault-Buster print it.
+pub fn itself_while_you_committed_a_crime(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, _: &Chars) -> bool {
+    source == affected && crate::history::committed_a_crime_this_turn(q.history(), q.state().obj(source).controller)
+}
+
 /// "Delirium - This creature gets/has ... as long as there are four or more card types among cards in your graveyard"
 /// (CR 207.2c, 604.1, 611.3a) as a static ability's `StaticDef::affects`: only the source itself, and only while four or more
 /// card types are among the cards in its controller's graveyard, each judged as the layers make it (the types are asked
@@ -217,6 +272,23 @@ pub fn itself_with_threshold(q: &dyn LayerQuery, source: ObjectId, affected: Obj
 pub fn source_has_threshold(q: &dyn LayerQuery, source: ObjectId) -> bool {
     let state = q.state();
     state.zone(Zone::graveyard(state.obj(source).controller)).len() >= 7
+}
+
+/// "Descend N - This creature has/gets ... as long as there are N or more permanent cards in your graveyard" (CR 207.2c, 604.1,
+/// 611.3a) as a static ability's `StaticDef::affects`: only the source itself, and only while its controller's graveyard holds N or
+/// more permanent cards (CR 110.4a; never tokens), each judged as the layers make it, asked again whenever characteristics are
+/// computed. Waterlogged Hulk's back face (8), Frilled Cave-Wurm and Didact Echo (4) print it; a spell or an ability asked at a
+/// `Query` uses `targets::you_have_permanent_cards_in_graveyard`.
+pub fn itself_with_permanent_cards_in_your_graveyard<const N: usize>(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, _: &Chars) -> bool {
+    source == affected && permanent_cards_in_your_graveyard(q, source) >= N
+}
+
+/// The number of permanent cards (CR 110.4a; never tokens) in the graveyard of `source`'s controller, each judged as the layers make
+/// it: the layers variant of `targets::permanent_cards_in_graveyard`, for the statics that count them. Neo Exdeath's power and Song of
+/// Stupefaction's -X/-0 use it, as do the descend statics.
+pub fn permanent_cards_in_your_graveyard(q: &dyn LayerQuery, source: ObjectId) -> usize {
+    let state = q.state();
+    state.zone(Zone::graveyard(state.obj(source).controller)).iter().filter(|&&card| crate::targets::is_permanent_card(&q.chars(card))).count()
 }
 
 /// The number of cards of a card type in the graveyard of `source`'s controller (never tokens, CR 111.7), each judged as the layers
@@ -261,12 +333,10 @@ pub fn attacks_each_combat_if_able(_: &dyn LayerQuery, _: ObjectId, chars: &mut 
 }
 
 /// "... is all creature types" (CR 205.3m, 613.1d, layer 4) as a static ability's `StaticDef::apply`: every creature type in
-/// addition to the types it has. "All creature types" names no creature type, so no text-changing effect changes it
-/// (CR 612.2). Undercover Skrull and Stalactite Dagger print it.
+/// addition to the types it has; the core keeps them only on a creature or a Kindred (CR 205.3d). "All creature types" names
+/// no creature type, so no text-changing effect changes it (CR 612.2). Undercover Skrull and Stalactite Dagger print it.
 pub fn all_creature_types(_: &dyn LayerQuery, _: ObjectId, chars: &mut Chars) {
-    if chars.is(CardType::Creature) {
-        chars.subtypes = chars.subtypes.union(SubtypeSet::CREATURE_TYPES);
-    }
+    chars.subtypes = chars.subtypes.union(SubtypeSet::CREATURE_TYPES);
 }
 
 /// "... has haste" (CR 702.10, layer 6) as a static ability's `StaticDef::apply`. Anger, Samut, Lavaspur Boots, Skateboard
@@ -294,6 +364,16 @@ pub fn also_a<const SUBTYPE: u16>(view: &dyn LayerQuery, source: ObjectId, chars
     if let Some(word) = subtype_word(view, source, SUBTYPE) {
         chars.subtypes = chars.subtypes.with(word);
     }
+}
+
+/// "... is a [subtype] creature in addition to its other types" (CR 205.1b, 613.1d, layer 4) as a static ability's `apply`, `SUBTYPE` a
+/// `Subtype` as `u16` (`lands::sub`): `creature_too` and `also_a` in one, for the one effect's layer-4 part (a continuing part can only
+/// follow in a later layer, CR 613.6). Every type and subtype it had is kept; the subtype is a word of the source's text (CR 612.2).
+/// Puppet Crafting (Construct), Zoetic Glyph (Golem) and the solved Case of the Gorgon's Kiss (Gorgon) print it with their base power
+/// and toughness.
+pub fn also_a_creature_and_a<const SUBTYPE: u16>(view: &dyn LayerQuery, source: ObjectId, chars: &mut Chars) {
+    creature_too(view, source, chars);
+    also_a::<SUBTYPE>(view, source, chars);
 }
 
 /// "... is a [subtype]" with no "in addition" (CR 205.1a, 613.1d, layer 4) as a static ability's `StaticDef::apply`, `SUBTYPE` a
@@ -427,6 +507,14 @@ pub fn itself_while_you_control_a<const SUBTYPE: u16>(view: &dyn LayerQuery, sou
     state.battlefield().iter().any(|&id| state.obj(id).controller == you && view.chars(id).has_subtype(word))
 }
 
+/// "As long as you control an artifact, this creature gets ..." (CR 604.1, 613.1f) as `StaticDef::affects`: only the source
+/// itself, and only while its controller controls an artifact (the source counts if it is one), each judged as the earlier
+/// layers made it and asked again whenever characteristics are computed. Cloudsculpt Technician, Gravblade Heavy and Goblin
+/// Tomb Raider print it.
+pub fn itself_while_you_control_an_artifact(view: &dyn LayerQuery, source: ObjectId, affected: ObjectId, _: &Chars) -> bool {
+    affected == source && artifacts_you_control(view, source) > 0
+}
+
 /// "If you control another [subtype]" / "as long as you control another [subtype]" (CR 603.4, 604.1) as a condition asked of the
 /// ability's controller, `SUBTYPE` a `Subtype` as `u16` (`lands::sub`): another permanent than the source, under that player's
 /// control, with that creature type as the layers have it now, read through the words of the source's text (CR 612.2); an
@@ -439,12 +527,16 @@ pub fn you_control_another<const SUBTYPE: u16>(q: &dyn Query, asker: &Asker) -> 
     q.permanents_of(asker.controller).into_iter().any(|id| id != asker.source && q.chars(id).has_subtype(word))
 }
 
-/// "You may cast this spell as though it had flash if you control a [subtype]" (CR 307.5, 702.8) as `CardDef::flash_if`,
-/// `SUBTYPE` a `Subtype` as `u16` (`lands::sub`): asked of the player who would cast it as the casting begins, and not again
-/// (the rulings). A [subtype] is a permanent with that creature type, read through the words of the card's text (CR 612); an
-/// opponent's does not count, and neither does one that is not on the battlefield. Bard's Company (Human) and Illusion
-/// Spinners (Faerie) print it.
-pub fn flash_if_you_control_a<const SUBTYPE: u16>(q: &dyn Query, asker: &Asker) -> bool {
+/// "If you control a [subtype]" / "while you control a [subtype]" as a condition asked of `asker.controller`, `SUBTYPE` a
+/// `Subtype` as `u16` (`lands::sub`): a permanent under that player's control with that subtype as the layers have it now (the
+/// source counts), read through the words of the source's text (CR 612.2); an opponent's does not count, and neither does one
+/// that is not on the battlefield. It is asked once, when the caller asks it: as `CardDef::flash_if` ("you may cast this spell as
+/// though it had flash if you control a [subtype]", CR 307.5, 702.8) as the casting begins and not again (the rulings): Bard's
+/// Company (Human), Illusion Spinners (Faerie), Colossal Rattlewurm (Desert); as `ModalDef::up_to_if` ("if you control a
+/// Wizard as you cast this spell", CR 700.2) as modes are chosen: Flame of Anor; as a trigger's `only_if` ("whenever this
+/// creature attacks or blocks while you control a Dinosaur", CR 603.2) as the event happens and not on resolution, since it is
+/// no intervening "if" (CR 603.4): Burning Sun Cavalry.
+pub fn you_control_a<const SUBTYPE: u16>(q: &dyn Query, asker: &Asker) -> bool {
     let Some(word) = Subtype::ALL.into_iter().find(|&s| s as u16 == SUBTYPE).map(|printed| q.words(asker.source).subtype(printed)) else {
         return false;
     };
@@ -560,10 +652,22 @@ pub fn have_deathtouch(_: &dyn LayerQuery, _: ObjectId, chars: &mut Chars) {
     chars.keywords = chars.keywords.with(Keyword::Deathtouch);
 }
 
+/// "... have wither" (CR 702.80a, 613.1f) as a static ability's `StaticDef::apply`: damage the creature deals to a creature
+/// is dealt as -1/-1 counters (CR 120.3d). Massacre Girl, Known Killer prints it.
+pub fn have_wither(_: &dyn LayerQuery, _: ObjectId, chars: &mut Chars) {
+    chars.keywords = chars.keywords.with(Keyword::Wither);
+}
+
 /// "... has lifelink" (CR 702.15, layer 6) as a static ability's `StaticDef::apply`. Dáin's Company's Dwarf, Sheltered by Ghosts's
 /// enchanted creature, Lo and Li's Noble creatures and Lesson spells, and Regal Caracal's Cats and Lyra Dawnbringer's Angels (beside their +1/+1) have it.
 pub fn have_lifelink(_: &dyn LayerQuery, _: ObjectId, chars: &mut Chars) {
     chars.keywords = chars.keywords.with(Keyword::Lifelink);
+}
+
+/// "... has lifelink and menace" (CR 702.15, 702.111, layer 6) as a static ability's `StaticDef::apply`. Foggy Swamp Hunters and
+/// Vadmir, New Blood print it.
+pub fn have_lifelink_and_menace(_: &dyn LayerQuery, _: ObjectId, chars: &mut Chars) {
+    chars.keywords = chars.keywords.with(Keyword::Lifelink).with(Keyword::Menace);
 }
 
 /// "... has trample and lifelink" (CR 702.19, 702.15, layer 6) as a static ability's `StaticDef::apply`. Loxodon Warhammer's and
@@ -680,6 +784,17 @@ pub fn plus_power_per_other_artifact_you_control(view: &dyn LayerQuery, source: 
     chars.power = chars.power.map(|v| v + artifacts - itself);
 }
 
+/// "Gets +`P`/+`T` for each other [subtype] you control" (CR 613.4c, layer 7c): the other permanents under the source's
+/// controller's control that have the creature type `SUBTYPE` (a `Subtype` as `u16`, `lands::sub`) as the earlier layers made them,
+/// the type read through the words of the source's text (CR 612.2), counted again whenever characteristics are computed. Boneclub
+/// Berserker (Goblin, +2/+0) and Persistent Marshstalker (Rat, +1/+0) print it.
+pub fn plus_per_other_subtype_you_control<const SUBTYPE: u16, const P: i32, const T: i32>(view: &dyn LayerQuery, source: ObjectId, chars: &mut Chars) {
+    let Some(word) = subtype_word(view, source, SUBTYPE) else { return };
+    let others = crate::lands::count_you_control(view, source, &|c| c.has_subtype(word)) - i32::from(view.chars(source).has_subtype(word));
+    chars.power = chars.power.map(|v| v + others * P);
+    chars.toughness = chars.toughness.map(|v| v + others * T);
+}
+
 /// "... has trample" (CR 702.19, layer 6) as a static ability's `StaticDef::apply`. Ajani's Anguish, Keen-Eyed Curator, Orcrist
 /// and Rancor print it.
 pub fn have_trample(_: &dyn LayerQuery, _: ObjectId, chars: &mut Chars) {
@@ -732,14 +847,15 @@ pub fn entering(event: &Event) -> Option<ObjectId> {
 /// Whether an event is a creature dying that causes this ability to trigger (CR 700.4, 603.10a): a creature put into a
 /// graveyard from the battlefield, judged as it last existed there (a land that had become a creature dies as a creature).
 /// Two abilities the event matches are not caused by the dying (the rulings of Hushbringer, Teysa Karlov and Drivnod): one
-/// whose trigger event is the sacrifice that caused it (CR 701.21a, "whenever you sacrifice a creature"), and the dying card's
-/// own ability that triggers when it is put into a graveyard from anywhere, which functions from the graveyard it reached.
+/// whose trigger event is the sacrifice that caused it (CR 701.21a, "whenever you sacrifice a creature"; the engine tells it
+/// from its condition, `Triggering::on_sacrifice`), and the dying card's own ability that triggers when it is put into a
+/// graveyard from anywhere, which functions from the graveyard it reached.
 /// Hushbringer ("creatures ... dying don't cause abilities to trigger"), Teysa Karlov and Drivnod, Carnage Dominus ("if a
 /// creature dying causes a triggered ability ... to trigger") ask it.
 pub fn creature_dying(q: &dyn Query, event: &Event, triggering: &Triggering) -> bool {
     match *event {
         Event::ZoneChange { old, new, from, to, .. } if from.is(ZoneKind::Battlefield) && to.is(ZoneKind::Graveyard) => {
-            q.chars(old).is(CardType::Creature) && !triggering.def.on_sacrifice && triggering.source != new
+            q.chars(old).is(CardType::Creature) && triggering.source != new && !triggering.on_sacrifice(event)
         }
         _ => false,
     }
@@ -876,6 +992,13 @@ pub fn damage_cant_be_prevented(_: &dyn Query, _: &Asker, _: ObjectId, _: Target
     true
 }
 
+/// "As long as this creature has N or more +1/+1 counters on it" (CR 122.1, 604.1): only +1/+1 counters are counted, asked again
+/// whenever characteristics are computed, so it follows the counters as they come and go. Skyknight Squire (three) and Vadmir,
+/// New Blood (four) print it.
+pub fn itself_with_plus_one_counters<const N: u32>(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, _: &Chars) -> bool {
+    source == affected && q.state().obj(source).counters(CounterKind::PlusOne) >= N as _
+}
+
 /// "This creature ... as long as it's untapped" (CR 604.1): Giant Tortoise and Illusion Spinners.
 pub fn itself_while_untapped(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, _: &Chars) -> bool {
     source == affected && !q.state().obj(source).tapped
@@ -940,6 +1063,14 @@ pub fn base_pt<const P: i32, const T: i32>(_: &dyn LayerQuery, _: ObjectId, char
     chars.toughness = Some(T);
 }
 
+/// "... spells you cast" as a `CardDef::flash_rules` entry or a `SpellAlternative::applies`, asked as a spell is about to be cast
+/// (CR 601.3, 601.2b): every spell the source's controller casts, from whatever zone and of whatever type, and no opponent's.
+/// High Fae Trickster ("you may cast spells as though they had flash"), Leyline of Mutation and Conspiracy Unraveler (an
+/// alternative cost "for spells you cast") print it.
+pub fn spells_you_cast(_: &dyn Query, asker: &Asker, _: ObjectId, caster: PlayerId) -> bool {
+    caster == asker.controller
+}
+
 /// "Spells you cast" (CR 601.2i, 707.10): `affected` is a spell on the stack that was cast, from the zone it was cast from
 /// (a copy of a spell was cast from none, CR 707.10; a copy of a card that was cast, a prepare spell's, CR 707.12, 722.3c,
 /// is a spell cast), and its controller is `source`'s controller. It is one from the moment it is put on the stack (CR 601.2a),
@@ -967,7 +1098,7 @@ pub fn instant_or_sorcery_spell_you_cast(view: &dyn LayerQuery, source: ObjectId
 /// `CardDef::activation_rules` entry: a source is anything with the name (`library::object_has_name`), in any zone it has the
 /// ability in. It binds every player, the permanent's controller too; with no name chosen it stops nothing. Petrified Hamlet (a
 /// land card name) and Sorcerous Spyglass (any card name) print it.
-pub fn chosen_name_activations_barred(q: &dyn Query, asker: &Asker, source: ObjectId, def: &ActivatedDef) -> bool {
+pub fn chosen_name_activations_barred(q: &dyn Query, asker: &Asker, _: PlayerId, source: ObjectId, def: &ActivatedDef) -> bool {
     def.is_mana_ability() || !q.state().chosen_card(q.linked_to(asker)).is_some_and(|name| crate::library::object_has_name(q, source, name))
 }
 
@@ -977,22 +1108,40 @@ pub fn chosen_name_activations_barred(q: &dyn Query, asker: &Asker, source: Obje
 /// abilities (CR 602.5c). Agatha's Soul Cauldron (the creature cards exiled with it) and Locus of Enlightenment (the exiled
 /// cards used to craft it) grant them.
 pub fn grant_activated_abilities_of(view: &dyn LayerQuery, cards: &[CardId], chars: &mut Chars) {
-    grant_activated_from(view, cards.iter().map(|&card| (ObjectId::NONE, card)), chars);
+    grant_activated_from(view, cards.iter().map(|&card| (Lent::NONE, card)), chars);
 }
 
 /// Activated abilities of particular cards. Unlike a list of definitions, physical donors retain their identity
-/// when a different donor leaves and the abilities move into earlier slots (CR 113.2c, 602.5c).
+/// when a different donor leaves and the abilities move into earlier slots (CR 113.2c, 602.5c). A land card with a basic land
+/// type has that type's mana ability (CR 305.6) as an object, though its card prints none, so it gives that too, after the
+/// printed ones, in WUBRG order. Agatha's Soul Cauldron, Necrotic Ooze, Territory Forge and Thranduil grant them this way.
 pub fn grant_activated_abilities_from(view: &dyn LayerQuery, cards: &[(ObjectId, CardId)], chars: &mut Chars) {
+    grant_activated_from(view, cards.iter().map(|&(origin, card)| (Lent::of(origin), card)), chars);
+}
+
+/// `grant_activated_abilities_from`, each card's lent by a lending that began when it says (`Lent::since`): one the effect
+/// lends only while something about it holds, which may stop and start again (Koh, the Face Stealer's "the last chosen
+/// card"), so each time it starts is another acquisition (CR 607.5).
+pub fn grant_activated_abilities_lent(view: &dyn LayerQuery, cards: &[(Lent, CardId)], chars: &mut Chars) {
     grant_activated_from(view, cards.iter().copied(), chars);
 }
 
-fn grant_activated_from(view: &dyn LayerQuery, cards: impl Iterator<Item = (ObjectId, CardId)>, chars: &mut Chars) {
-    for (origin, card) in cards {
+fn grant_activated_from(view: &dyn LayerQuery, cards: impl Iterator<Item = (Lent, CardId)>, chars: &mut Chars) {
+    for (lent, card) in cards {
         for (index, ability) in view.cards().get(card).abilities.iter().enumerate() {
             if !matches!(ability, AbilityDef::Activated(a) if !a.special_action) {
                 continue;
             }
-            chars.grant_ability_from(AbilityRef { card, index: index as u8 }, origin);
+            chars.grant_ability_lent(AbilityRef { card, index: index as u8 }, lent);
+        }
+        if !lent.is_some() {
+            continue;
+        }
+        let donor = view.chars(lent.donor);
+        for (mana, land_type) in [(Mana::W, Subtype::Plains), (Mana::U, Subtype::Island), (Mana::B, Subtype::Swamp), (Mana::R, Subtype::Mountain), (Mana::G, Subtype::Forest)] {
+            if donor.has_subtype(land_type) {
+                chars.grant_ability_lent(AbilityRef { card: view.cards().intrinsic, index: mana as u8 }, lent);
+            }
         }
     }
 }
@@ -1037,6 +1186,16 @@ pub fn attacking_you_costs<const N: u8>(_: &dyn Query, asker: &Asker, _: ObjectI
 /// Absolution print it with {1}.
 pub fn attacking_you_or_your_planeswalkers_costs<const N: u8>(q: &dyn Query, asker: &Asker, _: ObjectId, target: Target) -> Option<ManaCost> {
     attacks_you_or_your_planeswalker(q, asker, target).then_some(ManaCost { generic: N as u32, ..ManaCost::ZERO })
+}
+
+/// The permanent whose activated ability a cost change of the source's controller is asked about (CR 601.2f, 602.2b): the ability
+/// is one of a permanent on the battlefield that its controller controls, activated by that player. Never a spell, nor a special action
+/// (CR 116.1): only `Costed::Ability` is one. "Activated abilities of artifacts/creatures you control cost {N} less to activate"
+/// (Forensic Gadgeteer, Agatha of the Vile Cauldron) judge what kind of permanent it is next.
+pub fn permanent_whose_ability_you_activate(q: &dyn Query, source: ObjectId, player: PlayerId, costed: Costed) -> Option<ObjectId> {
+    let Costed::Ability(permanent, ..) = costed else { return None };
+    let you = q.controller(source);
+    (player == you && q.controller(permanent) == you && q.is_on_battlefield(permanent)).then_some(permanent)
 }
 
 /// Whether an attack on `target` is one on "you or planeswalkers you control" of an attack cost (CR 508.1d) or an attack
@@ -1114,4 +1273,13 @@ pub fn subtype_spell<const SUBTYPE: u16>(q: &dyn Query, asker: &Asker, card: Obj
 /// (CR 510.1a) and Ghalta the Immovable (CR 702.3b) print it.
 pub fn creature_you_control(q: &dyn Query, asker: &Asker, creature: ObjectId) -> bool {
     q.controller(creature) == asker.controller && q.chars(creature).is(CardType::Creature)
+}
+
+/// "As long as an artifact entered the battlefield under your control this turn, this creature can attack as though it didn't have
+/// defender" (CR 702.3b, 609.4, 603.6a) as an `attacks_despite_defender` rule: only the source itself, and only for an artifact that
+/// entered under its controller's control this turn - the history keeps each permanent as it entered, so one that has since died or
+/// been stolen still counts and one an opponent controlled as it entered does not. It keeps defender for everything else. Mechan
+/// Shieldmate and Shipwreck Sentry print it.
+pub fn itself_attacks_despite_defender_after_an_artifact_entered(q: &dyn Query, asker: &Asker, creature: ObjectId) -> bool {
+    creature == asker.source && crate::history::artifact_entered_under_control_this_turn(q.history(), asker.controller)
 }

@@ -39,7 +39,7 @@ fn game_with(seats: usize) -> (Game, ObjectId) {
 }
 fn turn(g: &mut Game, player: PlayerId, number: u32, extra: bool) {
     g.state.update_turn(|t| { t.active = player; t.number = number; t.set_step(Step::Untap); });
-    cx(g).record(Event::TurnBegan { player, extra });
+    cx(g).record(Event::TurnBegan { player, extra, untapped_lands: 0 });
 }
 fn schedule(g: &mut Game, source: ObjectId, of: Option<PlayerId>) {
     let ability = AbilityRef::delayed(g.state.obj(source).card, 0);
@@ -134,4 +134,41 @@ fn rolling_back_and_replaying_the_step_restores_and_consumes_the_same_delayed_ab
     step(&mut g, Step::Upkeep); let after = state_hash(&g); assert!(g.state.delayed.is_empty());
     g.state.rollback(mark); g.log.truncate(log); assert_eq!(state_hash(&g), before); assert_eq!(g.state.delayed.len(), 1);
     step(&mut g, Step::Upkeep); assert_eq!(state_hash(&g), after); assert_eq!(g.state.triggers.len(), 1);
+}
+
+/// "Until the end of your next turn" (CR 611.2a, 800.4m): a departed player's ends where their turn would have begun, and
+/// another player's, still waiting for their own next turn, is kept.
+#[test]
+fn a_departed_players_through_next_turn_ability_ends_when_their_turn_would_have_begun() {
+    let (mut g, source) = game_with(3); let ability = AbilityRef::delayed(g.state.obj(source).card, 0);
+    cx(&mut g).delayed_trigger(DelayedWhen::ThroughNextTurnOf { player: THEM, after: 10 }, source, THEM, ability, Target::None);
+    cx(&mut g).delayed_trigger(DelayedWhen::ThroughNextTurnOf { player: PlayerId(2), after: 10 }, source, PlayerId(2), ability, Target::None);
+    g.state.update_player(THEM, |p| p.lost = true);
+    g.state.update_turn(|t| t.set_step(Step::Cleanup));
+    crate::turn::next_step(&mut g);
+    assert_eq!(g.state.turn.active, PlayerId(2));
+    assert_eq!(g.state.delayed.len(), 1);
+    assert!(matches!(g.state.delayed[0].when, DelayedWhen::ThroughNextTurnOf { player: PlayerId(2), .. }));
+}
+
+/// A permission to play cards that lasts "until [a player's] next turn" (CR 611.2a, 800.4m): a departed player's ends where their
+/// turn would have begun, and another player's, still waiting for their own turn, is kept.
+#[test]
+fn a_departed_players_permission_until_their_next_turn_ends_when_that_turn_would_have_begun() {
+    let (mut g, source) = game_with(3);
+    for player in [THEM, PlayerId(2)] {
+        g.state.permission_push(PlayPermission {
+            what: Playable::Card(source),
+            player: YOU,
+            grant: PlayGrant { expiry: Expiry::UntilNextTurnOf(player), ..PlayGrant::CAST },
+            by: Grant { object: source, ability: AbilityRef::spell(g.state.obj(source).card) },
+            turn: 10,
+        });
+    }
+    g.state.update_player(THEM, |p| p.lost = true);
+    g.state.update_turn(|t| t.set_step(Step::Cleanup));
+    crate::turn::next_step(&mut g);
+    assert_eq!(g.state.turn.active, PlayerId(2));
+    let kept: Vec<Expiry> = g.state.permissions.iter().map(|p| p.grant.expiry).collect();
+    assert_eq!(kept, vec![Expiry::UntilNextTurnOf(PlayerId(2))], "only the departed player's permission ended");
 }

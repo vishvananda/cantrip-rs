@@ -26,6 +26,23 @@ use std::path::Path;
 use cantrip_engine::card;
 use cantrip_script::{GameScript, Watch, known_bug, run_watched};
 
+/// The scenario files whose text names a card, asked of git's index (`git grep`, untracked files included): a fifth
+/// of a second where opening all 29,000 files to look took two minutes on a busy machine - every focused run and
+/// every break paid that. `None` (no git, not a repository) falls back to opening them; the exact test of a file's
+/// decks still follows either way, so this only ever leaves out files that could not match.
+fn files_naming(dir: &Path, card: &str) -> Option<Vec<std::path::PathBuf>> {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["grep", "-l", "-i", "-F", "--untracked", "-e", card, "--", "*.cantrip"])
+        .output()
+        .ok()?;
+    // git grep exits 1 when nothing matches, with nothing on stderr; anything else on failure is no answer.
+    if !(out.status.success() || (out.status.code() == Some(1) && out.stderr.is_empty())) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(|l| dir.join(l)).collect())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let show_failing = args.iter().any(|a| a == "--failing");
@@ -52,9 +69,10 @@ fn main() {
         .unwrap_or(25);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenarios");
 
-    let mut files: Vec<_> = match &file {
-        Some(path) => vec![Path::new(path).to_path_buf()],
-        None => std::fs::read_dir(&dir)
+    let mut files: Vec<_> = match (&file, card_only.as_deref().and_then(|card| files_naming(&dir, card))) {
+        (Some(path), _) => vec![Path::new(path).to_path_buf()],
+        (None, Some(naming)) => naming,
+        (None, None) => std::fs::read_dir(&dir)
             .expect("scripts")
             .filter_map(|e| e.ok())
             .map(|e| e.path())
@@ -71,7 +89,22 @@ fn main() {
     let mut blocked = 0;
     for path in &files {
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
-        let bug = std::fs::read_to_string(path).ok().and_then(|t| known_bug(&t));
+        // A run for one scenario or one card touches only its files: a name that does not match is never opened, and
+        // a file whose text does not mention the card is never parsed (a deck names its cards as written, so this
+        // keeps every file the exact test below would). The corpus is some 29,000 files; reading and parsing them
+        // all took a minute or two of every focused run.
+        if let Some(part) = &scenario_only
+            && !name.to_ascii_lowercase().contains(&part.to_ascii_lowercase())
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).ok();
+        if let (Some(only), Some(text)) = (&card_only, &text)
+            && !text.to_ascii_lowercase().contains(&only.to_ascii_lowercase())
+        {
+            continue;
+        }
+        let bug = text.and_then(|t| known_bug(&t));
         let script = match GameScript::load(path) {
             Ok(s) => s,
             Err(e) => {

@@ -127,6 +127,47 @@ fn ice_cauldrons_mana_for_one_card_is_spent_at_a_table() {
     }
 }
 
+/// Mana with a restriction of each shape the wire has (CR 106.6) is spent at a table, the answer naming its restriction as the
+/// pool and the option did: a named one (Mishra's Workshop's), a union (Purple Dragon Punks'), subtypes with an effect
+/// (Cavern of Souls'), with creature spells (Unclaimed Territory's), with their abilities (Secluded Courtyard's), with equip
+/// abilities (Ronin's), with unlocking doors (Smoky Lounge's), haste beside subtypes and no limit (Carnelian Orb of
+/// Dragonkind's), and a least mana value (Helga's). Each reads back as offered: none is refused as a restriction the engine
+/// has not (#3325).
+#[test]
+fn restricted_mana_of_every_shape_is_spent_at_a_table() {
+    for name in [
+        "mishras-workshop-makes-three-colorless-mana-for-artifact-spells",
+        "purple-dragon-punks-mana-casts-an-artifact-spell",
+        "cavern-of-souls-elf-cast-with-its-mana-cant-be-countered-one-cast-with-a-forest-can",
+        "unclaimed-territory-mana-casts-only-a-creature-of-the-chosen-type-beside-other-restricted-mana",
+        "secluded-courtyard-mana-of-the-chosen-type-casts-and-activates-only-its-creatures",
+        "ronin-shadow-stalker-mana-pays-an-equip-ability-and-sacrificing-the-equipment-gives-minus-four",
+        "smoky-lounge-adds-red-red-for-room-spells-and-unlocking-doors-only-and-the-salon-makes-a-spirit-counting-its-own-door",
+        "carnelian-orb-of-dragonkind-mana-spent-on-a-dragon-creature-spell-gives-it-haste-for-the-turn",
+        "helga-skittish-seer-mana-pays-for-an-x-creature-spell-whose-chosen-x-sets-its-mana-value-and-her-power-sets-the-amount",
+    ] {
+        let text = std::fs::read_to_string(scripts().join(format!("{name}.cantrip"))).unwrap();
+        at_a_table(name, &text).unwrap_or_else(|report| panic!("{name}: {report}"));
+    }
+}
+
+/// Word of Command's scenarios play at a table (CR 723.2): the controlled player's questions go to the seat controlling them,
+/// and a required cast made again after a reversed attempt is answered there as in the script.
+#[test]
+fn word_of_command_plays_at_a_table() {
+    for name in [
+        "word-of-command-makes-the-opponent-bolt-themselves",
+        "word-of-command-land-mana-left-over-is-ordinary-mana",
+        "word-of-command-tolarian-academy-pays-and-its-excess-is-free",
+        "word-of-command-controller-chooses-x-and-cant-tap-the-mox",
+        "word-of-command-cast-that-cant-be-completed-is-made-again",
+        "word-of-command-plays-the-chosen-land-on-its-owners-turn",
+    ] {
+        let text = std::fs::read_to_string(scripts().join(format!("{name}.cantrip"))).unwrap();
+        at_a_table(name, &text).unwrap_or_else(|report| panic!("{name}: {report}"));
+    }
+}
+
 /// Ice Cauldron's mana in the pool (CR 106.6) is shown to each seat as mana for one card, the exiled Lightning Bolt, named by
 /// that seat's own handle for it - and as the Bolt is cast from exile with it, by the handle of the spell it became.
 #[test]
@@ -976,6 +1017,56 @@ fn an_additional_land_play_is_shown_to_both_seats_and_gone_after_the_turn() {
         false
     });
     assert_eq!(seen, [0, 1, 0, 1, 2], "the extra plays were shown, in order: none, one (turn 1), none (turn 2), one then two (turn 3)");
+}
+
+/// Each seat's view of what it says beside the life total of `about` (0 or 1) of a "cast as though they had flash" permission
+/// (`EffectKind::CastAsThoughFlash`), as the scenario `name` plays at a table: each change of `viewer` 0's and 1's line in turn,
+/// with nothing ever said of the other player.
+fn flash_permission_lines(name: &str) -> Vec<(Option<String>, Option<String>)> {
+    let line = |views: &[cantrip_host::protocol::PlayerView; 2], viewer: usize, about: usize| {
+        views[viewer].players[about].pending_effects.iter().find(|f| f.contains("as though they had flash")).cloned()
+    };
+    let mut seen: Vec<(Option<String>, Option<String>)> = Vec::new();
+    play_looking(name, |_, views, _| {
+        assert!(line(views, 0, 1).is_none() && line(views, 1, 1).is_none(), "Bot2 is told it may cast spells as though they had flash");
+        let now = (line(views, 0, 0), line(views, 1, 0));
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+        false
+    });
+    seen
+}
+
+/// Teferi, Time Raveler's +1, "until your next turn, you may cast sorcery spells as though they had flash" (CR 702.8a, 611.2c),
+/// is a permission about the player, on no object, so it is said beside Bot1's life total from its resolution - "You" to
+/// Bot1, "They" to Bot2 - with its card types and its own duration.
+#[test]
+fn teferis_sorcery_flash_permission_is_shown_to_both_seats() {
+    let sorceries = (
+        Some("You may cast sorcery spells as though they had flash until your next turn.".to_string()),
+        Some("They may cast sorcery spells as though they had flash until Bot1's next turn.".to_string()),
+    );
+    assert_eq!(
+        flash_permission_lines("teferi-time-raveler-plus-one-lets-a-sorcery-be-cast-on-the-opponents-upkeep"),
+        [(None, None), sorceries],
+        "Teferi's +1 was shown with its types and duration"
+    );
+}
+
+/// Borne Upon a Wind's "you may cast spells this turn as though they had flash" is said beside Bot1's life total - "You" to
+/// Bot1, "They" to Bot2 - from its resolution on turn 5 to that turn's end, and gone on turn 6.
+#[test]
+fn borne_upon_a_winds_flash_permission_is_shown_to_both_seats_for_the_turn() {
+    let both = (
+        Some("You may cast spells as though they had flash this turn.".to_string()),
+        Some("They may cast spells as though they had flash this turn.".to_string()),
+    );
+    assert_eq!(
+        flash_permission_lines("borne-upon-a-wind-gives-spells-only-and-ends-with-the-turn"),
+        [(None, None), both, (None, None)],
+        "the permission was shown from Borne's resolution to the turn's end"
+    );
 }
 
 /// A delayed ability waiting for a step of its controller's next turn (Kav Landseeker's) is said for where things stand: from

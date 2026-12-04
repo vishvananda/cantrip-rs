@@ -157,7 +157,8 @@ pub fn exile_owner_may_play_for_two_more(g: &mut dyn Game, card: ObjectId) {
 
 /// "You may put a [kind of] card from your hand onto the battlefield" (CR 608.2d, 101.4): one card of the hand that passes
 /// `eligible`, chosen as an "up to one" with the whole hand shown, then put onto the battlefield under the player's control
-/// (an Aura chooses what it enchants as it enters, CR 303.4f). Nothing is asked when no card is eligible. The new object, or
+/// (an Aura chooses what it enchants as it enters, CR 303.4f). Asked whenever the hand has a card, even with none eligible:
+/// asking only then would tell the other seats the hand holds one (CR 400.2, `choose::cards_from`). The new object, or
 /// none if nothing was put; it may have left the battlefield again by the time the caller looks. Kona, Rescue Beastie, Uro,
 /// Sneak Attack, Flash and Through the Breach print it.
 pub fn may_put_onto_battlefield(
@@ -167,6 +168,24 @@ pub fn may_put_onto_battlefield(
     eligible: impl Fn(&Chars) -> bool,
 ) -> Result<Option<ObjectId>, Suspend> {
     put_from_hand(g, player, source, false, |g, c| eligible(&g.chars(c)))
+}
+
+/// "You may put a [kind of] card from your hand or graveyard onto the battlefield" (CR 608.2d): the player's hand and graveyard
+/// shown together, up to one card `selection` allows taken from either, then put onto the battlefield under that player's
+/// control. Nothing is asked when both zones are empty. Unification and Bonny Pall, Clearcutter print it.
+pub fn may_put_from_hand_or_graveyard_onto_battlefield(
+    g: &mut dyn Game,
+    player: PlayerId,
+    source: ObjectId,
+    selection: crate::select::Selection,
+) -> Result<Option<ObjectId>, Suspend> {
+    let mut shown = g.state().zone(Zone::hand(player)).to_vec();
+    shown.extend_from_slice(g.state().zone(Zone::graveyard(player)));
+    let chosen = choose::select(g, player, source, Purpose::PutOntoBattlefield, shown, selection)?;
+    match chosen.first() {
+        Some(&card) => Ok(Some(g.put_onto_battlefield(card, player, false)?)),
+        None => Ok(None),
+    }
 }
 
 /// `may_put_onto_battlefield` with the card judged as an object in the hand, so what only the game can say (`Query::mana_value`:
@@ -204,9 +223,21 @@ pub fn may_put_up_to_onto_battlefield_tapped(
     source: ObjectId,
     rule: Selection,
 ) -> Result<Vec<ObjectId>, Suspend> {
+    put_up_to_from_hand(g, player, source, rule, true)
+}
+
+/// `may_put_up_to_onto_battlefield_tapped` for "You may put up to N cards from your hand onto the battlefield" (CR 608.2d, 101.4):
+/// the cards `rule` selects, chosen together from the whole hand and put onto the battlefield untapped all at once. Smuggler's
+/// Surprise prints it, of two creature cards (`select::creature_cards(select::up_to(2))`); Tooth and Nail, The World Spell and
+/// Ugin, the Spirit Dragon print the same instruction.
+pub fn may_put_up_to_onto_battlefield(g: &mut dyn Game, player: PlayerId, source: ObjectId, rule: Selection) -> Result<Vec<ObjectId>, Suspend> {
+    put_up_to_from_hand(g, player, source, rule, false)
+}
+
+fn put_up_to_from_hand(g: &mut dyn Game, player: PlayerId, source: ObjectId, rule: Selection, tapped: bool) -> Result<Vec<ObjectId>, Suspend> {
     let hand = g.state().zone(Zone::hand(player)).to_vec();
     let chosen = choose::select(g, player, source, Purpose::PutOntoBattlefield, hand, rule)?;
-    let cards: Vec<(ObjectId, PlayerId, bool)> = chosen.iter().map(|&c| (c, player, true)).collect();
+    let cards: Vec<(ObjectId, PlayerId, bool)> = chosen.iter().map(|&c| (c, player, tapped)).collect();
     g.put_all_onto_battlefield_as(&cards)
 }
 

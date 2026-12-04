@@ -9,7 +9,7 @@ use cantrip_api::*;
 use crate::history;
 
 /// "You may cast this card from your graveyard" (CR 601.2, 404.1): this card, by its owner.
-fn this_card_by_its_owner(_: &dyn Query, asker: &Asker, card: ObjectId, player: PlayerId) -> bool {
+pub fn this_card_by_its_owner(_: &dyn Query, asker: &Asker, card: ObjectId, player: PlayerId) -> bool {
     card == asker.source && player == asker.controller
 }
 
@@ -25,15 +25,39 @@ pub const PERMISSION: ExileCast = ExileCast {
     lands: false,
     life_for_mana_value: false,
     instead: None,
+    spell_replacement: None,
 };
 
 /// "If you do, it enters with a finality counter on it" (CR 122.1, 614.1c, 601.3): the card's `CardDef::enters`, adding the
 /// counter when the spell it was was cast by its own `PERMISSION`. A cast from the graveyard by another permission (Yawgmoth's
 /// Will, Lurrus of the Dream-Den) is not "if you do", so it enters without one.
 pub fn enters_with_finality_if_cast_by_it(g: &mut dyn Game, entering: &mut Entering) -> Result<(), Suspend> {
+    enters_with_counter_if_cast_by_it(g, entering, CounterKind::Finality)
+}
+
+/// "If you do, it enters with a [`kind`] counter on it" (CR 122.1, 614.1c, 601.3): the rider `enters_with_finality_if_cast_by_it`
+/// is, with any one counter. Undead Sprinter's +1/+1 counter is it.
+pub fn enters_with_counter_if_cast_by_it(g: &mut dyn Game, entering: &mut Entering, kind: CounterKind) -> Result<(), Suspend> {
     let own = AbilityRef::exile_cast(g.obj(entering.object).card, 0);
     if history::cast_of(g, entering.object).and_then(|cast| cast.granted_by()).is_some_and(|by| by.ability == own) {
-        entering.counters[CounterKind::Finality as usize] += 1;
+        entering.counters[kind as usize] += 1;
     }
     Ok(())
+}
+
+/// "You may cast [type] spells from your graveyard" (CR 601.3, 604.1) as the `cost` of a `GrantedWay` that is a permission
+/// (`GrantedWay::permission`), so an alternative cost may be paid instead of the mana cost it names: the card, if it is a card of
+/// type `TYPE` as it would be cast (`chars`, so a creature that is a land too, Dryad Arbor, is no creature spell: CR 305.9)
+/// and its controller's own graveyard only. A card with no mana cost can't be cast for it (CR 118.6). Osteomancer Adept, Tarrian's
+/// Journal's Tomb of Aclazotz (creature), Noctis, Prince of Lucis (artifact).
+pub fn card_of_type<const TYPE: u8>(q: &dyn Query, asker: &Asker, card: ObjectId, player: PlayerId) -> Option<Cost> {
+    if player != asker.controller {
+        return None;
+    }
+    let c = q.chars(card);
+    if !CardType::ALL.iter().any(|&t| t as u8 == TYPE && c.is(t)) {
+        return None;
+    }
+    let def = q.card(c.card);
+    def.has_cost.then(|| Cost::mana(def.cost))
 }

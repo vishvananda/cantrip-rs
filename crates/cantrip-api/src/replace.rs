@@ -8,7 +8,7 @@
 
 use cantrip_state::*;
 
-use crate::card::Asker;
+use crate::card::{Asker, CounterTo};
 use crate::game::{Game, Query};
 
 /// An object about to change zones (CR 614.1a, 614.1c, 614.12), as the effects of other permanents see it.
@@ -60,14 +60,27 @@ pub struct ZoneChange {
     /// and the card in exile is linked to that object's text as it arrives (`Query::exiled_with`). Only the direct result of
     /// that replacement is linked: a later effect that sends the card elsewhere leaves it unlinked, which the core sees to.
     pub exiled_with: Option<Linked>,
+    /// The object whose replacement effect last changed where it goes (CR 614.1a): the source of one printed on a permanent or
+    /// made by a spell or ability, or the moving object itself for its own (flashback, madness, a commander's move);
+    /// `ObjectId::NONE` where none has. Set by the core as the effect applies, never by a replacement, and recorded with the
+    /// move (`Event::ZoneChange::sent_by`): the card Kalitas, Traitor of Ghet exiles in place of a death is one it exiled.
+    pub sent_by: ObjectId,
     /// A spell leaving the stack that was cast with flashback, harmonize or aftermath (CR 702.34a, 702.180a, 702.127a): its
     /// own "exile this card instead of putting it anywhere else any time it would leave the stack", which the core orders
     /// with the other replacement effects that would change the move (CR 616.1). Set by the move, never by a replacement.
     pub flashback: bool,
     /// A spell leaving the stack whose cast carried "if that spell would be put into your graveyard, exile it instead" (CR
     /// 614.1a, `StackItem::exile_instead`): the core's replacement of its move to the graveyard, ordered with the others (CR
-    /// 616.1). Set by the move, never by a replacement.
-    pub exile_instead: ExileInstead,
+    /// 616.1), each of them its own (`ExileInsteads`). Set by the move, never by a replacement.
+    pub exile_instead: ExileInsteads,
+    /// The card goes to the bottom of the library it is put into, not its top (CR 401.4): the move to the library a replacement
+    /// made of a spell's move to the graveyard (`ExileInstead::BottomOfLibrary`) says so. Set by that replacement.
+    pub bottom: bool,
+    /// A spell countered by an instruction that says where it goes instead: "if that spell is countered this way, put it
+    /// [there] instead of into that player's graveyard" (Remand, Memory Lapse, Force of Negation; CR 701.6a, 614.1a). The
+    /// counterspell's replacement of the move to the graveyard, ordered by the spell's controller with the spell's own and the
+    /// others that would change it (CR 616.1). Set by the move, never by a replacement.
+    pub countered_to: Option<CounterTo>,
     /// A spell cast as an Adventure, resolving (CR 715.3d): "instead of putting [it] into its owner's graveyard as it resolves,
     /// its controller exiles it", and may play the card from there. The core's replacement, ordered with the others (CR
     /// 616.1); `on_adventure` says it applied. Set by the move, never by a replacement.
@@ -86,6 +99,9 @@ pub struct ZoneChange {
     pub on_adventure: bool,
     /// Rebound's exile applied (`rebound`): its delayed triggered ability is created with the move.
     pub rebounding: bool,
+    /// Lilah, Undefeated Slickshot's exile applied (`ExileInstead::Plot`): "if you do, it becomes plotted" (CR 702.170a), so
+    /// the card is plotted as it arrives in exile, and only if this exile is what put it there.
+    pub plotted: bool,
     /// The move is a destruction (CR 701.8a) that a regeneration shield may replace (CR 701.19a, 614.8): by an effect that
     /// destroys, or by lethal damage (CR 704.5g-h), and not one that says it can't be regenerated (CR 701.19c). Set by the
     /// move. Continuous regeneration prohibitions are checked by the core when
@@ -147,9 +163,9 @@ pub struct PlayerCounters {
     /// The player who puts them, always one, as for `CounterPlacement::putter`: the controller of a source whose damage
     /// gives poison counters (CR 120.3b, 702.90b), or of the spell or ability whose effect does.
     pub putter: PlayerId,
-    pub poison: u16,
-    pub energy: u16,
-    pub experience: u16,
+    pub poison: u32,
+    pub energy: u32,
+    pub experience: u32,
 }
 
 /// An instruction to draw cards, before any of the individual draws (CR 121.2a).
@@ -178,6 +194,26 @@ pub struct Connive {
     pub count: u32,
 }
 
+/// A permanent about to explore (CR 701.44): "if a creature you control would explore, instead you scry 1, then that
+/// creature explores" (Twists and Turns), what the effect does besides being its `ReplacementThen`. The creature is its
+/// last known information if it has left the battlefield (CR 701.44c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Explore {
+    pub creature: ObjectId,
+}
+
+/// A player about to proliferate (CR 701.34a), before anything is chosen: "if you would proliferate, proliferate twice
+/// instead" (Tekuthal, Inquiry Dominus) replaces the whole action, choice and counters (CR 614.1a). `source` is the object
+/// whose effect proliferates, about which the choice is asked. `replaced` is set by an effect that replaces the proliferate:
+/// it does not happen then (CR 614.6), and what the effect does in its place (`ReplacementDef::proliferates`) is the modified
+/// event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Proliferate {
+    pub player: PlayerId,
+    pub source: ObjectId,
+    pub replaced: bool,
+}
+
 /// One card about to be drawn (CR 121.1, 121.6): replaceable even when the library has no cards to draw. `replaced`
 /// is set by an effect that replaces the draw ("instead you win the game"): nothing is drawn then (CR 614.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +238,8 @@ pub struct DamageEvent {
     pub shielded: Option<ObjectId>,
 }
 
-/// Tokens about to be created (CR 111.1, 614.1a): `count` of one definition under one player.
+/// Tokens about to be created (CR 111.1, 614.1a): `count` of one definition under one player, one group of the creation
+/// event. Tokens an effect adds to the event are its `ReplacementDef::plus`, not a change to the group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TokenCreation {
     pub controller: PlayerId,
@@ -211,12 +248,45 @@ pub struct TokenCreation {
     /// Copy values used by token-creation replacements (CR 707.2). An effect that replaces the token with a definition
     /// of its own sets them to that token under its source's words (`Query::token_copy`, CR 612.4).
     pub copy: Option<Copiable>,
-    /// "Those tokens plus a [token] are created instead" (CR 614.1a): one more token of this definition, with these copy
-    /// values, created under the same player in the same event. An effect sets it on the groups it applies to; the event
-    /// gains a single such token however many of its groups the effect applied to, and the effects not yet applied meet
-    /// that token too (CR 616.1f). Its copy values are the token under the effect's source's words (`Query::token_copy`):
-    /// a text change on the source changes the token it adds (CR 612.4, 612.2a).
-    pub plus: Option<(CardId, Option<Copiable>)>,
+}
+
+/// Tokens a replacement effect adds to a token creation (CR 614.1a), created under the same player in the same event as
+/// the group it applied to (`ReplacementDef::plus`): "those tokens plus a Clue token are created instead", "instead create
+/// one of each". Each is a group of the event from then on: the effects that have not yet applied to the event meet it
+/// (CR 616.1f), and the one that added it, having had its opportunity at the event, does not (CR 614.5). Its copy values
+/// are the token under the effect's source's words (`Query::token_copy`): a text change on the source changes the token it
+/// adds (CR 612.4, 612.2a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plus {
+    pub token: CardId,
+    pub copy: Option<Copiable>,
+    pub count: PlusCount,
+}
+
+/// How many tokens a replacement effect adds (`Plus`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlusCount {
+    /// "Those tokens plus a [token]" (Quina, Qu Gourmet; Case of the Pilfered Proof; Worldwalker Helm): one, for the whole
+    /// event, however many of its groups the effect applied to - the event gains the ones the effect names for the first
+    /// group it names any for, each of them once. It is made for none of the tokens asked for.
+    OneForTheEvent,
+    /// "That many" (Chatterfang, Squirrel General), the Food and Treasure of "instead create one of each" (Academy
+    /// Manufactor, whose `apply` makes the group the Clues): this many for the
+    /// group the effect applied to, made for its tokens in turn - so what the instruction says of a token asked for (the
+    /// player it enters attacking, the host it enters attached to) it says of the tokens made for it.
+    ForTheGroup(u32),
+}
+
+impl Plus {
+    /// "Those tokens plus a [token]": one token for the event (`PlusCount::OneForTheEvent`).
+    pub const fn one(token: CardId, copy: Option<Copiable>) -> Plus {
+        Plus { token, copy, count: PlusCount::OneForTheEvent }
+    }
+
+    /// `count` tokens for the group (`PlusCount::ForTheGroup`).
+    pub const fn that_many(token: CardId, copy: Option<Copiable>, count: u32) -> Plus {
+        Plus { token, copy, count: PlusCount::ForTheGroup(count) }
+    }
 }
 
 /// Life a player is about to gain or lose (CR 119.3, 614.1a): by an effect, as a cost (CR 119.4: paying life is losing
@@ -244,12 +314,21 @@ pub struct LifeChange {
     /// left them: a gain above zero, a loss below. Zero for a change that is no damage event's result. Set by the core
     /// each time the effects are asked, never by a replacement.
     pub alongside: i64,
+    /// This is life a player pays (CR 119.4, 118.3): a cost's life, in casting or activating, or one a resolving instruction
+    /// asks a player to pay - the loss "if you would pay life" is about. False for any other loss. Set by the core, never by
+    /// a replacement: an effect that turns it into another change leaves it a payment, as it was proposed.
+    pub paid: bool,
 }
 
 impl LifeChange {
-    /// A gain or loss of life that is no damage event's result: an effect's, a cost's, a life total set to a number.
+    /// A gain or loss of life that is no damage event's result and no payment: an effect's, a life total set to a number.
     pub const fn of(player: PlayerId, amount: i32) -> Self {
-        LifeChange { player, amount, damage: false, alongside: 0 }
+        LifeChange { player, amount, damage: false, alongside: 0, paid: false }
+    }
+
+    /// Life `player` pays (CR 119.4): `amount` is signed as any change of life is, below zero for what is paid.
+    pub const fn paying(player: PlayerId, amount: i32) -> Self {
+        LifeChange { paid: true, ..Self::of(player, amount) }
     }
 
     /// What the event would do to `player`'s life total in all: this change and the others of the same damage event.
@@ -314,6 +393,29 @@ pub struct Untap {
     pub remove: [i32; CounterKind::COUNT],
 }
 
+/// An untapped permanent about to become tapped (CR 701.26a, 614.1): by a cost, an attack declaration, an effect. Illusionary
+/// Mask's "if the creature ... would become tapped, instead it's turned face up and becomes tapped" is the one effect printed
+/// for it, which leaves the tap as it is and turns the permanent up as it applies (`GrantedReplacementDef::then`). Only lasting
+/// effects a spell or ability made are asked about it (`ops::tap_quietly`): no static ability replaces a tap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tap {
+    pub permanent: ObjectId,
+    /// Its controller, whose choice CR 616.1 is.
+    pub controller: PlayerId,
+}
+
+/// An attacking or blocking creature about to assign its combat damage (CR 510.1, 614.1): one that would assign some, to
+/// something there to be dealt it (CR 510.1a-d). Illusionary Mask's "if the creature ... would assign ... damage, instead it's
+/// turned face up and assigns ... damage" is the one effect printed for it: the creature then assigns as it is face up, its
+/// power and its trample read after the effect (`turn::combat_damage`). Only lasting effects a spell or ability made are asked
+/// about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CombatDamageAssignment {
+    pub creature: ObjectId,
+    /// Its controller, whose choice CR 616.1 is.
+    pub controller: PlayerId,
+}
+
 /// A proposed event a replacement effect may reshape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proposal {
@@ -323,12 +425,16 @@ pub enum Proposal {
     DrawInstruction(DrawInstruction),
     Draw(CardDraw),
     Connive(Connive),
+    Explore(Explore),
+    Proliferate(Proliferate),
     Mill(MillInstruction),
     Damage(DamageEvent),
     TokenCreation(TokenCreation),
     LifeChange(LifeChange),
     ManaProduction(ManaProduction),
     Untap(Untap),
+    Tap(Tap),
+    CombatDamageAssignment(CombatDamageAssignment),
 }
 
 /// The kinds of event a replacement effect watches for, so an effect is asked only about events it could replace.
@@ -340,6 +446,10 @@ pub enum ReplacementKind {
     Draw,
     /// A permanent conniving (CR 701.50): `Proposal::Connive`.
     Connive,
+    /// A permanent exploring (CR 701.44): `Proposal::Explore`.
+    Explore,
+    /// A player proliferating (CR 701.34a): `Proposal::Proliferate`.
+    Proliferate,
     /// An instruction to mill cards (CR 701.17a): `Proposal::Mill`.
     Mill,
     Damage,
@@ -349,6 +459,10 @@ pub enum ReplacementKind {
     ManaProduction,
     /// A permanent untapping (CR 701.26b): `Proposal::Untap`.
     Untap,
+    /// A permanent becoming tapped (CR 701.26a): `Proposal::Tap`.
+    Tap,
+    /// A creature assigning combat damage (CR 510.1): `Proposal::CombatDamageAssignment`.
+    CombatDamageAssignment,
 }
 
 impl Proposal {
@@ -359,12 +473,16 @@ impl Proposal {
             Proposal::DrawInstruction(_) => ReplacementKind::DrawInstruction,
             Proposal::Draw(_) => ReplacementKind::Draw,
             Proposal::Connive(_) => ReplacementKind::Connive,
+            Proposal::Explore(_) => ReplacementKind::Explore,
+            Proposal::Proliferate(_) => ReplacementKind::Proliferate,
             Proposal::Mill(_) => ReplacementKind::Mill,
             Proposal::Damage(_) => ReplacementKind::Damage,
             Proposal::TokenCreation(_) => ReplacementKind::TokenCreation,
             Proposal::LifeChange(_) => ReplacementKind::LifeChange,
             Proposal::ManaProduction(_) => ReplacementKind::ManaProduction,
             Proposal::Untap(_) => ReplacementKind::Untap,
+            Proposal::Tap(_) => ReplacementKind::Tap,
+            Proposal::CombatDamageAssignment(_) => ReplacementKind::CombatDamageAssignment,
         }
     }
 }
@@ -393,6 +511,10 @@ pub type ReplacementThen = fn(&mut dyn Game, &Asker, &Proposal, &Proposal);
 /// They are dealt simultaneously with every original component. An ordinary
 /// `then` that calls `Game::damage` instead deals a separate event.
 pub type ReplacementDamage = fn(&dyn Query, &Asker, &DamageEvent, &DamageEvent) -> Vec<DamageComponent>;
+
+/// The tokens an effect adds to a token creation (CR 614.1a), asked of each group of the event it applies to, as the effect
+/// has left that group (see [`Plus`]). Query-only, as `apply` is: what it returns is created with the event.
+pub type ReplacementPlus = fn(&dyn Query, &Asker, &TokenCreation) -> Vec<Plus>;
 
 /// A component introduced while replacing damage (CR 614.6, 614.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,6 +546,14 @@ pub struct FixedManaReplacement {
 }
 
 /// A replacement effect of a static ability (CR 614.1, 604).
+///
+/// Several of one such effect that only reshape the event, besides its `draws`, `proliferates` and `wins` (no `then`, `afterward`,
+/// `optional`, `mana_types`, `damage` or `plus`), are stacked without asking the player which applies first when they are
+/// told apart by nothing they read (RX-12, `cantrip_rules::replace::same_effect`): `applies` and `apply` may read anything of
+/// the source the permanent's row and characteristics hold, but not its timestamp, whether it is a token, its copy row, when
+/// it came under its controller's control or the mana spent to cast it, nor anything of it kept outside its row (whether it
+/// is attacking or blocking, what is attached to it or exiled with it, the history of it) - an effect that needs one of
+/// those must be told apart there first.
 #[derive(Clone, Copy)]
 pub struct ReplacementDef {
     /// What it does, in a few words: shown beside its source when a player orders several (CR 616.1), and what a
@@ -441,6 +571,26 @@ pub struct ReplacementDef {
     pub mana_types: Option<fn(&dyn Query, &Asker, ObjectId, PlayerId) -> Vec<Mana>>,
     /// Game operations the effect performs as it applies (see [`ReplacementThen`]).
     pub then: Option<ReplacementThen>,
+    /// "Draw two cards instead" (CR 121.6, 614.1a): how many cards the effect's controller draws in place of the draw it
+    /// replaces, drawn by the engine as the effect applies, as a `then` would draw them - each meeting the effects that have
+    /// not yet had their opportunity at the draw (CR 614.5), so two such effects make four. 0 for none. All such an effect
+    /// does is said here, so the engine knows that a draw it alone would replace, from a library with no cards in it, can
+    /// make nothing but more attempts to draw from it (CR 121.4; `cantrip_rules::replace::draws_only_repeat_an_attempt_from_an_empty_library`).
+    /// Thought Reflection's, Alhammarret's Archive's.
+    pub draws: u32,
+    /// "Proliferate twice instead" (CR 701.34a, 614.1a): how many times the effect's controller proliferates in place of the
+    /// proliferate it replaces, each a whole proliferate with its own choice, one after another, about the replaced one's
+    /// source - made by the engine as the effect applies, as a `then` would make them, each meeting the effects that have
+    /// not yet had their opportunity at the proliferate (CR 614.5), so two such effects make four. 0 for none. Said here
+    /// rather than in a `then`, so the effect does nothing but what its definition says and identical ones are ordered
+    /// unasked (RX-12, `cantrip_rules::replace::identical_sets`). Tekuthal, Inquiry Dominus's.
+    pub proliferates: u32,
+    /// "You win the game instead" (CR 104.2b, 614.1a): the effect's controller wins the game as the effect applies, as a
+    /// `then` would have them win - unless a player can't win it or an opponent can't lose it (Platinum Angel), when the
+    /// effect does nothing but replace the event. All such an effect does is said here, so the engine knows that a draw it
+    /// replaces while the win can't happen changes nothing (`cantrip_rules::replace::draws_only_repeat_an_attempt_from_an_empty_library`).
+    /// Laboratory Maniac's, Jace, Wielder of Mysteries'.
+    pub wins: bool,
     /// Game operations of the modified event that follow the event itself (CR 614.6): "that player instead puts that land onto
     /// the battlefield then sacrifices a land" (Land Equilibrium). The event goes on as the effects leave it, and once it has
     /// happened and been announced - the object where it went, with everything else that moved with it (CR 101.4) - this is
@@ -450,6 +600,8 @@ pub struct ReplacementDef {
     pub afterward: Option<ReplacementThen>,
     /// Additional components of a damage event; see [`ReplacementDamage`].
     pub damage: Option<ReplacementDamage>,
+    /// Tokens added to a token creation; see [`ReplacementPlus`].
+    pub plus: Option<ReplacementPlus>,
     /// "You may ... instead" (CR 614.1a): the effect's "you", its source's controller (CR 109.5), is asked this as the effect would apply, and declining it
     /// leaves the event as it was, for the other effects (CR 616.1). Dredge's and Abundance's.
     pub optional: Option<&'static Question>,
@@ -480,6 +632,8 @@ pub type GrantedDamage = fn(&dyn Query, &Asker, ObjectId, &DamageEvent, &DamageE
 pub struct GrantedReplacementDef {
     /// What it does, in a few words: shown beside its source when a player orders several (CR 616.1).
     pub hint: &'static str,
+    /// Whether the hint names the number its effect fixed (`GrantedReplacementDef::show_captured_value`): public numbers only.
+    pub show_captured_value: bool,
     pub kind: ReplacementKind,
     pub applies: GrantedApplies,
     pub apply: GrantedApply,
@@ -492,6 +646,11 @@ pub struct GrantedReplacementDef {
     /// "The next time [an event] would happen this turn, ... instead" (CR 614.1a): the effect is used up by the one event it
     /// replaces, and ends as it applies; a second such effect waits for the next event.
     pub once: bool,
+    /// Made about a permanent spell, it applies to the permanent the spell becomes as it resolves (CR 608.3): Illusionary
+    /// Mask's "if the creature that spell becomes as it resolves ... would ...". The core carries it from the spell onto that
+    /// permanent as it enters (`ops::carry_effects`); an effect about a spell otherwise ends as the spell leaves the stack
+    /// (CR 400.7).
+    pub becomes: bool,
     /// The effect's words, as its card's Oracle text prints them (the sentence that makes it, and what it does besides): what
     /// tells whether it refers to its own source while it waits to apply (CR 609.7a, `CardTable::names_its_source`), as Torch
     /// the Tower's "If a permanent dealt damage by Torch the Tower would die this turn, exile it instead" does. A shared
@@ -643,8 +802,12 @@ impl ReplacementDef {
         fixed_mana: None,
         mana_types: None,
         then: None,
+        draws: 0,
+        proliferates: 0,
+        wins: false,
         afterward: None,
         damage: None,
+        plus: None,
         optional: None,
         in_graveyard: false,
     };

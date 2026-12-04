@@ -124,6 +124,13 @@ pub struct GameState {
     /// 720.3): the face's characteristics with the effects that apply to the card there, as a spell. Set only for the length
     /// of that judgment (`cantrip_rules::layers::chars_as_face`), `None` at any other time; no part of the position.
     pub judged_as: std::cell::Cell<Option<(ObjectId, CardId)>>,
+    /// The permanent being judged as it would exist on the battlefield as it enters (CR 614.12;
+    /// `cantrip_rules::ops::as_it_would_exist`): put there only for the question, it is not yet one of the permanents its
+    /// controller controls for what counts them in that judgment - devotion leaves its own mana cost out (CR 700.5; the
+    /// Theros Gods' ruling of 2020-01-24: "Because replacement effects are considered before the God is on the
+    /// battlefield, the mana symbols in its mana cost won't be counted"). Set only for the length of that judgment, `None`
+    /// at any other time; no part of the position.
+    pub judged_entering: std::cell::Cell<Option<ObjectId>>,
     /// The permanents leaving the battlefield in the move whose entering permanents are being worked out (CR 101.4,
     /// 614.12: Goblin Welder's sacrifice and return), which a permanent judged as it would exist there does not see. Set only
     /// for the length of that work, empty at any other time; no part of the position.
@@ -392,23 +399,25 @@ impl std::hash::Hash for Journal {
     fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
-/// How to undo one write. A position in a list is a `u32`: every list is of objects or entries the game's events made,
-/// which the event cap bounds between frames (`docs/rules-exceptions.md`, RX-1) far inside it; within one frame, memory
-/// bounds them first (2^32 entries are tens of gigabytes).
+/// How to undo one write. An entry is 32 bytes: a search's game-log tree holds millions of them, most no more than a
+/// length or a place, so a value bigger than a list is boxed (a frame, a player, the turn), as an object's row is; a
+/// whole frame held in the entry made every entry 464 bytes. A position in a list is a `u32`: every list is of objects
+/// or entries the game's events made, which the event cap bounds between frames (`docs/rules-exceptions.md`, RX-1) far
+/// inside it; within one frame, memory bounds them first (2^32 entries are tens of gigabytes).
 #[derive(Clone, Debug)]
 pub enum Undo {
     Object(ObjectId, Box<Obj>),
     ObjectPushed,
     ObjectPopped(Box<Obj>),
-    Player(PlayerId, Player),
+    Player(PlayerId, Box<Player>),
     RestrictedManaSet(Vec<RestrictedMana>),
     ManaFromPushed,
-    ManaFromSet(u32, ManaFrom),
-    ManaFromRemoved(u32, ManaFrom),
+    ManaFromSet(u32, Box<ManaFrom>),
+    ManaFromRemoved(u32, Box<ManaFrom>),
     ManaFromInserted(u32),
     ManaFromAll(Vec<ManaFrom>),
     CounterStampsSet(Vec<CounterStamp>),
-    Turn(Turn),
+    Turn(Box<Turn>),
     ZoneInserted { slot: u32, at: u32 },
     ZoneRemoved { slot: u32, at: u32, id: ObjectId },
     StackPushed,
@@ -419,13 +428,13 @@ pub enum Undo {
     EffectInserted(u32),
     EffectSet(u32, Box<ContinuousEffect>),
     PermissionPushed,
-    PermissionRemoved(u32, PlayPermission),
+    PermissionRemoved(u32, Box<PlayPermission>),
     PermissionInserted(u32),
     TriggerPushed,
-    TriggerRemoved(u32, PendingTrigger),
+    TriggerRemoved(u32, Box<PendingTrigger>),
     TriggerInserted(u32),
     DelayedPushed,
-    DelayedRemoved(u32, Delayed),
+    DelayedRemoved(u32, Box<Delayed>),
     DelayedInserted(u32),
     LastKnownPushed,
     LastKnownPopped(Box<LastKnown>),
@@ -438,7 +447,7 @@ pub enum Undo {
     MembersPopped(Vec<ObjectId>),
     /// Spilled targets appended since the arena was this long.
     TargetsSpilled(usize),
-    TargetsUnspilled(Vec<Target>, Vec<u8>),
+    TargetsUnspilled(Box<(Vec<Target>, Vec<u8>)>),
     /// Shares appended since the arena was this long.
     SharesPushed(usize),
     SharesPopped(Vec<u32>),
@@ -456,7 +465,7 @@ pub enum Undo {
     PhaseScheduleSet(Vec<ScheduledPhase>),
     LoopWatchSet(LoopWatch),
     LoopKeyPushed,
-    LoopKeyPopped(LoopKey),
+    LoopKeyPopped(Box<LoopKey>),
     LoopKeyRounds(u32, u32),
     /// The canonical words an entry had (none): see `LoopKey`.
     LoopKeyWords(u32, Option<Vec<u64>>),
@@ -464,11 +473,11 @@ pub enum Undo {
     StaticsSeen(bool),
     ShownHands(u8),
     FramePushed,
-    FramePopped(Frame),
-    FrameRemoved(u32, Frame),
+    FramePopped(Box<Frame>),
+    FrameRemoved(u32, Box<Frame>),
     FrameInserted(u32),
-    FrameSet(u32, Frame),
-    Rng(Rng),
+    FrameSet(u32, Box<Frame>),
+    Rng(Box<Rng>),
     Timestamp(u32),
     Outcome(Outcome),
     Unsettled(bool),
@@ -586,6 +595,7 @@ impl GameState {
             static_sources: std::cell::RefCell::new(StaticSources::none()),
             judged_face_up: std::cell::Cell::new(None),
             judged_as: std::cell::Cell::new(None),
+            judged_entering: std::cell::Cell::new(None),
             leaving_together: std::cell::RefCell::new(Vec::new()),
             settle_held: std::cell::Cell::new(0),
             returning: std::cell::Cell::new(false),
@@ -610,6 +620,19 @@ impl GameState {
 
     pub fn battlefield(&self) -> &[ObjectId] {
         self.zone(Zone::BATTLEFIELD)
+    }
+
+    /// The cards in `player`'s library, top first: every object there but a token, which is no card (CR 108.2b) - one put
+    /// there stays until the state-based actions end it (CR 111.7, 111.8). "The top card" of a library is the first of
+    /// these and "the top N cards" the first N; a library with none of them has no cards in it (CR 121.4). What a draw, a
+    /// mill, a look at or a reveal from the top reads, never the zone's own list.
+    pub fn library_cards(&self, player: PlayerId) -> impl Iterator<Item = ObjectId> + '_ {
+        self.zone(Zone::library(player)).iter().copied().filter(move |&id| !self.obj(id).token)
+    }
+
+    /// The top card of `player`'s library (`library_cards`), if it has any card in it.
+    pub fn library_top(&self, player: PlayerId) -> Option<ObjectId> {
+        self.library_cards(player).next()
     }
 
     /// Whether a resolved spell or ability's effect has taken all of `id`'s abilities (CR 611.2, 613.1f). Only half of
@@ -744,7 +767,7 @@ impl GameState {
         let old = self.players[p.index()];
         f(&mut self.players[p.index()]);
         if self.players[p.index()] != old {
-            self.log(Undo::Player(p, old));
+            self.log(Undo::Player(p, Box::new(old)));
             self.set_unsettled();
         }
     }
@@ -798,7 +821,7 @@ impl GameState {
             Some(at) => {
                 let old = self.mana_from[at];
                 self.mana_from[at].pool.0[m] += n;
-                self.log(Undo::ManaFromSet(at as u32, old));
+                self.log(Undo::ManaFromSet(at as u32, Box::new(old)));
             }
             None => {
                 let mut pool = ManaPool::default();
@@ -836,11 +859,11 @@ impl GameState {
                     after.pool.0[m] -= take;
                     if after.pool.is_empty() {
                         self.mana_from.remove(at);
-                        self.log(Undo::ManaFromRemoved(at as u32, e));
+                        self.log(Undo::ManaFromRemoved(at as u32, Box::new(e)));
                         continue;
                     }
                     self.mana_from[at] = after;
-                    self.log(Undo::ManaFromSet(at as u32, e));
+                    self.log(Undo::ManaFromSet(at as u32, Box::new(e)));
                 }
                 at += 1;
             }
@@ -868,31 +891,55 @@ impl GameState {
     /// Empties `player`'s pool as `ending` ends (CR 106.4, 500.5): a step, the combat phase or the turn - all of it but the
     /// mana that lasts past that (`ManaLasts`, CR 500.5a).
     pub fn empty_mana(&mut self, player: PlayerId, ending: ManaLasts) {
-        self.empty_mana_keeping(player, ending, [false; 6]);
+        self.empty_mana_keeping(player, ending, [false; 6], None);
+    }
+
+    /// The ordinary mana in `player`'s pool that lasts past `ending` (CR 500.5a): what emptying the pool as it ends leaves.
+    fn mana_lasting_past(&self, player: PlayerId, ending: ManaLasts) -> ManaPool {
+        let mut lasting = ManaPool::default();
+        for e in self.mana_from.iter().filter(|e| e.player == player && e.restriction.is_none() && e.lasts > ending) {
+            for (k, n) in lasting.0.iter_mut().zip(e.pool.0) {
+                *k += n;
+            }
+        }
+        lasting
+    }
+
+    /// Whether `player` would lose some unspent mana as `ending` ends, but for the types `kept` names: what
+    /// `empty_mana_keeping` empties or turns into other mana. An effect that would turn the mana lost into other mana
+    /// (CR 614.1a) has nothing to replace, and no one is asked which applies (CR 616.1), when this is false.
+    pub fn would_lose_mana(&self, player: PlayerId, ending: ManaLasts, kept: [bool; 6]) -> bool {
+        let pool = &self.players[player.index()].pool;
+        let lasting = if pool.is_empty() { ManaPool::default() } else { self.mana_lasting_past(player, ending) };
+        let ordinary = (0..6).any(|m| !kept[m] && pool.0[m] > lasting.0[m]);
+        ordinary || self.restricted_mana.iter().any(|r| r.player == player && (0..6).any(|m| !kept[m] && r.pool.0[m] > 0))
     }
 
     /// `empty_mana`, except for the types of mana `kept` names (indexed by `Mana`). A static ability says the player doesn't
     /// lose that unspent mana as steps and phases end (CR 500.5: Electro, Assaulting Battery, Upwelling). That mana stays,
     /// restricted or not (CR 106.6). Kept mana whose own duration ran out with `ending` stays as ordinary mana. It is lost at
     /// the first ending after this that nothing keeps it through.
-    pub fn empty_mana_keeping(&mut self, player: PlayerId, ending: ManaLasts, kept: [bool; 6]) {
+    ///
+    /// With `becomes`, mana that would be lost is not: it becomes mana of that type instead and stays (CR 614.1a; Ozai, the
+    /// Phoenix King's "that mana becomes red instead"), with its source, restriction and rider, as ordinary mana from now on.
+    /// Mana already of that type becomes what it was, so it simply stays.
+    pub fn empty_mana_keeping(&mut self, player: PlayerId, ending: ManaLasts, kept: [bool; 6], becomes: Option<Mana>) {
         if !self.players[player.index()].pool.is_empty() || !self.players[player.index()].lasting.is_empty() {
-            let mut lasting = ManaPool::default();
-            for e in self.mana_from.iter().filter(|e| e.player == player && e.restriction.is_none() && e.lasts > ending) {
-                for (k, n) in lasting.0.iter_mut().zip(e.pool.0) {
-                    *k += n;
-                }
-            }
+            let lasting = self.mana_lasting_past(player, ending);
             self.update_player(player, |pl| {
                 for (m, &keep) in kept.iter().enumerate() {
                     if !keep {
-                        pl.pool.0[m] = lasting.0[m];
+                        let lost = pl.pool.0[m].saturating_sub(lasting.0[m]);
+                        pl.pool.0[m] -= lost;
+                        if let Some(into) = becomes {
+                            pl.pool.0[into as usize] += lost;
+                        }
                     }
                 }
                 pl.lasting = lasting;
             });
         }
-        self.empty_restricted_mana(player, kept);
+        self.empty_restricted_mana(player, kept, becomes);
         if self.mana_from.iter().any(|e| e.player == player && e.lasts <= ending) {
             let old = self.mana_from.clone();
             let mut after: Vec<ManaFrom> = Vec::with_capacity(old.len());
@@ -904,7 +951,9 @@ impl GameState {
                 let mut pool = ManaPool::default();
                 for (m, &keep) in kept.iter().enumerate() {
                     if keep {
-                        pool.0[m] = e.pool.0[m];
+                        pool.0[m] += e.pool.0[m];
+                    } else if let Some(into) = becomes {
+                        pool.0[into as usize] += e.pool.0[m];
                     }
                 }
                 if pool.is_empty() {
@@ -963,17 +1012,22 @@ impl GameState {
         take
     }
 
-    /// Empties `player`'s restricted mana (CR 106.4) but for the types `kept` names: the pool alone (`empty_mana_keeping`).
-    fn empty_restricted_mana(&mut self, player: PlayerId, kept: [bool; 6]) {
+    /// Empties `player`'s restricted mana (CR 106.4) but for the types `kept` names, the rest becoming `becomes` where it is
+    /// given: the pool alone (`empty_mana_keeping`).
+    fn empty_restricted_mana(&mut self, player: PlayerId, kept: [bool; 6], becomes: Option<Mana>) {
         if !self.has_restricted_mana(player) {
             return;
         }
         let old = self.restricted_mana.clone();
         for r in self.restricted_mana.iter_mut().filter(|r| r.player == player) {
+            let mut lost = 0;
             for (n, &keep) in r.pool.0.iter_mut().zip(kept.iter()) {
                 if !keep {
-                    *n = 0;
+                    lost += std::mem::take(n);
                 }
+            }
+            if let Some(into) = becomes {
+                r.pool.0[into as usize] += lost;
             }
         }
         self.restricted_mana.retain(|r| r.player != player || !r.pool.is_empty());
@@ -987,7 +1041,7 @@ impl GameState {
         let old = self.turn;
         f(&mut self.turn);
         if self.turn != old {
-            self.log(Undo::Turn(old));
+            self.log(Undo::Turn(Box::new(old)));
         }
     }
 
@@ -1182,6 +1236,11 @@ impl GameState {
         self.obj(by.object).marks.choices.subtype_pair(by)
     }
 
+    /// The creature type chosen in secret for `by`'s object, to `by`, and who chose it: the only player who may reveal it.
+    pub fn secret_subtype(&self, by: Linked) -> Option<(Subtype, PlayerId)> {
+        self.obj(by.object).marks.choices.secret_subtype(by)
+    }
+
     /// The player chosen for `by`'s object, to `by` (`chosen_color`).
     pub fn chosen_player(&self, by: Linked) -> Option<PlayerId> {
         self.obj(by.object).marks.choices.player(by)
@@ -1207,6 +1266,12 @@ impl GameState {
         self.obj(by.object).marks.choices.object(by)
     }
 
+    /// `chosen_object`, with since when it has been the one chosen (`Chosen::since`): the start of a lending of that object's
+    /// abilities that lasts while it stays chosen (`Lent::since`, Koh, the Face Stealer's "the last chosen card").
+    pub fn chosen_object_since(&self, by: Linked) -> Option<(ObjectId, u32)> {
+        self.obj(by.object).marks.choices.object_since(by)
+    }
+
     /// The ability that made the emblem `id` (`Choices::maker`), for one whose text names that object (`Query::made_by`).
     pub fn made_by(&self, id: ObjectId) -> Option<Linked> {
         self.obj(id).marks.choices.maker()
@@ -1221,7 +1286,7 @@ impl GameState {
             .filter(|e| e.affected == id && matches!(e.kind, EffectKind::RestoreCopy(_)))
             .map(|e| e.timestamp)
             .max()
-            .map_or(Acquired::OWN, |stamp| Acquired { by: AcquiredBy::Copy, stamp, part: 0 })
+            .map_or(Acquired::OWN, |stamp| Acquired { by: AcquiredBy::Copy, stamp, part: 0, lent: Lent::NONE })
     }
 
     pub fn permission_push(&mut self, permission: PlayPermission) {
@@ -1271,7 +1336,7 @@ impl GameState {
             i -= 1;
             if !keep(&self.permissions[i]) {
                 let p = self.permissions.remove(i);
-                self.log(Undo::PermissionRemoved(i as u32, p));
+                self.log(Undo::PermissionRemoved(i as u32, Box::new(p)));
             }
         }
     }
@@ -1283,7 +1348,7 @@ impl GameState {
 
     pub fn trigger_remove(&mut self, at: usize) -> PendingTrigger {
         let trigger = self.triggers.remove(at);
-        self.log(Undo::TriggerRemoved(at as u32, trigger));
+        self.log(Undo::TriggerRemoved(at as u32, Box::new(trigger)));
         trigger
     }
 
@@ -1294,7 +1359,7 @@ impl GameState {
 
     pub fn delayed_remove(&mut self, at: usize) -> Delayed {
         let d = self.delayed.remove(at);
-        self.log(Undo::DelayedRemoved(at as u32, d));
+        self.log(Undo::DelayedRemoved(at as u32, Box::new(d)));
         d
     }
 
@@ -1676,6 +1741,26 @@ impl GameState {
         self.log(Undo::CounterStampsSet(old));
     }
 
+    /// Gives a permanent already on the battlefield a new timestamp, as the rules give one to an Aura, Equipment or
+    /// Fortification that becomes attached (CR 613.7e), a permanent that turns face up or face down (CR 613.7f) and a
+    /// double-faced permanent that transforms or converts (CR 613.7g). The continuous effects of its static abilities read
+    /// it, the later of it and their givers' where they were given (CR 613.7a, the layers' `collect_entries`). Its counters
+    /// keep theirs (CR 613.7c): keyword counters it entered with, which read the permanent's own timestamp
+    /// (`counter_stamp`), are given that one as their own first. Journalled, and a layer input.
+    pub fn give_new_timestamp(&mut self, id: ObjectId) {
+        let obj = self.objects[id.index()];
+        let entered_with = |kind: CounterKind| obj.counters(kind) > 0 && !self.counter_stamps.iter().any(|s| s.object == id && s.kind == kind);
+        if CounterKind::KEYWORDS.into_iter().any(entered_with) {
+            let kept: Vec<CounterStamp> =
+                CounterKind::KEYWORDS.into_iter().filter(|&kind| entered_with(kind)).map(|kind| CounterStamp { object: id, kind, timestamp: obj.timestamp }).collect();
+            let old = self.counter_stamps.clone();
+            self.counter_stamps.extend(kept);
+            self.log(Undo::CounterStampsSet(old));
+        }
+        let timestamp = self.timestamp();
+        self.update_obj(id, |o| o.timestamp = timestamp);
+    }
+
     pub fn see_statics(&mut self) {
         if !self.statics_seen {
             self.statics_seen = true;
@@ -1744,14 +1829,14 @@ impl GameState {
 
     pub fn frame_pop(&mut self) -> Frame {
         let frame = self.agenda.pop().expect("a frame");
-        self.log(Undo::FramePopped(frame.clone()));
+        self.log(Undo::FramePopped(Box::new(frame.clone())));
         frame
     }
 
     /// Removes the frame at `at`, below any its run pushed.
     pub fn frame_remove(&mut self, at: usize) -> Frame {
         let frame = self.agenda.remove(at);
-        self.log(Undo::FrameRemoved(at as u32, frame.clone()));
+        self.log(Undo::FrameRemoved(at as u32, Box::new(frame.clone())));
         frame
     }
 
@@ -1760,7 +1845,7 @@ impl GameState {
         let old = self.agenda[at].clone();
         f(&mut self.agenda[at]);
         if self.agenda[at] != old {
-            self.log(Undo::FrameSet(at as u32, old));
+            self.log(Undo::FrameSet(at as u32, Box::new(old)));
         }
     }
 
@@ -1776,7 +1861,7 @@ impl GameState {
     pub fn random(&mut self, bound: u32) -> u32 {
         let old = self.rng;
         let r = self.rng.below(bound);
-        self.log(Undo::Rng(old));
+        self.log(Undo::Rng(Box::new(old)));
         r
     }
 
@@ -1784,7 +1869,7 @@ impl GameState {
     pub fn roll_die(&mut self, sides: u32) -> u32 {
         let old = self.rng;
         let r = self.rng.roll(sides);
-        self.log(Undo::Rng(old));
+        self.log(Undo::Rng(Box::new(old)));
         r
     }
 
@@ -1796,6 +1881,31 @@ impl GameState {
         }
         self.rng.forced = packed;
         self.rng.forced_len = faces.len().min(10) as u8;
+    }
+
+    /// Fixes the next shuffles, in order, to do what `shuffles` says instead of drawing a random order
+    /// (`Rng::fixed_shuffles`, at most `FixedShuffle::MAX`), for a scenario that must say a shuffle came after a move or
+    /// where a card shuffled in ends.
+    pub fn fix_shuffles(&mut self, shuffles: &[FixedShuffle]) {
+        let mut bits = 0u32;
+        for (i, &s) in shuffles.iter().take(FixedShuffle::MAX).enumerate() {
+            bits |= u32::from(s == FixedShuffle::Keep) << i;
+        }
+        self.rng.fixed_shuffles = bits;
+        self.rng.fixed_shuffles_len = shuffles.len().min(FixedShuffle::MAX) as u8;
+    }
+
+    /// The shuffle about to be made, if a script fixed it, using it up.
+    pub fn take_fixed_shuffle(&mut self) -> Option<FixedShuffle> {
+        if self.rng.fixed_shuffles_len == 0 {
+            return None;
+        }
+        let old = self.rng;
+        let keep = self.rng.fixed_shuffles & 1 != 0;
+        self.rng.fixed_shuffles >>= 1;
+        self.rng.fixed_shuffles_len -= 1;
+        self.log(Undo::Rng(Box::new(old)));
+        Some(if keep { FixedShuffle::Keep } else { FixedShuffle::Reverse })
     }
 
     pub fn timestamp(&mut self) -> u32 {
@@ -1840,11 +1950,6 @@ impl GameState {
 
     // --- Moving through the journal ---------------------------------------------------------------------------
 
-    /// Undoes every write since `mark`.
-    /// Moves the state back to `mark` for the game-log tree (docs/engine-design.md, "The game log is the search
-    /// tree"): pops and undoes every entry after it, and hands back the entries in the order they were written with,
-    /// in the same order, the entries that redo them. Nothing is copied but the redo entries, made from the state as
-    /// each is undone.
     /// A copy of the state and its whole journal, for one that must still be able to roll back.
     pub fn clone_with_journal(&self) -> GameState {
         let mut copy = self.clone();
@@ -1865,11 +1970,17 @@ impl GameState {
     /// draw what the game it was copied from will (a search's fork). The journal's generator entries are rewritten too,
     /// so that rolling back past a draw does not bring back the old generator.
     pub fn reseed(&mut self, seed: u64) {
-        let rng = Rng { forced: self.rng.forced, forced_len: self.rng.forced_len, ..Rng::new(seed) };
+        let rng = Rng {
+            forced: self.rng.forced,
+            forced_len: self.rng.forced_len,
+            fixed_shuffles: self.rng.fixed_shuffles,
+            fixed_shuffles_len: self.rng.fixed_shuffles_len,
+            ..Rng::new(seed)
+        };
         self.rng = rng;
         for entry in &mut self.journal.entries {
             if let Undo::Rng(old) = entry {
-                *old = rng;
+                **old = rng;
             }
         }
     }
@@ -2104,30 +2215,290 @@ impl GameState {
         self.zones[slot].iter().copied().filter(|id| id.index() >= len).collect()
     }
 
-    pub fn step_back(&mut self, mark: Mark) -> (Vec<Undo>, Vec<Undo>) {
+    /// Moves the state back to `mark` for the game-log tree (docs/engine-design.md, "The game log is the search
+    /// tree"): pops and undoes every entry after it, and hands back, in the order the entries were written, the
+    /// entries that redo them (`turn_back`). The entries undone are not kept: `step_forward` makes them again.
+    pub fn step_back(&mut self, mark: Mark) -> Vec<Undo> {
         assert!(mark.0 >= self.journal.base, "stepping back past what the journal still holds");
-        let mut undos = Vec::new();
-        let mut redos = Vec::new();
-        while self.journal.base + self.journal.entries.len() as u32 > mark.0 {
+        let keep = (mark.0 - self.journal.base) as usize;
+        let mut redos = Vec::with_capacity(self.journal.entries.len().saturating_sub(keep));
+        while self.journal.entries.len() > keep {
             let undo = self.journal.entries.pop().expect("entry");
-            redos.push(self.inverse(&undo));
-            undos.push(undo.clone());
-            self.undo(undo);
+            redos.push(self.turn_back(undo));
         }
-        undos.reverse();
         redos.reverse();
-        (undos, redos)
+        redos
     }
 
-    /// The reverse of `step_back`: reapplies the redo entries in order and puts the original entries back on the
-    /// journal, so the state and its journal are as they were before stepping back.
-    pub fn step_forward(&mut self, undos: Vec<Undo>, redos: Vec<Undo>) {
+    /// The reverse of `step_back`: reapplies the redo entries in order and journals for each the entry that undoes it
+    /// again, its inverse where it is applied (as `revert` journals the inverse of a write it undoes), so the state is
+    /// as it was before stepping back and its journal undoes to the same states, entry by entry. The entry made again
+    /// is the one the write journalled, but for a value pushed onto a list whose inverse is a removal by place (mana
+    /// produced, an effect, a permission, a pending or delayed trigger): that one comes back as an insertion at the
+    /// last place, which undoes and inverts as the push did and counts alike for the layers (`Undo::layered`).
+    pub fn step_forward(&mut self, redos: Vec<Undo>) {
+        self.journal.entries.reserve(redos.len());
         for redo in redos {
-            self.undo(redo);
+            let undo = self.turn_back(redo);
+            self.journal.entries.push(undo);
         }
-        self.journal.entries.extend(undos);
     }
 
+    /// Applies `entry` and gives back the entry that undoes that: `inverse` then `undo`, in one step that copies
+    /// nothing. A value set trades places with the one in the entry, and a value taken off a list moves into it,
+    /// where `inverse` cloned each (a whole frame, an object's row) before `undo` put the other in its place. It is
+    /// what moving through the game-log tree is made of (`step_back`, `step_forward`), which a search does for every
+    /// simulation. `revert` and `rollback` keep `inverse` and `undo`: one must leave the entries it undoes in the
+    /// journal, the other makes no entry.
+    fn turn_back(&mut self, entry: Undo) -> Undo {
+        self.epoch += 1;
+        if entry.layered() {
+            self.chars_epoch += 1;
+        }
+        use std::mem::swap;
+        let back = match entry {
+            Undo::Object(id, mut old) => {
+                swap(&mut self.objects[id.index()], &mut *old);
+                Undo::Object(id, old)
+            }
+            Undo::ObjectPushed => Undo::ObjectPopped(Box::new(self.objects.pop().expect("an object"))),
+            Undo::ObjectPopped(obj) => {
+                self.objects.push(*obj);
+                Undo::ObjectPushed
+            }
+            Undo::Player(p, mut old) => {
+                swap(&mut self.players[p.index()], &mut *old);
+                Undo::Player(p, old)
+            }
+            Undo::Turn(mut old) => {
+                swap(&mut self.turn, &mut *old);
+                Undo::Turn(old)
+            }
+            Undo::RestrictedManaSet(mut old) => {
+                swap(&mut self.restricted_mana, &mut old);
+                Undo::RestrictedManaSet(old)
+            }
+            Undo::ManaFromPushed => {
+                let mana = self.mana_from.pop().expect("mana");
+                Undo::ManaFromRemoved(self.mana_from.len() as u32, Box::new(mana))
+            }
+            Undo::ManaFromSet(at, mut old) => {
+                swap(&mut self.mana_from[at as usize], &mut *old);
+                Undo::ManaFromSet(at, old)
+            }
+            Undo::ManaFromRemoved(at, old) => {
+                self.mana_from.insert(at as usize, *old);
+                Undo::ManaFromInserted(at)
+            }
+            Undo::ManaFromInserted(at) => Undo::ManaFromRemoved(at, Box::new(self.mana_from.remove(at as usize))),
+            Undo::ManaFromAll(mut old) => {
+                swap(&mut self.mana_from, &mut old);
+                Undo::ManaFromAll(old)
+            }
+            Undo::CounterStampsSet(mut old) => {
+                swap(&mut self.counter_stamps, &mut old);
+                Undo::CounterStampsSet(old)
+            }
+            Undo::ZoneInserted { slot, at } => {
+                let id = self.zones[slot as usize].remove(at as usize);
+                Undo::ZoneRemoved { slot, at, id }
+            }
+            Undo::ZoneRemoved { slot, at, id } => {
+                self.zones[slot as usize].insert(at as usize, id);
+                Undo::ZoneInserted { slot, at }
+            }
+            Undo::StackPushed => Undo::StackPopped(Box::new(self.stack.pop().expect("an item"))),
+            Undo::StackPopped(item) => {
+                self.stack.push(*item);
+                Undo::StackPushed
+            }
+            Undo::StackSet(at, mut old) => {
+                swap(&mut self.stack[at as usize], &mut *old);
+                Undo::StackSet(at, old)
+            }
+            Undo::EffectPushed => {
+                let effect = self.effects.pop().expect("an effect");
+                Undo::EffectRemoved(self.effects.len() as u32, Box::new(effect))
+            }
+            Undo::EffectRemoved(at, effect) => {
+                self.effects.insert(at as usize, *effect);
+                Undo::EffectInserted(at)
+            }
+            Undo::EffectInserted(at) => Undo::EffectRemoved(at, Box::new(self.effects.remove(at as usize))),
+            Undo::EffectSet(at, mut old) => {
+                swap(&mut self.effects[at as usize], &mut *old);
+                Undo::EffectSet(at, old)
+            }
+            Undo::PermissionPushed => {
+                let permission = self.permissions.pop().expect("a permission");
+                Undo::PermissionRemoved(self.permissions.len() as u32, Box::new(permission))
+            }
+            Undo::PermissionRemoved(at, p) => {
+                self.permissions.insert(at as usize, *p);
+                Undo::PermissionInserted(at)
+            }
+            Undo::PermissionInserted(at) => Undo::PermissionRemoved(at, Box::new(self.permissions.remove(at as usize))),
+            Undo::TriggerPushed => {
+                let trigger = self.triggers.pop().expect("a trigger");
+                Undo::TriggerRemoved(self.triggers.len() as u32, Box::new(trigger))
+            }
+            Undo::TriggerRemoved(at, trigger) => {
+                self.triggers.insert(at as usize, *trigger);
+                Undo::TriggerInserted(at)
+            }
+            Undo::TriggerInserted(at) => Undo::TriggerRemoved(at, Box::new(self.triggers.remove(at as usize))),
+            Undo::DelayedPushed => {
+                let delayed = self.delayed.pop().expect("delayed");
+                Undo::DelayedRemoved(self.delayed.len() as u32, Box::new(delayed))
+            }
+            Undo::DelayedRemoved(at, d) => {
+                self.delayed.insert(at as usize, *d);
+                Undo::DelayedInserted(at)
+            }
+            Undo::DelayedInserted(at) => Undo::DelayedRemoved(at, Box::new(self.delayed.remove(at as usize))),
+            Undo::LastKnownPushed => Undo::LastKnownPopped(Box::new(self.last_known.pop().expect("a row"))),
+            Undo::LastKnownPopped(row) => {
+                self.last_known.push(*row);
+                Undo::LastKnownPushed
+            }
+            Undo::LeftStackPushed => Undo::LeftStackPopped(Box::new(self.left_stack.pop().expect("an item"))),
+            Undo::LeftStackPopped(item) => {
+                self.left_stack.push(*item);
+                Undo::LeftStackPushed
+            }
+            Undo::CostReceiptPushed => Undo::CostReceiptPopped(Box::new(self.cost_receipts.pop().expect("receipt"))),
+            Undo::CostReceiptPopped(receipt) => {
+                self.cost_receipts.push(*receipt);
+                Undo::CostReceiptPushed
+            }
+            Undo::MembersPushed(len) => Undo::MembersPopped(self.members.split_off(len as usize)),
+            Undo::MembersPopped(objects) => {
+                let len = self.members.len() as u32;
+                self.members.extend(objects);
+                Undo::MembersPushed(len)
+            }
+            Undo::TargetsSpilled(len) => {
+                Undo::TargetsUnspilled(Box::new((self.spill_targets.split_off(len), self.spill_specs.split_off(len))))
+            }
+            Undo::TargetsUnspilled(spilled) => {
+                let len = self.spill_targets.len();
+                let (targets, specs) = *spilled;
+                self.spill_targets.extend(targets);
+                self.spill_specs.extend(specs);
+                Undo::TargetsSpilled(len)
+            }
+            Undo::SharesPushed(len) => Undo::SharesPopped(self.share_arena.split_off(len)),
+            Undo::SharesPopped(shares) => {
+                let len = self.share_arena.len();
+                self.share_arena.extend(shares);
+                Undo::SharesPushed(len)
+            }
+            Undo::MergesPushed(len) => Undo::MergesPopped(self.merges.split_off(len as usize)),
+            Undo::MergesPopped(merges) => {
+                let len = self.merges.len() as u32;
+                self.merges.extend(merges);
+                Undo::MergesPushed(len)
+            }
+            Undo::SourcesPushed(len) => Undo::SourcesPopped(self.merged_sources.split_off(len as usize)),
+            Undo::SourcesPopped(sources) => {
+                let len = self.merged_sources.len() as u32;
+                self.merged_sources.extend(sources);
+                Undo::SourcesPushed(len)
+            }
+            Undo::MergedObjectsSet(mut old) => {
+                swap(&mut self.merged_objects, &mut old);
+                Undo::MergedObjectsSet(old)
+            }
+            Undo::AttackersSet(mut old) => {
+                swap(&mut self.attackers, &mut old);
+                Undo::AttackersSet(old)
+            }
+            Undo::BlockersSet(mut old) => {
+                swap(&mut self.blockers, &mut old);
+                Undo::BlockersSet(old)
+            }
+            Undo::BlocksSet(mut old) => {
+                swap(&mut self.blocks, &mut old);
+                Undo::BlocksSet(old)
+            }
+            Undo::ExtraTurnsSet(mut old) => {
+                swap(&mut self.extra_turns, &mut old);
+                Undo::ExtraTurnsSet(old)
+            }
+            Undo::PhaseScheduleSet(mut old) => {
+                swap(&mut self.phase_schedule, &mut old);
+                Undo::PhaseScheduleSet(old)
+            }
+            Undo::LoopWatchSet(mut old) => {
+                swap(&mut self.loop_watch, &mut old);
+                Undo::LoopWatchSet(old)
+            }
+            Undo::LoopKeyPushed => {
+                let key = self.loop_keys.pop().expect("a key");
+                self.loop_index.remove(&key.key);
+                Undo::LoopKeyPopped(Box::new(key))
+            }
+            Undo::LoopKeyPopped(key) => {
+                self.loop_index.insert(key.key, self.loop_keys.len() as u32);
+                self.loop_keys.push(*key);
+                Undo::LoopKeyPushed
+            }
+            Undo::LoopKeyRounds(at, mut old) => {
+                swap(&mut self.loop_keys[at as usize].rounds, &mut old);
+                Undo::LoopKeyRounds(at, old)
+            }
+            Undo::LoopKeyWords(at, mut old) => {
+                swap(&mut self.loop_keys[at as usize].words, &mut old);
+                Undo::LoopKeyWords(at, old)
+            }
+            Undo::LoopKeysSet(mut old) => {
+                swap(&mut self.loop_keys, &mut old);
+                self.loop_index = self.loop_keys.iter().enumerate().map(|(at, k)| (k.key, at as u32)).collect();
+                Undo::LoopKeysSet(old)
+            }
+            Undo::StaticsSeen(mut old) => {
+                swap(&mut self.statics_seen, &mut old);
+                Undo::StaticsSeen(old)
+            }
+            Undo::ShownHands(mut old) => {
+                swap(&mut self.shown_hands, &mut old);
+                Undo::ShownHands(old)
+            }
+            Undo::FramePushed => Undo::FramePopped(Box::new(self.agenda.pop().expect("a frame"))),
+            Undo::FramePopped(frame) => {
+                self.agenda.push(*frame);
+                Undo::FramePushed
+            }
+            Undo::FrameRemoved(at, frame) => {
+                self.agenda.insert(at as usize, *frame);
+                Undo::FrameInserted(at)
+            }
+            Undo::FrameInserted(at) => Undo::FrameRemoved(at, Box::new(self.agenda.remove(at as usize))),
+            Undo::FrameSet(at, mut old) => {
+                swap(&mut self.agenda[at as usize], &mut *old);
+                Undo::FrameSet(at, old)
+            }
+            Undo::Rng(mut old) => {
+                swap(&mut self.rng, &mut *old);
+                Undo::Rng(old)
+            }
+            Undo::Timestamp(mut old) => {
+                swap(&mut self.next_timestamp, &mut old);
+                Undo::Timestamp(old)
+            }
+            Undo::Outcome(mut old) => {
+                swap(&mut self.outcome, &mut old);
+                Undo::Outcome(old)
+            }
+            Undo::Unsettled(mut old) => {
+                swap(&mut self.unsettled, &mut old);
+                Undo::Unsettled(old)
+            }
+        };
+        back
+    }
+
+    /// Undoes every write since `mark`.
     pub fn rollback(&mut self, mark: Mark) {
         assert!(mark.0 >= self.journal.base, "rolling back past what the journal still holds");
         while self.journal.base + self.journal.entries.len() as u32 > mark.0 {
@@ -2147,14 +2518,14 @@ impl GameState {
                 self.objects.pop();
             }
             Undo::ObjectPopped(obj) => self.objects.push(*obj),
-            Undo::Player(p, old) => self.players[p.index()] = old,
-            Undo::Turn(old) => self.turn = old,
+            Undo::Player(p, old) => self.players[p.index()] = *old,
+            Undo::Turn(old) => self.turn = *old,
             Undo::RestrictedManaSet(old) => self.restricted_mana = old,
             Undo::ManaFromPushed => {
                 self.mana_from.pop();
             }
-            Undo::ManaFromSet(at, old) => self.mana_from[at as usize] = old,
-            Undo::ManaFromRemoved(at, old) => self.mana_from.insert(at as usize, old),
+            Undo::ManaFromSet(at, old) => self.mana_from[at as usize] = *old,
+            Undo::ManaFromRemoved(at, old) => self.mana_from.insert(at as usize, *old),
             Undo::ManaFromInserted(at) => {
                 self.mana_from.remove(at as usize);
             }
@@ -2180,21 +2551,21 @@ impl GameState {
             Undo::PermissionPushed => {
                 self.permissions.pop();
             }
-            Undo::PermissionRemoved(at, p) => self.permissions.insert(at as usize, p),
+            Undo::PermissionRemoved(at, p) => self.permissions.insert(at as usize, *p),
             Undo::PermissionInserted(at) => {
                 self.permissions.remove(at as usize);
             }
             Undo::TriggerPushed => {
                 self.triggers.pop();
             }
-            Undo::TriggerRemoved(at, trigger) => self.triggers.insert(at as usize, trigger),
+            Undo::TriggerRemoved(at, trigger) => self.triggers.insert(at as usize, *trigger),
             Undo::TriggerInserted(at) => {
                 self.triggers.remove(at as usize);
             }
             Undo::DelayedPushed => {
                 self.delayed.pop();
             }
-            Undo::DelayedRemoved(at, d) => self.delayed.insert(at as usize, d),
+            Undo::DelayedRemoved(at, d) => self.delayed.insert(at as usize, *d),
             Undo::DelayedInserted(at) => {
                 self.delayed.remove(at as usize);
             }
@@ -2221,7 +2592,8 @@ impl GameState {
             Undo::SourcesPushed(len) => self.merged_sources.truncate(len as usize),
             Undo::SourcesPopped(sources) => self.merged_sources.extend(sources),
             Undo::MergedObjectsSet(old) => self.merged_objects = old,
-            Undo::TargetsUnspilled(targets, specs) => {
+            Undo::TargetsUnspilled(spilled) => {
+                let (targets, specs) = *spilled;
                 self.spill_targets.extend(targets);
                 self.spill_specs.extend(specs);
             }
@@ -2237,6 +2609,7 @@ impl GameState {
                 }
             }
             Undo::LoopKeyPopped(key) => {
+                let key = *key;
                 self.loop_index.insert(key.key, self.loop_keys.len() as u32);
                 self.loop_keys.push(key);
             }
@@ -2251,13 +2624,13 @@ impl GameState {
             Undo::FramePushed => {
                 self.agenda.pop();
             }
-            Undo::FramePopped(frame) => self.agenda.push(frame),
-            Undo::FrameRemoved(at, frame) => self.agenda.insert(at as usize, frame),
+            Undo::FramePopped(frame) => self.agenda.push(*frame),
+            Undo::FrameRemoved(at, frame) => self.agenda.insert(at as usize, *frame),
             Undo::FrameInserted(at) => {
                 self.agenda.remove(at as usize);
             }
-            Undo::FrameSet(at, old) => self.agenda[at as usize] = old,
-            Undo::Rng(old) => self.rng = old,
+            Undo::FrameSet(at, old) => self.agenda[at as usize] = *old,
+            Undo::Rng(old) => self.rng = *old,
             Undo::Timestamp(old) => self.next_timestamp = old,
             Undo::Outcome(old) => self.outcome = old,
             Undo::Unsettled(old) => self.unsettled = old,
@@ -2287,15 +2660,15 @@ impl GameState {
             Undo::Object(id, _) => Undo::Object(*id, Box::new(self.objects[id.index()])),
             Undo::ObjectPushed => Undo::ObjectPopped(Box::new(*self.objects.last().expect("an object"))),
             Undo::ObjectPopped(_) => Undo::ObjectPushed,
-            Undo::Player(p, _) => Undo::Player(*p, self.players[p.index()]),
-            Undo::Turn(_) => Undo::Turn(self.turn),
+            Undo::Player(p, _) => Undo::Player(*p, Box::new(self.players[p.index()])),
+            Undo::Turn(_) => Undo::Turn(Box::new(self.turn)),
             Undo::RestrictedManaSet(_) => Undo::RestrictedManaSet(self.restricted_mana.clone()),
             Undo::ManaFromPushed => {
-                Undo::ManaFromRemoved(self.mana_from.len() as u32 - 1, *self.mana_from.last().expect("mana"))
+                Undo::ManaFromRemoved(self.mana_from.len() as u32 - 1, Box::new(*self.mana_from.last().expect("mana")))
             }
-            Undo::ManaFromSet(at, _) => Undo::ManaFromSet(*at, self.mana_from[*at as usize]),
+            Undo::ManaFromSet(at, _) => Undo::ManaFromSet(*at, Box::new(self.mana_from[*at as usize])),
             Undo::ManaFromRemoved(at, _) => Undo::ManaFromInserted(*at),
-            Undo::ManaFromInserted(at) => Undo::ManaFromRemoved(*at, self.mana_from[*at as usize]),
+            Undo::ManaFromInserted(at) => Undo::ManaFromRemoved(*at, Box::new(self.mana_from[*at as usize])),
             Undo::ManaFromAll(_) => Undo::ManaFromAll(self.mana_from.clone()),
             Undo::CounterStampsSet(_) => Undo::CounterStampsSet(self.counter_stamps.clone()),
             Undo::ZoneInserted { slot, at } => {
@@ -2310,16 +2683,16 @@ impl GameState {
             Undo::EffectInserted(at) => Undo::EffectRemoved(*at, Box::new(self.effects[*at as usize])),
             Undo::EffectSet(at, _) => Undo::EffectSet(*at, Box::new(self.effects[*at as usize])),
             Undo::PermissionPushed => {
-                Undo::PermissionRemoved(self.permissions.len() as u32 - 1, *self.permissions.last().expect("a permission"))
+                Undo::PermissionRemoved(self.permissions.len() as u32 - 1, Box::new(*self.permissions.last().expect("a permission")))
             }
             Undo::PermissionRemoved(at, _) => Undo::PermissionInserted(*at),
-            Undo::PermissionInserted(at) => Undo::PermissionRemoved(*at, self.permissions[*at as usize]),
-            Undo::TriggerPushed => Undo::TriggerRemoved(self.triggers.len() as u32 - 1, *self.triggers.last().expect("a trigger")),
+            Undo::PermissionInserted(at) => Undo::PermissionRemoved(*at, Box::new(self.permissions[*at as usize])),
+            Undo::TriggerPushed => Undo::TriggerRemoved(self.triggers.len() as u32 - 1, Box::new(*self.triggers.last().expect("a trigger"))),
             Undo::TriggerRemoved(at, _) => Undo::TriggerInserted(*at),
-            Undo::TriggerInserted(at) => Undo::TriggerRemoved(*at, self.triggers[*at as usize]),
-            Undo::DelayedPushed => Undo::DelayedRemoved(self.delayed.len() as u32 - 1, *self.delayed.last().expect("delayed")),
+            Undo::TriggerInserted(at) => Undo::TriggerRemoved(*at, Box::new(self.triggers[*at as usize])),
+            Undo::DelayedPushed => Undo::DelayedRemoved(self.delayed.len() as u32 - 1, Box::new(*self.delayed.last().expect("delayed"))),
             Undo::DelayedRemoved(at, _) => Undo::DelayedInserted(*at),
-            Undo::DelayedInserted(at) => Undo::DelayedRemoved(*at, self.delayed[*at as usize]),
+            Undo::DelayedInserted(at) => Undo::DelayedRemoved(*at, Box::new(self.delayed[*at as usize])),
             Undo::LastKnownPushed => Undo::LastKnownPopped(Box::new(*self.last_known.last().expect("a row"))),
             Undo::LastKnownPopped(_) => Undo::LastKnownPushed,
             Undo::LeftStackPushed => Undo::LeftStackPopped(Box::new(*self.left_stack.last().expect("an item"))),
@@ -2328,10 +2701,10 @@ impl GameState {
             Undo::CostReceiptPopped(_) => Undo::CostReceiptPushed,
             Undo::MembersPushed(len) => Undo::MembersPopped(self.members[*len as usize..].to_vec()),
             Undo::MembersPopped(_) => Undo::MembersPushed(self.members.len() as u32),
-            Undo::TargetsSpilled(len) => Undo::TargetsUnspilled(
+            Undo::TargetsSpilled(len) => Undo::TargetsUnspilled(Box::new((
                 self.spill_targets[*len..].to_vec(),
                 self.spill_specs[*len..].to_vec(),
-            ),
+            ))),
             Undo::SharesPushed(len) => Undo::SharesPopped(self.share_arena[*len..].to_vec()),
             Undo::SharesPopped(_) => Undo::SharesPushed(self.share_arena.len()),
             Undo::MergesPushed(len) => Undo::MergesPopped(self.merges[*len as usize..].to_vec()),
@@ -2346,19 +2719,19 @@ impl GameState {
             Undo::ExtraTurnsSet(_) => Undo::ExtraTurnsSet(self.extra_turns.clone()),
             Undo::PhaseScheduleSet(_) => Undo::PhaseScheduleSet(self.phase_schedule.clone()),
             Undo::LoopWatchSet(_) => Undo::LoopWatchSet(self.loop_watch.clone()),
-            Undo::LoopKeyPushed => Undo::LoopKeyPopped(self.loop_keys.last().expect("a key").clone()),
+            Undo::LoopKeyPushed => Undo::LoopKeyPopped(Box::new(self.loop_keys.last().expect("a key").clone())),
             Undo::LoopKeyPopped(_) => Undo::LoopKeyPushed,
             Undo::LoopKeyRounds(at, _) => Undo::LoopKeyRounds(*at, self.loop_keys[*at as usize].rounds),
             Undo::LoopKeyWords(at, _) => Undo::LoopKeyWords(*at, self.loop_keys[*at as usize].words.clone()),
             Undo::LoopKeysSet(_) => Undo::LoopKeysSet(self.loop_keys.clone()),
             Undo::StaticsSeen(_) => Undo::StaticsSeen(self.statics_seen),
             Undo::ShownHands(_) => Undo::ShownHands(self.shown_hands),
-            Undo::FramePushed => Undo::FramePopped(self.agenda.last().expect("a frame").clone()),
+            Undo::FramePushed => Undo::FramePopped(Box::new(self.agenda.last().expect("a frame").clone())),
             Undo::FramePopped(_) => Undo::FramePushed,
             Undo::FrameRemoved(at, _) => Undo::FrameInserted(*at),
-            Undo::FrameInserted(at) => Undo::FrameRemoved(*at, self.agenda[*at as usize].clone()),
-            Undo::FrameSet(at, _) => Undo::FrameSet(*at, self.agenda[*at as usize].clone()),
-            Undo::Rng(_) => Undo::Rng(self.rng),
+            Undo::FrameInserted(at) => Undo::FrameRemoved(*at, Box::new(self.agenda[*at as usize].clone())),
+            Undo::FrameSet(at, _) => Undo::FrameSet(*at, Box::new(self.agenda[*at as usize].clone())),
+            Undo::Rng(_) => Undo::Rng(Box::new(self.rng)),
             Undo::Timestamp(_) => Undo::Timestamp(self.next_timestamp),
             Undo::Outcome(_) => Undo::Outcome(self.outcome),
             Undo::Unsettled(_) => Undo::Unsettled(self.unsettled),
@@ -2378,7 +2751,7 @@ mod tests {
     use super::*;
 
     fn item() -> StackItem {
-        StackItem { event_amount: None,
+        StackItem { chosen: None, event_amount: None,
             kind: StackKind::Spell,
             object: ObjectId(1),
             ability: AbilityRef { card: CardId(0), index: 0 },
@@ -2401,7 +2774,7 @@ mod tests {
             shares: StackItem::NO_SHARES,
             opponent_choosing: None,
             spill: 0,
-            exile_instead: ExileInstead::Never,
+            exile_instead: ExileInsteads::NONE,
             flashback: false,
             attacking: false,
             since: 0,
@@ -2416,6 +2789,79 @@ mod tests {
 
     /// A library reordered for a search's world, after the journal's tail took cards from it and put them back: rolling the
     /// tail back lays the library out in the new order, every object once, and an object the tail made keeps its place.
+    /// An entry stays small: the journal and every node of a search's game-log tree are vectors of them.
+    #[test]
+    fn an_undo_entry_is_no_bigger_than_a_list_and_its_place() {
+        assert!(std::mem::size_of::<Undo>() <= 32, "an undo entry is {} bytes: box what grew", std::mem::size_of::<Undo>());
+    }
+
+    /// Turning an entry back is its inverse then its undo, both ways through a journal of many kinds of write: the
+    /// same entry (as it prints) and the same state at every step.
+    #[test]
+    fn turning_an_entry_back_is_its_inverse_then_its_undo() {
+        let mut s = GameState::new(2, 1);
+        let mark = s.mark();
+        let a = s.push_obj(Obj::new(CardId(4), PlayerId(0), Zone::BATTLEFIELD));
+        let b = s.push_obj(Obj::new(CardId(5), PlayerId(1), Zone::BATTLEFIELD));
+        s.zone_push(Zone::BATTLEFIELD, a);
+        s.zone_push(Zone::BATTLEFIELD, b);
+        s.zone_remove(Zone::BATTLEFIELD, a);
+        s.zone_insert(Zone::BATTLEFIELD, 0, a);
+        s.update_obj(a, |o| o.timestamp = 9);
+        s.update_obj(a, |o| o.timestamp = 11);
+        s.update_player(PlayerId(1), |p| p.life -= 3);
+        s.update_turn(|t| t.number += 1);
+        s.stack_push(item());
+        s.stack_set(0, StackItem { x: 2, ..item() });
+        s.stack_push(item());
+        s.stack_pop();
+        s.frame_push(Frame::new(FrameKind::Opening));
+        s.frame_push(Frame::new(FrameKind::Opening));
+        s.update_frame(0, |f| f.stage = 3);
+        s.update_frame(1, |f| f.answers.push((None, Answer::Pass)));
+        s.frame_remove(0);
+        s.frame_pop();
+        s.random(100);
+        s.timestamp();
+        s.members_push(&[a, b]);
+        s.cost_receipt_push(CostReceiptDetails { origin: None, component: 1, part: CostPart::Discard(2) });
+        s.set_blockers(vec![b]);
+        s.set_shown_hands(1);
+        s.see_statics();
+        s.clear_unsettled();
+        s.set_unsettled();
+        let at = s.loop_key_entry(77);
+        s.set_loop_rounds(at, 2);
+        s.set_loop_words(at, vec![1, 2, 3]);
+        s.loop_keys_clear();
+        let b2 = s.push_obj(Obj::new(CardId(6), PlayerId(1), Zone::BATTLEFIELD));
+        s.pop_obj(b2);
+        assert!(s.mark().0 - mark.0 > 30, "a journal of many writes");
+
+        let mut copied = s.clone_with_journal();
+        let mut turned = s.clone_with_journal();
+        let mut redos = Vec::new();
+        while turned.mark() != mark {
+            let entry = copied.journal.entries.pop().expect("an entry");
+            let inverse = copied.inverse(&entry);
+            copied.undo(entry);
+            let entry = turned.journal.entries.pop().expect("an entry");
+            let back = turned.turn_back(entry);
+            assert_eq!(format!("{back:?}"), format!("{inverse:?}"));
+            assert!(copied == turned, "undone alike");
+            redos.push(back);
+        }
+        assert!(turned == GameState::new(2, 1), "back at the start");
+        for redo in redos.into_iter().rev() {
+            let inverse = copied.inverse(&redo);
+            copied.undo(redo.clone());
+            let back = turned.turn_back(redo);
+            assert_eq!(format!("{back:?}"), format!("{inverse:?}"));
+            assert!(copied == turned, "redone alike");
+        }
+        assert!(turned == s, "and forward again to where it was");
+    }
+
     #[test]
     fn a_reordered_library_rolls_back_in_its_new_order() {
         let mut s = GameState::new(2, 1);
@@ -2458,9 +2904,9 @@ mod tests {
         }));
         let clone = state.clone_with_journal();
         assert_eq!(clone.chosen_subtype_pair(by), Some([Subtype::Forest, Subtype::Island]));
-        let (undos, redos) = state.step_back(mark);
+        let redos = state.step_back(mark);
         assert_eq!(state.chosen_subtype_pair(by), None);
-        state.step_forward(undos, redos);
+        state.step_forward(redos);
         assert_eq!(state.chosen_subtype_pair(by), Some([Subtype::Forest, Subtype::Island]));
     }
 
@@ -2472,9 +2918,9 @@ mod tests {
         let id = state.cost_receipt_push(receipt) as usize;
         assert_eq!(state.cost_receipts[id], receipt);
         let mut copy = state.clone_with_journal();
-        let (undos, redos) = state.step_back(mark);
+        let redos = state.step_back(mark);
         assert!(state.cost_receipts.is_empty());
-        state.step_forward(undos, redos);
+        state.step_forward(redos);
         assert_eq!(state.cost_receipts[id], receipt);
         copy.rollback(mark);
         assert!(copy.cost_receipts.is_empty());
@@ -2531,9 +2977,9 @@ mod tests {
         assert_eq!(values.extra_texts_with_exclusions().filter(|&(_, e)| e == CdaExclusions::PT).count(), 512);
         assert_eq!(values.extra_texts_with_exclusions().last(), Some((text, CdaExclusions::NONE)));
         let after = s.clone_with_journal();
-        let (undos, redos) = s.step_back(mark);
+        let redos = s.step_back(mark);
         assert!(s == before && s.obj(id).copy.is_none());
-        s.step_forward(undos, redos);
+        s.step_forward(redos);
         assert!(s == after);
         assert_eq!(s.obj(id).copy, Some(values));
         s.rollback(mark);
@@ -2636,20 +3082,20 @@ mod tests {
         s.add_mana(p, Mana::R, 1, src, Some(ManaRestriction::GainsHaste), ManaLasts::Step, false);
         s.add_mana(p, Mana::G, 1, src, Some(ManaRestriction::GainsHaste), ManaLasts::Step, false);
 
-        s.empty_mana_keeping(p, ManaLasts::Step, red);
+        s.empty_mana_keeping(p, ManaLasts::Step, red, None);
         assert_eq!((s.player(p).pool.get(Mana::R), s.player(p).pool.get(Mana::G)), (4, 0));
         assert_eq!(s.player(p).lasting.get(Mana::R), 2);
         assert!(s.has_restricted_mana(p));
 
         // The turn ends: the {R}{R} that lasted until then is kept as ordinary mana, its own duration over, joining the
         // ordinary {R} from the same source in one entry.
-        s.empty_mana_keeping(p, ManaLasts::Turn, red);
+        s.empty_mana_keeping(p, ManaLasts::Turn, red, None);
         assert_eq!(s.player(p).pool.get(Mana::R), 4);
         assert_eq!(s.player(p).lasting.get(Mana::R), 0);
         let mut ordinary: Vec<_> = s.mana_from_of(p).filter(|e| e.restriction.is_none()).map(|e| (e.source, e.lasts, e.pool.get(Mana::R))).collect();
         ordinary.sort_by_key(|e| e.0);
         assert_eq!(ordinary, vec![(src, ManaLasts::Step, 1), (ObjectId(2), ManaLasts::Step, 3)]);
-        s.empty_mana_keeping(p, ManaLasts::Step, red);
+        s.empty_mana_keeping(p, ManaLasts::Step, red, None);
         assert_eq!(s.mana_from_of(p).filter(|e| e.restriction.is_none()).count(), 2);
         let restricted: Vec<_> = s.mana_from_of(p).filter(|e| e.restriction.is_some()).map(|e| (e.pool.get(Mana::R), e.pool.get(Mana::G))).collect();
         assert_eq!(restricted, vec![(1, 0)]);

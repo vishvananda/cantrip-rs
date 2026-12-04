@@ -151,6 +151,24 @@ static BEAR: CardDef = CardDef {
     ..CardDef::BLANK
 };
 
+/// "As this creature is turned face up, put four +1/+1 counters on it." (CR 708.11): Bubble Smuggler's.
+fn four_counters(g: &mut dyn cantrip_api::Game, asker: &Asker) {
+    g.add_counters(asker.source, CounterKind::PlusOne, 4);
+}
+
+/// A 2/1 with disguise {1}{U} and that ability.
+static BUBBLER: CardDef = CardDef {
+    name: "Morph Test Bubbler",
+    cost: mana("{1}{U}"),
+    types: TypeSet::of(&[CardType::Creature]),
+    power: Some(2),
+    toughness: Some(1),
+    text: "Disguise {1}{U}\nAs this creature is turned face up, put four +1/+1 counters on it.",
+    ways: &[face_down_way(WayKind::Disguise, Cost::mana(mana("{1}{U}")), "Disguise {1}{U}")],
+    as_turned_face_up: Some(four_counters),
+    ..CardDef::BLANK
+};
+
 fn creature(_: &dyn LayerQuery, _: ObjectId, _: ObjectId, c: &Chars) -> bool {
     c.is(CardType::Creature)
 }
@@ -195,7 +213,7 @@ fn cx(game: &mut Game) -> Cx<'_> {
 
 /// Your main phase with priority and an empty stack.
 fn game() -> Game {
-    let table: &'static CardTable = Box::leak(Box::new(CardTable::new([&FILLER, &SKYWARDEN, &GROWER, &MASK, &CUTTHROAT, &SWELLER, &BIRD_FLASH, &CREATURE_FLASH, &COLORLESS_FROM_TOP, &WHITE_FROM_TOP, &NO_WHITE, &NO_COLORLESS, &CASTER, &BEAR, &HUMBLER, &SHROUDER, &WATCHER])));
+    let table: &'static CardTable = Box::leak(Box::new(CardTable::new([&FILLER, &SKYWARDEN, &GROWER, &MASK, &CUTTHROAT, &SWELLER, &BIRD_FLASH, &CREATURE_FLASH, &COLORLESS_FROM_TOP, &WHITE_FROM_TOP, &NO_WHITE, &NO_COLORLESS, &CASTER, &BEAR, &HUMBLER, &SHROUDER, &WATCHER, &BUBBLER, &REDUCER])));
     let deck = || vec![table.id_of(&FILLER); 20];
     let mut g = Game::new(table, &Setup { decks: vec![deck(), deck()], ..Default::default() });
     while !g.state.agenda.is_empty() {
@@ -412,6 +430,38 @@ fn a_megamorph_turned_up_for_its_megamorph_cost_gets_a_counter() {
     let put_at = g.log.iter().position(|r| matches!(r.event, Event::CountersPut { object, .. } if object == permanent)).expect("the counter");
     let up_at = g.log.iter().position(|r| matches!(r.event, Event::TurnedFaceUp { permanent: p, .. } if p == permanent)).expect("turned up");
     assert!(put_at < up_at);
+}
+
+/// CR 708.11: "As this permanent is turned face up" is applied while it is turned up, by the special action or by an effect, so
+/// what triggers on its being turned up sees the counters; a permanent that has lost all its abilities (CR 613.1f) has none.
+#[test]
+fn an_as_turned_face_up_ability_is_applied_as_it_is_turned_up_by_any_means() {
+    let mut g = game();
+    let card = put(&mut g, &BUBBLER, Zone::hand(YOU));
+    add(&mut g, Mana::C, 3);
+    let spell = cast_face_down(&mut g, card);
+    resolve_all(&mut g);
+    let permanent = g.state.obj(spell).became.expect("it resolved");
+    assert_eq!(g.state.obj(permanent).counters(CounterKind::PlusOne), 0, "face down it has no abilities");
+    add(&mut g, Mana::U, 1);
+    add(&mut g, Mana::C, 1);
+    let option = turn_up_option(&mut g, permanent, TurnUp::Disguise).expect("turning it face up is offered");
+    take(&mut g, &option);
+    assert_eq!(g.state.obj(permanent).counters(CounterKind::PlusOne), 4);
+    assert_eq!((g.chars(permanent).power, g.chars(permanent).toughness), (Some(6), Some(5)));
+    let put_at = g.log.iter().position(|r| matches!(r.event, Event::CountersPut { object, .. } if object == permanent)).expect("the counters");
+    let up_at = g.log.iter().position(|r| matches!(r.event, Event::TurnedFaceUp { permanent: p, .. } if p == permanent)).expect("turned up");
+    assert!(put_at < up_at, "put as it is turned up, not afterward");
+    // Manifested, then turned up by an effect: the ability counts the same.
+    let manifested = manifest(&mut g, &BUBBLER);
+    crate::ops::turn_face_up(&mut cx(&mut g), manifested, YOU);
+    assert_eq!(g.state.obj(manifested).counters(CounterKind::PlusOne), 4);
+    // Losing all abilities, it would have none face up (CR 708.11, 613.1f).
+    let silenced = manifest(&mut g, &BUBBLER);
+    loses_all_abilities_now(&mut g, silenced);
+    crate::ops::turn_face_up(&mut cx(&mut g), silenced, YOU);
+    assert!(!g.state.obj(silenced).face_down);
+    assert_eq!(g.state.obj(silenced).counters(CounterKind::PlusOne), 0);
 }
 
 /// CR 701.40b-c, 702.37b: a manifested megamorph card turned face up for its mana cost gets no counter; turned face up for
@@ -949,4 +999,240 @@ fn a_cloaked_sorcery_that_cant_be_turned_face_up_is_not_revealed_by_an_effect() 
     crate::ops::turn_face_up(&mut cx(&mut g), cloaked, THEM);
     assert!(g.state.obj(cloaked).face_down);
     assert!(revealed(&g));
+}
+
+/// `n` of `mana` in your pool that may be spent only as `restriction` says (CR 106.6).
+fn add_restricted(g: &mut Game, mana: Mana, n: u32, restriction: ManaRestriction) {
+    let source = g.state.zone(Zone::library(YOU))[0];
+    g.state.add_mana(YOU, mana, n, source, Some(restriction), ManaLasts::Step, false);
+    reoffer(g);
+}
+
+/// A Skywarden cast face down (for unrestricted {3}) and resolved: a face-down permanent that turns up for {3}{W}.
+fn face_down_skywarden() -> (Game, ObjectId) {
+    let mut g = game();
+    let card = put(&mut g, &SKYWARDEN, Zone::hand(YOU));
+    add(&mut g, Mana::C, 3);
+    let spell = cast_face_down(&mut g, card);
+    resolve_all(&mut g);
+    let permanent = g.state.obj(spell).became.expect("it resolved");
+    (g, permanent)
+}
+
+/// CR 106.6, 116.2b, 702.37e: mana to be spent only to turn permanents face up pays the morph cost of a face-down permanent,
+/// and "turn creatures face up" does too, since a face-down permanent is a creature (CR 708.2); the special action takes the
+/// pool exactly as unrestricted mana does.
+#[test]
+fn mana_for_turning_face_up_pays_a_morph_cost() {
+    for restriction in [ManaRestriction::TURN_FACE_UP, ManaRestriction::TURN_CREATURES_FACE_UP, ManaRestriction::ENCHANTMENT_SPELLS_OR_UNLOCKING_DOORS_OR_TURNING_UP] {
+        let (mut g, permanent) = face_down_skywarden();
+        add_restricted(&mut g, Mana::W, 1, restriction);
+        add_restricted(&mut g, Mana::C, 3, restriction);
+        let option = turn_up_option(&mut g, permanent, TurnUp::Morph).unwrap_or_else(|| panic!("{} pays for turning it up", restriction.name()));
+        take(&mut g, &option);
+        assert!(!g.state.obj(permanent).face_down, "{}", restriction.name());
+        assert_eq!(g.state.player(YOU).pool.total() + g.state.restricted_of(YOU).map(|(_, pool)| pool.total()).sum::<u32>(), 0, "{}", restriction.name());
+    }
+}
+
+/// CR 106.6: mana that names other things is no help to turning a permanent face up: not that for enchantment spells, nor
+/// that for unlocking doors, nor that for creature spells.
+#[test]
+fn mana_for_something_else_does_not_pay_for_turning_face_up() {
+    for restriction in [ManaRestriction::ENCHANTMENT_SPELLS, ManaRestriction::UNLOCK_DOORS, ManaRestriction::CREATURE_SPELLS, ManaRestriction::ABILITIES] {
+        let (mut g, permanent) = face_down_skywarden();
+        add_restricted(&mut g, Mana::W, 1, restriction);
+        add_restricted(&mut g, Mana::C, 3, restriction);
+        assert!(turn_up_option(&mut g, permanent, TurnUp::Morph).is_none(), "{} does not pay for turning it up", restriction.name());
+    }
+}
+
+/// CR 106.6: mana to be spent only to turn permanents face up pays for nothing else: not the {1} of a creature spell, with
+/// the face-down permanent on the battlefield.
+#[test]
+fn mana_for_turning_face_up_casts_no_spell() {
+    let (mut g, _) = face_down_skywarden();
+    let bear = put(&mut g, &BEAR, Zone::hand(YOU));
+    add_restricted(&mut g, Mana::C, 3, ManaRestriction::TURN_FACE_UP);
+    assert!(!options(&mut g).iter().any(|o| o.kind == ActionKind::CastSpell && o.source == Some(bear)));
+}
+
+/// CR 106.6, 708.4, 702.37c: mana to be spent only to cast face-down spells pays the {3} of casting a morph card face down
+/// (and "turn creatures face up" with it, as a union), and the spell is face down on the stack where the payment is judged
+/// again.
+#[test]
+fn mana_for_face_down_spells_casts_a_card_face_down() {
+    for restriction in [ManaRestriction::FACE_DOWN_SPELLS, ManaRestriction::FACE_DOWN_SPELLS_OR_TURNING_CREATURES_FACE_UP] {
+        let mut g = game();
+        let card = put(&mut g, &SKYWARDEN, Zone::hand(YOU));
+        add_restricted(&mut g, Mana::C, 3, restriction);
+        let spell = cast_face_down(&mut g, card);
+        assert!(g.state.obj(spell).face_down, "{}", restriction.name());
+        assert_eq!(g.state.restricted_of(YOU).map(|(_, pool)| pool.total()).sum::<u32>(), 0, "{}", restriction.name());
+    }
+}
+
+/// CR 106.6, 708.4: it pays for no other spell: not the face-up cast of the same card (CR 601.2, whose cost is {4}{W}), nor a
+/// spell that is not a morph card at all.
+#[test]
+fn mana_for_face_down_spells_pays_no_face_up_spell() {
+    let mut g = game();
+    let card = put(&mut g, &SKYWARDEN, Zone::hand(YOU));
+    let bear = put(&mut g, &BEAR, Zone::hand(YOU));
+    add_restricted(&mut g, Mana::W, 1, ManaRestriction::FACE_DOWN_SPELLS);
+    add_restricted(&mut g, Mana::C, 4, ManaRestriction::FACE_DOWN_SPELLS);
+    let options = options(&mut g);
+    assert!(options.iter().any(|o| o.kind == ActionKind::CastSpell && o.source == Some(card) && o.index == 1), "face down is paid");
+    assert!(!options.iter().any(|o| o.kind == ActionKind::CastSpell && o.source == Some(card) && o.index == 0), "face up is not");
+    assert!(!options.iter().any(|o| o.kind == ActionKind::CastSpell && o.source == Some(bear)), "a spell that is not face down is not");
+}
+
+/// CR 106.6, 116.2b: it does not turn a permanent face up either, which is a special action and not casting a spell.
+#[test]
+fn mana_for_face_down_spells_does_not_turn_a_permanent_face_up() {
+    let (mut g, permanent) = face_down_skywarden();
+    add_restricted(&mut g, Mana::W, 1, ManaRestriction::FACE_DOWN_SPELLS);
+    add_restricted(&mut g, Mana::C, 3, ManaRestriction::FACE_DOWN_SPELLS);
+    assert!(turn_up_option(&mut g, permanent, TurnUp::Morph).is_none());
+}
+
+/// CR 106.6, 708.2: the union with turning creatures face up also turns a face-down creature up, as one of its parts.
+#[test]
+fn mana_for_face_down_spells_or_turning_creatures_face_up_does_both() {
+    let (mut g, permanent) = face_down_skywarden();
+    add_restricted(&mut g, Mana::W, 1, ManaRestriction::FACE_DOWN_SPELLS_OR_TURNING_CREATURES_FACE_UP);
+    add_restricted(&mut g, Mana::C, 3, ManaRestriction::FACE_DOWN_SPELLS_OR_TURNING_CREATURES_FACE_UP);
+    let option = turn_up_option(&mut g, permanent, TurnUp::Morph).expect("it pays for turning the creature up");
+    take(&mut g, &option);
+    assert!(!g.state.obj(permanent).face_down);
+}
+
+/// "This cost is reduced by {1} for each instant and sorcery card in your graveyard" (Fugitive Codebreaker's disguise).
+fn less_per_instant_or_sorcery_in_your_graveyard(q: &dyn Query, _: ObjectId, player: PlayerId, _: Costed, _: &[Target]) -> CostDelta {
+    let n = q.state().zone(Zone::graveyard(player)).iter().filter(|&&id| q.chars(id).is(CardType::Instant) || q.chars(id).is(CardType::Sorcery)).count();
+    CostDelta::less(n as u32)
+}
+
+/// "Disguise {3}{W}. This cost is reduced by {1} for each instant and sorcery card in your graveyard": a 4/5 for {4}{W}.
+static REDUCER: CardDef = CardDef {
+    name: "Morph Test Reducer",
+    cost: mana("{4}{W}"),
+    types: TypeSet::of(&[CardType::Creature]),
+    power: Some(4),
+    toughness: Some(5),
+    text: "Disguise {3}{W}. This cost is reduced by {1} for each instant and sorcery card in your graveyard.",
+    ways: &[face_down_way(WayKind::Disguise, Cost::mana(mana("{3}{W}")), "Disguise {3}{W}").turn_up_change(less_per_instant_or_sorcery_in_your_graveyard)],
+    ..CardDef::BLANK
+};
+
+/// A reduced disguise cost's permanent, cast face down for {3} and resolved, with `spells` instants in its owner's graveyard.
+fn face_down_reducer(spells: usize) -> (Game, ObjectId) {
+    let mut g = game();
+    let card = put(&mut g, &REDUCER, Zone::hand(YOU));
+    add(&mut g, Mana::C, 3);
+    let spell = cast_face_down(&mut g, card);
+    resolve_all(&mut g);
+    let permanent = g.state.obj(spell).became.expect("it resolved");
+    for _ in 0..spells {
+        put(&mut g, &CASTER, Zone::graveyard(YOU));
+    }
+    (g, permanent)
+}
+
+/// CR 702.168a, 702.168d, 118.7a: the card's own reduction of its disguise cost applies as the face-down permanent is turned
+/// face up: with two instants or sorceries in the graveyard {3}{W} costs {1}{W}, and only the generic mana is reduced.
+#[test]
+fn a_cards_own_reduction_of_its_turn_up_cost_applies_when_it_is_turned_up() {
+    let (mut g, permanent) = face_down_reducer(2);
+    add(&mut g, Mana::W, 1);
+    add(&mut g, Mana::C, 1);
+    let option = turn_up_option(&mut g, permanent, TurnUp::Disguise).expect("{1}{W} turns it up after the reduction");
+    take(&mut g, &option);
+    assert!(!g.state.obj(permanent).face_down);
+    assert_eq!(g.state.player(YOU).pool.total(), 0, "it paid {{1}}{{W}} and no more");
+}
+
+/// CR 118.7a: the reduction never takes the colored {W} off, however many cards are in the graveyard (the cost is {W}, and a
+/// pool of generic mana alone does not pay it); and an unreduced cost is not paid with less.
+#[test]
+fn a_reduction_of_the_turn_up_cost_leaves_its_colored_mana() {
+    let (mut g, permanent) = face_down_reducer(5);
+    add(&mut g, Mana::C, 3);
+    assert!(turn_up_option(&mut g, permanent, TurnUp::Disguise).is_none());
+    add(&mut g, Mana::W, 1);
+    let option = turn_up_option(&mut g, permanent, TurnUp::Disguise).expect("{W} turns it up");
+    take(&mut g, &option);
+    assert!(!g.state.obj(permanent).face_down);
+    assert_eq!(g.state.player(YOU).pool.total(), 3, "five cards reduce {{3}}{{W}} to {{W}}: it paid one mana");
+}
+
+/// CR 702.168d: with no instants or sorceries the cost is the printed {3}{W}, and a pool of {1}{W} does not turn it up.
+#[test]
+fn a_turn_up_cost_nothing_reduces_is_the_printed_cost() {
+    let (mut g, permanent) = face_down_reducer(0);
+    add(&mut g, Mana::W, 1);
+    add(&mut g, Mana::C, 1);
+    assert!(turn_up_option(&mut g, permanent, TurnUp::Disguise).is_none());
+    add(&mut g, Mana::C, 2);
+    assert!(turn_up_option(&mut g, permanent, TurnUp::Disguise).is_some());
+}
+
+/// CR 702.168b, 601.2f: the reduction is of "this cost", the disguise cost to turn it up, and of nothing else of the card: not
+/// the {3} of casting it face down, nor the {4}{W} of casting it face up.
+#[test]
+fn a_reduction_of_the_turn_up_cost_leaves_casting_the_card_alone() {
+    let mut g = game();
+    let card = put(&mut g, &REDUCER, Zone::hand(YOU));
+    for _ in 0..3 {
+        put(&mut g, &CASTER, Zone::graveyard(YOU));
+    }
+    add(&mut g, Mana::W, 1);
+    add(&mut g, Mana::C, 1);
+    assert!(face_down_cast(&mut g, card).is_none(), "casting it face down is still {{3}}");
+    let options = options(&mut g);
+    assert!(!options.iter().any(|o| o.kind == ActionKind::CastSpell && o.source == Some(card)), "casting it face up is still {{4}}{{W}}");
+}
+
+/// CR 118.7, 116.2: the menu row for turning it up says what it costs now, once something changes it: {1}{W} for two cards.
+#[test]
+fn the_turn_up_row_says_what_the_reduced_cost_is() {
+    let (mut g, permanent) = face_down_reducer(2);
+    let option = turn_up_option(&mut g, permanent, TurnUp::Disguise);
+    assert!(option.is_none(), "nothing in the pool pays for it");
+    let ability = g.chars(permanent).abilities().position(|a| g.cards.turn_up(a) == Some(TurnUp::Disguise)).expect("the turn-up ability");
+    assert_eq!(crate::special_action_costs(&g, YOU, permanent, ability as u8), Some(mana("{1}{W}")));
+}
+
+/// CR 708.2a: put onto the battlefield face down neither manifested nor cloaked (`FaceDown::Bare`: Yarus, Roar of the Old
+/// Gods), a card is a 2/2 creature with no name and no text, turned face up for its morph cost (CR 702.37e) and never for
+/// its mana cost (CR 701.40b is a manifested permanent's); a card with no morph or disguise ability has no way up of its own,
+/// and an effect turns it up all the same.
+#[test]
+fn a_card_put_face_down_bare_turns_up_only_by_morph_or_an_effect() {
+    let mut g = game();
+    let card = put(&mut g, &SKYWARDEN, Zone::library(YOU));
+    let down = cantrip_api::Game::put_onto_battlefield_face_down(&mut cx(&mut g), card, YOU, FaceDown::Bare, false)
+        .expect("nothing is asked")
+        .expect("it enters face down");
+    let chars = g.chars(down);
+    assert_eq!((chars.name, chars.power, chars.toughness), ("", Some(2), Some(2)));
+    assert!(chars.is(CardType::Creature) && !chars.has(Keyword::Flying));
+    add(&mut g, Mana::W, 2);
+    add(&mut g, Mana::C, 4);
+    assert!(turn_up_option(&mut g, down, TurnUp::ManaCost).is_none(), "it was not manifested");
+    let option = turn_up_option(&mut g, down, TurnUp::Morph).expect("its morph cost is offered");
+    take(&mut g, &option);
+    assert_eq!(g.chars(down).name, "Morph Test Skywarden");
+
+    let mut g = game();
+    let card = put(&mut g, &BEAR, Zone::library(YOU));
+    let down = cantrip_api::Game::put_onto_battlefield_face_down(&mut cx(&mut g), card, YOU, FaceDown::Bare, false)
+        .expect("nothing is asked")
+        .expect("it enters face down");
+    add(&mut g, Mana::G, 4);
+    assert!(turn_up_option(&mut g, down, TurnUp::ManaCost).is_none());
+    assert!(turn_up_option(&mut g, down, TurnUp::Morph).is_none());
+    crate::ops::turn_face_up(&mut cx(&mut g), down, YOU);
+    assert!(!g.state.obj(down).face_down);
+    assert_eq!(g.chars(down).name, BEAR.name);
 }

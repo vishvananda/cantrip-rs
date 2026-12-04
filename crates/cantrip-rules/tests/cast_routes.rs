@@ -21,6 +21,9 @@ static PROBE_SPELL: CardDef = CardDef {
     ..CardDef::BLANK
 };
 
+/// A spell with a waterbend cost of its own, "waterbend {1}" besides its mana cost of {2}.
+static BENDER_SPELL: CardDef = CardDef { name: "Route Bender", additional_cost: Some(Cost::waterbend(1, 0)), ..PROBE_SPELL };
+
 /// An alternative cost that names no zone (Force of Will's): open from wherever a permission has the card cast.
 static HAND_WAY: WayDef = WayDef {
     text: "hand-named cost",
@@ -33,6 +36,7 @@ static HAND_WAY: WayDef = WayDef {
     enters_attacking: false,
     kind: WayKind::Other,
     turn_up: Cost::NONE,
+    turn_up_change: None,
 };
 
 /// One that casts it from its owner's graveyard only.
@@ -47,6 +51,7 @@ static GRAVEYARD_WAY: WayDef = WayDef {
     enters_attacking: false,
     kind: WayKind::Other,
     turn_up: Cost::NONE,
+    turn_up_change: None,
 };
 
 static WAY_SPELL: CardDef = CardDef { name: "Route Way Probe", ways: &[HAND_WAY, GRAVEYARD_WAY], ..PROBE_SPELL };
@@ -192,17 +197,17 @@ static ROUTE_DISCARD_WAY: WayDef = WayDef { text: "Discard a material", cost: Co
 static ROUTE_DISCARD_SPELL: CardDef = CardDef { name: "Route Discard Spell", ways: &[ROUTE_DISCARD_WAY], ..PROBE_SPELL };
 static ROUTE_GRAVEYARD_PERMISSION: CardDef = CardDef {
     name: "Route Graveyard Permission", types: TypeSet::of(&[CardType::Artifact]),
-    exile_casts: &[ExileCast { text: "Cast with graveyard exile", from: ZoneKind::Exile, allows: any_card, additional: Cost { exile_from_graveyard: 1, ..Cost::NONE }, any_type: false, any_color: false, lands: false, life_for_mana_value: false, instead: None }], ..CardDef::BLANK
+    exile_casts: &[ExileCast { text: "Cast with graveyard exile", from: ZoneKind::Exile, allows: any_card, additional: Cost { exile_from_graveyard: 1, ..Cost::NONE }, any_type: false, any_color: false, lands: false, life_for_mana_value: false, instead: None, spell_replacement: None }], ..CardDef::BLANK
 };
 static ROUTE_COMPOSED_PERMISSION: CardDef = CardDef {
     name: "Route Composed Permission", types: TypeSet::of(&[CardType::Artifact]),
-    exile_casts: &[ExileCast { text: "Cast with a return cost", from: ZoneKind::Exile, allows: any_card, additional: Cost::return_to_hand(1, route_return_filter), any_type: false, any_color: false, lands: false, life_for_mana_value: false, instead: None }],
+    exile_casts: &[ExileCast { text: "Cast with a return cost", from: ZoneKind::Exile, allows: any_card, additional: Cost::return_to_hand(1, route_return_filter), any_type: false, any_color: false, lands: false, life_for_mana_value: false, instead: None, spell_replacement: None }],
     ..CardDef::BLANK
 };
 static EXILE_PERMISSION: CardDef = CardDef {
     name: "Route Exile Permission",
     types: TypeSet::of(&[CardType::Artifact]),
-    exile_casts: &[ExileCast { text: "Cast from exile", from: ZoneKind::Exile, allows: any_card, additional: Cost::NONE, any_type: false, any_color: false, lands: false, life_for_mana_value: false, instead: None }],
+    exile_casts: &[ExileCast { text: "Cast from exile", from: ZoneKind::Exile, allows: any_card, additional: Cost::NONE, any_type: false, any_color: false, lands: false, life_for_mana_value: false, instead: None, spell_replacement: None }],
     ..CardDef::BLANK
 };
 
@@ -224,6 +229,7 @@ static SELF_EXILE_PROBE: CardDef = CardDef {
         lands: false,
         life_for_mana_value: false,
         instead: None,
+        spell_replacement: None,
     }],
     ..PROBE_SPELL
 };
@@ -366,6 +372,15 @@ static CREATURE_TAP_EXTRA: CardDef = CardDef {
 };
 
 /// A creature whose mana ability doesn't tap it ("Pay 1 life: Add {C}"): no tap for mana (CR 106.12).
+/// A creature with power 2 and nothing else: what a harmonize cost taps (CR 702.180a).
+/// A spell with a waterbend cost of its own, "waterbend {1}", besides its mana cost of {1}{R}.
+static RED_BENDER_SPELL: CardDef = CardDef { name: "Route Red Bender", cost: ManaCost { generic: 1, symbols: [0, 0, 0, 1, 0, 0], ..ManaCost::ZERO }, ..BENDER_SPELL };
+
+/// A red creature, {R}: what convoke would let tap for a red symbol.
+static RED_BEAR: CardDef = CardDef { name: "Route Red Bear", cost: ManaCost { symbols: [0, 0, 0, 1, 0, 0], ..ManaCost::ZERO }, has_cost: true, ..BEAR };
+
+static BEAR: CardDef = CardDef { name: "Route Bear", types: TypeSet::of(&[CardType::Creature]), power: Some(2), toughness: Some(2), ..CardDef::BLANK };
+
 static UNTAPPED_MANA_CREATURE: CardDef = CardDef {
     name: "Route Untapped Mana Creature",
     types: TypeSet::of(&[CardType::Creature]),
@@ -395,6 +410,39 @@ static SACRIFICING_GIVER: CardDef = CardDef {
     types: TypeSet::of(&[CardType::Artifact]),
     delayed: &[cantrip_api::ability(Cost { sacrifice_granter: true, ..Cost::NONE }, nothing_happens, "Sacrifice Route Sacrificing Giver: Nothing.")],
     statics: &[static_ability(Layer::Ability, your_lands, grant_first_delayed, "Lands you control have \"Sacrifice Route Sacrificing Giver: Nothing.\"")],
+    ..CardDef::BLANK
+};
+
+/// "Lands you control have 'Tap [this]: Nothing.'" (Fishing Pole's kind, CR 201.5a, 118.3): each instance taps the permanent
+/// that gave it.
+static TAPPING_GIVER: CardDef = CardDef {
+    name: "Route Tapping Giver",
+    types: TypeSet::of(&[CardType::Artifact]),
+    delayed: &[cantrip_api::ability(Cost { tap_granter: true, ..Cost::NONE }, nothing_happens, "Tap Route Tapping Giver: Nothing.")],
+    statics: &[static_ability(Layer::Ability, your_lands, grant_first_delayed, "Lands you control have \"Tap Route Tapping Giver: Nothing.\"")],
+    ..CardDef::BLANK
+};
+
+/// The same that is a source of mana, "{T}: Add {C}", and gives "{1}, Tap [this]: Nothing": its mana is no mana for the cost
+/// that taps it.
+static TAPPING_MANA_GIVER: CardDef = CardDef {
+    name: "Route Tapping Mana Giver",
+    types: TypeSet::of(&[CardType::Artifact]),
+    abilities: &[mana_ability(TAP, add(Mana::C), "{T}: Add {C}.")],
+    delayed: &[cantrip_api::ability(
+        Cost::mana(ManaCost { generic: 1, ..ManaCost::ZERO }).and(Cost { tap_granter: true, ..Cost::NONE }),
+        nothing_happens,
+        "{1}, Tap Route Tapping Mana Giver: Nothing.",
+    )],
+    statics: &[static_ability(Layer::Ability, your_lands, grant_first_delayed, "Lands you control have \"{1}, Tap Route Tapping Mana Giver: Nothing.\"")],
+    ..CardDef::BLANK
+};
+
+/// An ability only a card in a graveyard has, written out to be given (Cursecloth Wrappings' embalm's kind): "{0}: Nothing."
+static GRAVEYARD_GIFT: CardDef = CardDef {
+    name: "Route Graveyard Gift",
+    types: TypeSet::of(&[CardType::Artifact]),
+    delayed: &[cantrip_api::ability(Cost::mana(ManaCost::ZERO), nothing_happens, "{0}: Nothing, from a graveyard.").from(ZoneKind::Graveyard)],
     ..CardDef::BLANK
 };
 
@@ -433,6 +481,9 @@ fn table() -> &'static CardTable {
     TABLE.get_or_init(|| {
         CardTable::new([
             &PROBE_SPELL,
+            &BENDER_SPELL,
+            &RED_BEAR,
+            &RED_BENDER_SPELL,
             &WAY_SPELL,
             &INTRINSIC_GRAVEYARD_SPELL,
             &GRAVEYARD_SILENCE,
@@ -471,10 +522,14 @@ fn table() -> &'static CardTable {
             &ROUTE_ARTIFACT,
             &CHOOSE_ONE,
             &SACRIFICING_GIVER,
+            &TAPPING_GIVER,
+            &TAPPING_MANA_GIVER,
+            &GRAVEYARD_GIFT,
             &ENERGY_SOURCE,
             &ENERGY_SPELL,
             &ENERGY_GAIN,
             &CREATURE_TAP_EXTRA,
+            &BEAR,
             &UNTAPPED_MANA_CREATURE,
             &TAPPED_MANA_CREATURE,
             &GREEN_SPELL,
@@ -562,6 +617,8 @@ fn resolve(game: &mut RulesGame) {
                 let picked = eligible.iter().copied().find(|&i| matches!(modes[i as usize], Label::Way(..) | Label::AlternativeCost(..) | Label::LastingAlternativeCost(..)));
                 Answer::Modes(vec![picked.or(eligible.first().copied()).expect("a mode")])
             }
+            // The creature a harmonize cost taps (CR 702.180a, 601.2b): the first.
+            RequestKind::TapForPower { cards, .. } => Answer::Cards(vec![cards[0]]),
             RequestKind::PayCosts { options, .. } => {
                 let confirm = options
                     .iter()
@@ -961,8 +1018,8 @@ fn an_energy_cost_is_judged_again_after_the_mana_abilities() {
     }
 }
 
-/// CR 118.9, 602.2b: each cost a permanent lets a player pay rather than an ability's mana cost is an activation of its own,
-/// made by that permanent (`paid_by`), beside the ability for its own cost where that can be paid; the one chosen is paid.
+/// CR 118.9, 602.2b: each cost a permanent lets a player pay rather than an ability's activation cost is an activation of its
+/// own, made by that permanent (`paid_by`), beside the ability for its own cost where that can be paid; the one chosen is paid.
 #[test]
 fn each_alternative_cost_of_an_ability_is_an_activation_of_its_own() {
     for pool in [0u8, 2] {
@@ -976,7 +1033,7 @@ fn each_alternative_cost_of_an_ability_is_an_activation_of_its_own() {
         let own = if pool == 0 { vec![] } else { vec![None] };
         assert_eq!(payers, [own, vec![Some(first), Some(second)]].concat(), "the opponent's gives nothing to this player");
         let texts: Vec<String> = options.iter().map(|o| describe(&game, o)).collect();
-        assert!(texts.iter().filter(|t| t.contains("paying {0} rather than its mana cost (Route Ability Free)")).count() == 2, "{texts:?}");
+        assert!(texts.iter().filter(|t| t.contains("paying {0} rather than its cost (Route Ability Free)")).count() == 2, "{texts:?}");
         let chosen = options.iter().find(|o| o.paid_by.is_some_and(|g| g.object == second)).unwrap().clone();
         let request = game.pending().unwrap().clone();
         game.answer(request.id, request.player, Answer::Act(Action::of(&chosen))).unwrap();
@@ -1041,6 +1098,85 @@ fn an_ability_that_sacrifices_what_gave_it_sacrifices_its_own_giver() {
         })
         .collect();
     assert_eq!(recorded, [Some(second)]);
+}
+
+/// CR 201.5a, 118.3, 701.26a: "Tap [the card that gives this ability]" in an ability two permanents give is each instance's
+/// own giver, which only an untapped giver pays. Activating the second instance taps the second giver and not the first,
+/// and the history records the tapped one as what gave it.
+#[test]
+fn an_ability_that_taps_what_gave_it_taps_its_own_untapped_giver() {
+    let (mut game, _) = game_with("Route Filler", Zone::hand, 0);
+    let land = put(&mut game, "Route Land", ME);
+    let (first, second) = (put(&mut game, "Route Tapping Giver", ME), put(&mut game, "Route Tapping Giver", ME));
+    game.state.see_statics();
+    game.run();
+    let options = activations_of(&game, land);
+    assert_eq!(options.iter().map(|o| o.granted_by.map(|g| g.object)).collect::<Vec<_>>(), [Some(first), Some(second)]);
+    let chosen = options[1].clone();
+    let request = game.pending().unwrap().clone();
+    game.answer(request.id, request.player, Answer::Act(Action::of(&chosen))).unwrap();
+    game.run();
+    assert!(!game.state.obj(first).tapped, "the other giver stays untapped");
+    assert!(game.state.obj(second).tapped, "its own giver is tapped");
+    assert!(!game.state.obj(land).tapped, "and the land is not");
+    assert!(game.state.battlefield().contains(&second), "tapped, not moved");
+    let recorded: Vec<Option<ObjectId>> = game
+        .log
+        .iter()
+        .filter_map(|r| match r.event {
+            Event::AbilityActivated { source, by, .. } if source == land => Some(by.some().map(|g| g.object)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded, [Some(second)]);
+}
+
+/// CR 701.26a, 118.3: only an untapped permanent can be tapped, so an instance whose giver is tapped is not offered and one
+/// whose giver is untapped is - whoever controls the giver, the land that has the ability being no part of the cost.
+#[test]
+fn an_ability_that_taps_what_gave_it_is_offered_only_while_that_giver_is_untapped() {
+    for second_tapped in [false, true] {
+        let (mut game, _) = game_with("Route Filler", Zone::hand, 0);
+        let land = put(&mut game, "Route Land", ME);
+        let (first, second) = (put(&mut game, "Route Tapping Giver", ME), put(&mut game, "Route Tapping Giver", ME));
+        game.state.see_statics();
+        game.state.update_obj(first, |o| o.tapped = true);
+        game.state.update_obj(second, |o| o.tapped = second_tapped);
+        game.run();
+        let offered: Vec<Option<ObjectId>> = activations_of(&game, land).iter().map(|o| o.granted_by.map(|g| g.object)).collect();
+        assert_eq!(offered, if second_tapped { vec![] } else { vec![Some(second)] });
+    }
+}
+
+/// CR 601.2g-h, 118.3, 701.26a: the giver is tapped as a cost, so tapped for the mana of that cost it can no longer pay its tap:
+/// the payment is taken back, the giver untapped again. Another source's mana pays the {1}, and the giver is tapped for the
+/// cost alone.
+#[test]
+fn the_giver_tapped_for_the_mana_of_its_own_cost_cannot_be_tapped_as_that_cost() {
+    for other_source in [false, true] {
+        let (mut game, _) = game_with("Route Filler", Zone::hand, 0);
+        let land = put(&mut game, "Route Land", ME);
+        let giver = put(&mut game, "Route Tapping Mana Giver", ME);
+        let other = other_source.then(|| put(&mut game, "Route Tapped Mana Creature", ME));
+        // Under its controller's control since before their turn began: no summoning sickness (CR 302.6).
+        game.state.update_player(ME, |p| p.turn_began = 1);
+        if let Some(id) = other { game.state.update_obj(id, |o| o.controlled_since = 0); }
+        game.state.see_statics();
+        game.run();
+        let chosen = activations_of(&game, land).remove(0);
+        let request = game.pending().unwrap().clone();
+        game.answer(request.id, request.player, Answer::Act(Action::of(&chosen))).unwrap();
+        game.run();
+        let request = game.pending().unwrap().clone();
+        let RequestKind::PayCosts { options, .. } = &request.kind else { panic!("asked to pay") };
+        let mana = options.iter().find(|o| o.kind == ActionKind::ActivateAbility && o.source == Some(other.unwrap_or(giver))).expect("the mana ability");
+        game.answer(request.id, request.player, Answer::Act(Action::of(mana))).unwrap();
+        game.run();
+        let on_stack = game.state.stack.iter().any(|i| i.object == land);
+        assert_eq!(on_stack, other_source, "activated only where another source paid the {{1}}");
+        assert!(game.state.obj(giver).tapped == other_source, "tapped as the cost, or untapped again by the take-back");
+        assert_eq!(game.state.obj(other.unwrap_or(giver)).tapped, other_source);
+    }
 }
 
 /// CR 601.2b, 601.2f: "sacrifice any number of" is any number, past 255: 300 artifacts announced and sacrificed take {300}
@@ -1177,6 +1313,20 @@ fn an_emblem_gives_an_alternative_cost_and_a_way() {
     assert!(game.log.iter().any(|r| matches!(r.event, Event::Cast(c) if c.granted_by().is_some_and(|g| g.object == way))));
 }
 
+/// CR 118.9a: harmonize is an alternative cost, so a cast by a permission that gives it is not paid by another object's.
+#[test]
+fn a_harmonize_a_permission_gives_composes_with_no_other_alternative_cost() {
+    let (mut game, spell) = game_with("Route Probe", Zone::graveyard, 0);
+    let source = put(&mut game, "Route Permission Source", ME);
+    put(&mut game, "Route Bear", ME);
+    put(&mut game, "Route Free Alternative", ME);
+    game.state.permission_push(permission(spell, source, PlayGrant { harmonize: true, ..PlayGrant::CAST }));
+    game.run();
+    let options = casts_of(&game, spell);
+    assert!(options.iter().any(|o| by(o) == Some(source)), "the harmonize cast is offered");
+    assert!(!options.iter().any(|o| by(o) == Some(source) && o.paid_by.is_some()));
+}
+
 /// CR 601.3, 118.9: a permanent's permission to cast from exile and another's alternative cost compose; a permission that
 /// names its own cost composes with none (CR 118.9a). The cast is recorded as made by the permission.
 #[test]
@@ -1246,7 +1396,7 @@ fn every_way_a_permanent_gives_is_a_cast_of_its_own_with_its_own_terms() {
 static FUSED_PLAIN_HALF: CardDef = CardDef { name: "Route Fused Plain Half", ..PROBE_SPELL };
 static FUSED_X_HALF: CardDef = CardDef { name: "Route Fused X Half", cost: ManaCost { x: 1, ..ManaCost::ZERO }, ..PROBE_SPELL };
 static FUSED_MODAL_HALF: CardDef = CardDef { name: "Route Fused Modal Half", modal: Some(&FUSED_MODES), ..PROBE_SPELL };
-static FUSED_MODES: ModalDef = ModalDef { modes: &[], min: 1, max: 1, escalate: None, repeat: false, allowed: None, when_paid: None, up_to_if: None, shared: None };
+static FUSED_MODES: ModalDef = ModalDef { modes: &[], min: 1, max: 1, escalate: None, repeat: false, allowed: None, when_paid: None, up_to_if: None, shared: None, pawprints: 0 };
 static FUSE_WITH_X: CardDef =
     CardDef { name: "Route Fuse With X", oracle: true, split: Some((&FUSED_X_HALF, &FUSED_PLAIN_HALF)), fuse: true, ..CardDef::BLANK };
 static FUSE_WITH_MODES: CardDef =
@@ -1311,4 +1461,313 @@ fn alternate_way_discard_can_feed_permission_graveyard_exile() {
     assert_eq!(item.kind, StackKind::Spell);
     assert_eq!(game.history().spell_cost_objects(item.object, CostOrigin::CastingWay, 0, CostPart::Discard(0)).collect::<Vec<_>>(), vec![card]);
     assert_eq!(game.history().spell_cost_objects(item.object, CostOrigin::PermissionAdditional, 0, CostPart::GraveyardExile).collect::<Vec<_>>(), vec![discarded]);
+}
+
+/// CR 702.180a, 601.2b-f: harmonize a permission gives (Songcrafter Mage) is an alternative cost - the card's mana cost - that
+/// an untapped creature's power comes off, the creature tapped as the cost is chosen, and the spell cast by it is exiled
+/// instead of put anywhere else as it leaves the stack. It is offered only where some creature's power covers what the mana
+/// in the pool does not; the same permission without harmonize is not offered at all.
+#[test]
+fn a_harmonize_a_permission_gives_taps_a_creature_for_its_power_and_exiles_the_spell() {
+    let harmonize = PlayGrant { harmonize: true, ..PlayGrant::CAST };
+    // The mana cost is {2}: no creature does not cover it, one with power 1 does not, one with power 2 does, and a cast
+    // without harmonize is not paid by it.
+    for (creature, grant, offered) in [
+        (None, harmonize, false),
+        (Some("Route Untapped Mana Creature"), harmonize, false),
+        (Some("Route Bear"), PlayGrant::CAST, false),
+        (Some("Route Bear"), harmonize, true),
+    ] {
+        let (mut game, spell) = game_with("Route Probe", Zone::graveyard, 0);
+        let source = put(&mut game, "Route Permission Source", ME);
+        let tapper = creature.map(|name| put(&mut game, name, ME));
+        game.state.permission_push(permission(spell, source, grant));
+        game.run();
+        let options = casts_of(&game, spell);
+        assert_eq!(options.iter().any(|o| by(o) == Some(source)), offered, "{creature:?} {grant:?}");
+        if !offered {
+            continue;
+        }
+        assert_eq!(describe(&game, &options[0]), "Harmonize {2}", "named as the card's own harmonize would be");
+        take(&mut game, &options[0]);
+        resolve(&mut game);
+        let probe = game.cards.find("Route Probe").unwrap();
+        assert!(game.state.obj(tapper.unwrap()).tapped, "the creature is tapped for the cost");
+        assert!(in_zone(&game, Zone::exile(ME), probe), "exiled as it leaves the stack");
+        assert!(!in_zone(&game, Zone::graveyard(ME), probe));
+    }
+}
+
+/// A permission whose alternative cost is a waterbend cost (Hama, the Bloodbender): `instead` generic mana, `more` extra.
+fn waterbending(generic: u32, more: u8, when: Option<PlayCondition>) -> PlayGrant {
+    PlayGrant { instead: Some(ManaCost { generic, ..ManaCost::ZERO }), waterbend: true, more, when, ..PlayGrant::CAST }
+}
+
+/// A game with the Probe ({2}, an instant) in exile, a permission source that is no artifact or creature to tap, `bears`
+/// Bears and `pool` colorless mana, with `grant` for the probe.
+fn waterbend_game(grant: PlayGrant, bears: usize, pool: u8) -> (RulesGame, ObjectId, ObjectId, Vec<ObjectId>) {
+    waterbend_game_on(grant, bears, pool, ME)
+}
+
+/// [`waterbend_game`] on `active`'s turn, with the first player holding priority.
+fn waterbend_game_on(grant: PlayGrant, bears: usize, pool: u8, active: PlayerId) -> (RulesGame, ObjectId, ObjectId, Vec<ObjectId>) {
+    let (mut game, spell) = game_with("Route Probe", Zone::exile, pool);
+    game.state.update_turn(|t| t.active = active);
+    let source = put(&mut game, "Route Permission Source", ME);
+    // The source is an artifact: tapped, so it pays nothing of the cost.
+    game.state.update_obj(source, |o| o.tapped = true);
+    let bears: Vec<ObjectId> = (0..bears).map(|_| put(&mut game, "Route Bear", ME)).collect();
+    game.state.permission_push(permission(spell, source, grant));
+    game.run();
+    (game, spell, source, bears)
+}
+
+fn offered_by(game: &RulesGame, spell: ObjectId, source: ObjectId) -> Option<ActionOption> {
+    casts_of(game, spell).into_iter().find(|o| by(o) == Some(source))
+}
+
+/// CR 701.67a-b, 118.9: a permission whose alternative cost is a waterbend cost lets an untapped creature be tapped for each
+/// of its generic mana: the card is offered where the taps pay it, by that permission, and not where they cannot; and the same
+/// permission that is no waterbend lets no creature pay.
+#[test]
+fn a_waterbend_alternative_cost_is_offered_where_the_taps_pay_it() {
+    for (bears, grant, offered) in [
+        (0, waterbending(2, 0, None), false),
+        (1, waterbending(2, 0, None), false),
+        (2, waterbending(2, 0, None), true),
+        (3, waterbending(2, 0, None), true),
+        (0, waterbending(0, 0, None), true),
+        // The Probe's own cost is {2}: the alternative cost of {1} is not paid with a creature where it is no waterbend.
+        (1, PlayGrant { waterbend: false, ..waterbending(1, 0, None) }, false),
+        (1, waterbending(1, 0, None), true),
+    ] {
+        let (game, spell, source, _) = waterbend_game(grant, bears, 0);
+        assert_eq!(offered_by(&game, spell, source).is_some(), offered, "{bears} Bears, {grant:?}");
+    }
+}
+
+/// CR 701.67a: an untapped artifact pays {1} of a waterbend cost as a creature does, and either alone or both together may pay.
+#[test]
+fn an_untapped_artifact_pays_the_waterbend_cost_too() {
+    for (cost, bears, artifacts, offered) in [(1, 0, 0, false), (1, 0, 1, true), (2, 1, 1, true), (2, 0, 1, false), (2, 1, 0, false), (2, 0, 2, true)] {
+        let (mut game, spell) = game_with("Route Probe", Zone::exile, 0);
+        let source = put(&mut game, "Route Permission Source", ME);
+        game.state.update_obj(source, |o| o.tapped = true);
+        for _ in 0..bears {
+            put(&mut game, "Route Bear", ME);
+        }
+        for _ in 0..artifacts {
+            put(&mut game, "Route Permission Source", ME);
+        }
+        game.state.permission_push(permission(spell, source, waterbending(cost, 0, None)));
+        game.run();
+        assert_eq!(offered_by(&game, spell, source).is_some(), offered, "{cost} to pay with {bears} Bears and {artifacts} artifacts");
+    }
+}
+
+/// CR 701.67a-b: a waterbend cost a card has of its own and the one a permission casts it by are two waterbend costs, and each
+/// pays {1} per tap: with the permission's {1} and the card's own {1}, two creatures are needed, and no more.
+#[test]
+fn a_waterbend_cost_of_the_card_and_the_permissions_are_both_paid_by_taps() {
+    for (bears, offered) in [(0, false), (1, false), (2, true), (3, true)] {
+        let (mut game, spell) = game_with("Route Bender", Zone::exile, 0);
+        let source = put(&mut game, "Route Permission Source", ME);
+        game.state.update_obj(source, |o| o.tapped = true);
+        for _ in 0..bears {
+            put(&mut game, "Route Bear", ME);
+        }
+        game.state.permission_push(permission(spell, source, waterbending(1, 0, None)));
+        game.run();
+        assert_eq!(offered_by(&game, spell, source).is_some(), offered, "{bears} Bears");
+    }
+}
+
+/// CR 701.67a: the card's own waterbend cost is paid by untapped artifacts as well as creatures (with the permission's {1} and
+/// the card's own {1}: any two of them).
+#[test]
+fn artifacts_pay_a_waterbend_cost_of_the_card_too() {
+    for (bears, artifacts, offered) in [(0, 1, false), (1, 1, true), (0, 2, true), (0, 3, true)] {
+        let (mut game, spell) = game_with("Route Bender", Zone::exile, 0);
+        let source = put(&mut game, "Route Permission Source", ME);
+        game.state.update_obj(source, |o| o.tapped = true);
+        for _ in 0..bears {
+            put(&mut game, "Route Bear", ME);
+        }
+        for _ in 0..artifacts {
+            put(&mut game, "Route Permission Source", ME);
+        }
+        game.state.permission_push(permission(spell, source, waterbending(1, 0, None)));
+        game.run();
+        assert_eq!(offered_by(&game, spell, source).is_some(), offered, "{bears} Bears and {artifacts} artifacts");
+    }
+}
+
+/// CR 701.67b: the taps of a waterbend pay generic mana only, not a symbol of the creature's color as convoke does: a red
+/// Bear taps for the {1} of a waterbend cost of {1}{R}, and a second red Bear does not pay the {R}.
+#[test]
+fn a_tap_for_a_waterbend_pays_no_colored_symbol() {
+    for (bears, pool, offered) in [(1, 0u8, false), (2, 0, false), (3, 0, false), (0, 1, false), (1, 1, true), (2, 1, true)] {
+        let (mut game, spell) = game_with("Route Probe", Zone::exile, 0);
+        let source = put(&mut game, "Route Permission Source", ME);
+        game.state.update_obj(source, |o| o.tapped = true);
+        for _ in 0..bears {
+            put(&mut game, "Route Red Bear", ME);
+        }
+        if pool > 0 {
+            game.state.add_mana(ME, Mana::R, u32::from(pool), ObjectId::NONE, None, ManaLasts::Step, false);
+        }
+        let grant = PlayGrant { instead: Some(ManaCost { generic: 1, symbols: [0, 0, 0, 1, 0, 0], ..ManaCost::ZERO }), waterbend: true, ..PlayGrant::CAST };
+        game.state.permission_push(permission(spell, source, grant));
+        game.run();
+        assert_eq!(offered_by(&game, spell, source).is_some(), offered, "{bears} red Bears and {pool} red mana");
+    }
+}
+
+/// CR 701.67b: the same of a card's own waterbend cost: a Bear taps for its waterbend {1} and no more, however many red Bears
+/// there are for the {1}{R} of its mana cost.
+#[test]
+fn the_taps_of_a_cards_own_waterbend_pay_no_colored_symbol() {
+    for (bears, red, colorless, offered) in [(1, 0u8, 0u8, false), (2, 0, 0, false), (3, 0, 0, false), (0, 1, 1, false), (1, 1, 1, true), (1, 2, 0, true)] {
+        let (mut game, spell) = game_with("Route Red Bender", Zone::exile, colorless);
+        let source = put(&mut game, "Route Permission Source", ME);
+        game.state.update_obj(source, |o| o.tapped = true);
+        for _ in 0..bears {
+            put(&mut game, "Route Red Bear", ME);
+        }
+        if red > 0 {
+            game.state.add_mana(ME, Mana::R, u32::from(red), ObjectId::NONE, None, ManaLasts::Step, false);
+        }
+        game.state.permission_push(permission(spell, source, PlayGrant::CAST));
+        game.run();
+        assert_eq!(offered_by(&game, spell, source).is_some(), offered, "{bears} red Bears, {red} red and {colorless} colorless mana");
+    }
+}
+
+/// CR 701.67b: the taps pay only the waterbend cost's generic mana, never mana that is added to the cost (Elite Spellbinder's
+/// "costs {2} more"): with one Bear for the waterbend {1} and a tax of {1}, the tax takes mana.
+#[test]
+fn a_creature_pays_the_waterbend_cost_and_not_the_tax_on_it() {
+    for (bears, pool, offered) in [(2, 0, false), (1, 0, false), (1, 1, true), (0, 1, false), (2, 1, true)] {
+        let (game, spell, source, _) = waterbend_game(waterbending(1, 1, None), bears, pool);
+        assert_eq!(offered_by(&game, spell, source).is_some(), offered, "{bears} Bears and {pool} mana");
+    }
+}
+
+/// CR 500.1: "during your turn" is asked as the card is cast: on the permitted player's turn the permission is offered, on
+/// another's it is not.
+#[test]
+fn a_permission_during_your_turn_is_offered_on_that_players_turn_only() {
+    for (active, when, offered) in [
+        (ME, Some(PlayCondition::DuringYourTurn), true),
+        (PlayerId(1), Some(PlayCondition::DuringYourTurn), false),
+        // Without the condition the instant is cast on the other's turn all the same.
+        (PlayerId(1), None, true),
+    ] {
+        let (game, spell, source, _) = waterbend_game_on(waterbending(1, 0, when), 1, 0, active);
+        assert_eq!(offered_by(&game, spell, source).is_some(), offered, "{active:?}'s turn, {when:?}");
+    }
+}
+
+/// CR 701.67a-c, 118.9: the cast pays the waterbend cost by tapping a creature for each of its generic mana, no more; the
+/// Bears tapped are the ones chosen, the spell is cast from exile, it is a waterbend (`Event::Bent`) and nothing else is paid.
+#[test]
+fn a_waterbend_alternative_cost_is_paid_by_tapping_creatures_and_is_a_waterbend() {
+    let (mut game, spell, source, bears) = waterbend_game(waterbending(2, 0, None), 3, 0);
+    let option = offered_by(&game, spell, source).expect("offered");
+    assert_eq!(describe(&game, &option), "Cast by waterbending {2} instead");
+    take(&mut game, &option);
+    let mut tapped = 0;
+    for _ in 0..8 {
+        let request = game.pending().cloned().expect("a payment");
+        let RequestKind::PayCosts { options, .. } = &request.kind else { break };
+        let pick = options.iter().find(|o| o.kind == ActionKind::TapToPay && o.index == PAY_WATERBEND).or_else(|| options.iter().find(|o| matches!(o.kind, ActionKind::ConfirmCasting | ActionKind::AssignMana)));
+        let pick = pick.expect("a way to go on").clone();
+        tapped += usize::from(pick.kind == ActionKind::TapToPay);
+        game.answer(request.id, request.player, Answer::Act(Action::of(&pick))).unwrap();
+        game.run();
+    }
+    assert_eq!(tapped, 2, "a Bear for each of the waterbend {{2}}, and a third pays no more");
+    assert_eq!(bears.iter().filter(|&&b| game.state.obj(b).tapped).count(), 2);
+    assert_eq!(game.state.stack.len(), 1, "the spell is on the stack");
+    assert!(game.log.iter().any(|r| matches!(r.event, Event::Bent { player: ME, bending: Bending::Water })), "paying it is waterbending");
+    assert_eq!(game.log.iter().filter(|r| matches!(r.event, Event::Bent { .. })).count(), 1);
+    assert!(game.log.iter().any(|r| matches!(r.event, Event::Cast(c) if c.from == ZoneKind::Exile && c.granted_by().is_some_and(|g| g.object == source))));
+    resolve(&mut game);
+}
+
+/// CR 701.67c, 118.5: each waterbend cost paid is a waterbend, however much of it is tapped for: a permission's waterbend {0}
+/// is one, tapping nothing; and with a card's own waterbend {1} besides the permission's {1}, the cast pays two waterbend
+/// costs and is two waterbends ("whenever you waterbend" triggers for each).
+#[test]
+fn each_waterbend_cost_a_cast_pays_is_a_waterbend_a_zero_one_included() {
+    for (name, generic, bears, bends) in [("Route Probe", 0, 0, 1), ("Route Bender", 1, 2, 2)] {
+        let (mut game, spell) = game_with(name, Zone::exile, 0);
+        let source = put(&mut game, "Route Permission Source", ME);
+        game.state.update_obj(source, |o| o.tapped = true);
+        for _ in 0..bears {
+            put(&mut game, "Route Bear", ME);
+        }
+        game.state.permission_push(permission(spell, source, waterbending(generic, 0, None)));
+        game.run();
+        let option = offered_by(&game, spell, source).expect("offered");
+        take(&mut game, &option);
+        for _ in 0..8 {
+            let request = game.pending().cloned().expect("a payment");
+            let RequestKind::PayCosts { options, .. } = &request.kind else { break };
+            let pick = options.iter().find(|o| o.kind == ActionKind::TapToPay && o.index == PAY_WATERBEND).or_else(|| options.iter().find(|o| matches!(o.kind, ActionKind::ConfirmCasting | ActionKind::AssignMana)));
+            let pick = pick.expect("a way to go on").clone();
+            game.answer(request.id, request.player, Answer::Act(Action::of(&pick))).unwrap();
+            game.run();
+        }
+        assert_eq!(game.state.stack.len(), 1, "{name}: the spell is on the stack");
+        assert_eq!(game.log.iter().filter(|r| matches!(r.event, Event::Bent { player: ME, bending: Bending::Water })).count(), bends, "{name}");
+    }
+}
+
+/// CR 113.6b, 613.1f, 611.2a: an ability an effect gives a card in a graveyard, which works from there, is the card's while
+/// the effect lasts (Cursecloth Wrappings: "Target creature card in your graveyard gains embalm until end of turn"), and is
+/// not before it is given or once it has ended.
+#[test]
+fn an_ability_an_effect_gives_a_card_in_a_graveyard_is_its_while_the_effect_lasts() {
+    for (given, ended) in [(false, false), (true, false), (true, true)] {
+        let (mut game, card) = game_with("Route Filler", Zone::graveyard, 0);
+        let gift = game.cards.find("Route Graveyard Gift").unwrap();
+        let source = put(&mut game, "Route Graveyard Gift", ME);
+        if given {
+            game.state.effect_push(ContinuousEffect {
+                source,
+                controller: ME,
+                timestamp: 1,
+                affected: card,
+                kind: EffectKind::AddAbility(AbilityRef::delayed(gift, 0)),
+                duration: Duration::EndOfTurn,
+                words: Words::NONE,
+            });
+        }
+        if ended {
+            game.state.effects_retain(|_| false);
+        }
+        game.state.see_statics();
+        game.run();
+        assert_eq!(activations_of(&game, card).len(), usize::from(given && !ended), "given {given}, ended {ended}");
+    }
+}
+
+/// CR 113.6b, 613.1f, 400.7: what an effect gives is given to a card in exile or a graveyard only - not to one in a hand or a
+/// library, which no effect reaches - and only an ability: the same effect's change to its types is not made there.
+#[test]
+fn an_effect_reaches_a_card_in_exile_or_a_graveyard_for_its_ability_only() {
+    for (zone, reached) in [(Zone::hand as fn(PlayerId) -> Zone, false), (Zone::library, false), (Zone::exile, true), (Zone::graveyard, true)] {
+        let (mut game, card) = game_with("Route Filler", zone, 0);
+        let gift = game.cards.find("Route Graveyard Gift").unwrap();
+        let source = put(&mut game, "Route Graveyard Gift", ME);
+        for kind in [EffectKind::AddAbility(AbilityRef::delayed(gift, 0)), EffectKind::AddTypes(TypeSet::of(&[CardType::Creature]))] {
+            game.state.effect_push(ContinuousEffect { source, controller: ME, timestamp: 1, affected: card, kind, duration: Duration::EndOfTurn, words: Words::NONE });
+        }
+        game.state.see_statics();
+        game.run();
+        let chars = game.chars(card);
+        assert_eq!(chars.abilities().count(), usize::from(reached), "its ability, in {zone:?}", zone = game.state.obj(card).zone);
+        assert!(!chars.is(CardType::Creature), "not its types, in {zone:?}", zone = game.state.obj(card).zone);
+    }
 }

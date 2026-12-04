@@ -280,24 +280,89 @@ pub fn remove(cx: &mut Cx, id: ObjectId, kind: CounterKind, n: i32) {
     cx.emit(Event::CountersRemoved { object: id, kind, amount: before - total, total, by });
 }
 
-/// "Move" up to `n` counters of one kind from `from` onto `to` (CR 122.5): taken off `from` and put onto `to` by the player doing it
-/// (CR 122.6a). If either action isn't possible - the same object, none of the kind on `from`, `to` can't have counters of the
-/// kind put on it (CR 101.2: `counters_banned`), or either has left its zone (CR 400.7) or phased out (CR 702.26b) - none is
-/// removed or put. How many came off `from`.
+/// "Move" up to `n` counters of one kind from `from` onto `to` (CR 122.5): `move_among` with that one move. How many came
+/// off `from`.
 pub fn mv(cx: &mut Cx, from: ObjectId, to: ObjectId, kind: CounterKind, n: i32) -> i32 {
+    move_among(cx, &[(from, to, kind, n)])
+}
+
+/// "Move all counters from `from` onto `to`" (CR 122.5): `move_among` with a move of each kind `from` has, all of it - one
+/// instruction, so what moves is one placement on `to`. How many came off `from`, every kind together.
+pub fn move_all(cx: &mut Cx, from: ObjectId, to: ObjectId) -> i32 {
+    let on = cx.s().obj(from).counter_array();
+    let moves: Vec<(ObjectId, ObjectId, CounterKind, i32)> =
+        CounterKind::ALL.into_iter().filter(|&kind| on[kind as usize] > 0).map(|kind| (from, to, kind, on[kind as usize])).collect();
+    move_among(cx, &moves)
+}
+
+/// Counters moved by one instruction (CR 122.5): each move `(from, to, kind, n)` takes up to `n` counters of `kind` off `from`
+/// and puts them onto `to`. A move is both a removal and a putting, and if either isn't possible no counter is removed from
+/// or put onto anything; each move is judged so here, against the state before any counter moves - the one copy of that
+/// check: nothing moves onto the same object, from or onto an object that has left its zone (CR 400.7) or phased out
+/// (CR 702.26b), onto one that can't have that kind put on it (CR 101.2: `counters_banned`, under its controller), or from
+/// one with none of that kind. A move that can't happen leaves its counters where they are while the others go ahead.
+///
+/// What can move comes off each source, each kind its own `CountersRemoved`; moves drawing on one source's counters of one
+/// kind share what it has, in the order given. Then everything that came off is put on by the player doing it
+/// (CR 122.6a) as one placement on each recipient - moves onto one object are one placement on it, the replacement effects
+/// of counters being put applying to it once (CR 614.1a: Hardened Scales adds one, not one for each source) - all put
+/// together, one simultaneous event that "whenever one or more counters are put on one or more ..." sees once (CR 603.2c).
+/// How many came off, every move together.
+///
+/// One onto several: Forgotten Ancient ("move any number of +1/+1 counters from this creature onto other creatures").
+/// Several onto one, the counters coming from any number of permanents in one move (their rulings): Aetherborn Marauder
+/// and Slippery Bogbonder. `mv` and `move_all` are its one-source, one-recipient cases.
+pub fn move_among(cx: &mut Cx, moves: &[(ObjectId, ObjectId, CounterKind, i32)]) -> i32 {
     let here = |cx: &Cx, id: ObjectId| live(cx.s(), id) && !cx.s().obj(id).zone.is(ZoneKind::PhasedOut);
-    if n <= 0 || from == to || !here(cx, from) || !here(cx, to) || cx.s().obj(from).counters(kind) <= 0 {
+    // Every move judged before any counter moves; `drawn` is what each (source, kind) gives, `shares` each move's part of it.
+    let mut drawn: Vec<(ObjectId, CounterKind, i32)> = Vec::new();
+    let mut shares: Vec<(ObjectId, ObjectId, CounterKind, i32)> = Vec::with_capacity(moves.len());
+    for &(from, to, kind, n) in moves {
+        if n <= 0
+            || from == to
+            || !here(cx, from)
+            || !here(cx, to)
+            || crate::static_rules::counters_banned(cx, cx.cards(), to, cx.s().obj(to).controller, kind)
+        {
+            continue;
+        }
+        let at = match drawn.iter().position(|&(id, k, _)| id == from && k == kind) {
+            Some(at) => at,
+            None => {
+                drawn.push((from, kind, 0));
+                drawn.len() - 1
+            }
+        };
+        let share = n.min(cx.s().obj(from).counters(kind) - drawn[at].2);
+        if share > 0 {
+            drawn[at].2 += share;
+            shares.push((from, to, kind, share));
+        }
+    }
+    if shares.is_empty() {
         return 0;
     }
-    let controller = cx.s().obj(to).controller;
-    if crate::static_rules::counters_banned(cx, cx.cards(), to, controller, kind) {
-        return 0;
+    // Off each source, once for each kind: all a source's moves of one kind are one removal. Each takes what was judged
+    // there, as taking counters off one object changes no other's.
+    for &(from, kind, n) in &drawn {
+        remove(cx, from, kind, n);
     }
-    let before = cx.s().obj(from).counters(kind);
-    remove(cx, from, kind, n);
-    let moved = before - cx.s().obj(from).counters(kind);
+    // Onto the recipients: one placement on each, whatever sources its counters came from.
     let by = cx.doer();
-    put(cx, to, kind, moved, by, How::Effect);
+    let mut placements: Vec<Placement> = Vec::new();
+    let mut moved = 0;
+    for (_, to, kind, share) in shares {
+        moved += share;
+        match placements.iter_mut().find(|p| p.object == to) {
+            Some(p) => p.counts[kind as usize] += share,
+            None => {
+                let mut counts = [0; CounterKind::COUNT];
+                counts[kind as usize] = share;
+                placements.push(Placement { object: to, counts, by });
+            }
+        }
+    }
+    put_together(cx, &placements, How::Effect);
     moved
 }
 
@@ -305,7 +370,7 @@ pub fn mv(cx: &mut Cx, from: ObjectId, to: ObjectId, kind: CounterKind, n: i32) 
 /// which of the counters on `id`, of any kinds and how many of each, from none to `maximum` in all, and they come off
 /// together. Nothing is asked of an object that has changed zones (CR 400.7) or that has no counters. How many came off:
 /// "for each counter removed this way". Heartless Act, Hex Parasite, Price of Betrayal (its permanents).
-pub fn remove_up_to(cx: &mut Cx, player: PlayerId, source: ObjectId, id: ObjectId, maximum: u8) -> crate::R<u16> {
+pub fn remove_up_to(cx: &mut Cx, player: PlayerId, source: ObjectId, id: ObjectId, maximum: u32) -> crate::R<u32> {
     if maximum == 0 || !live(cx.s(), id) || cx.s().obj(id).zone.is(ZoneKind::PhasedOut) {
         return Ok(0);
     }
@@ -323,11 +388,11 @@ pub fn remove_up_to(cx: &mut Cx, player: PlayerId, source: ObjectId, id: ObjectI
     let Answer::Counters(taken) = cx.ask_core(player, RequestKind::RemoveCounters { source, pools, total: maximum, up_to: true }, false)? else {
         return Ok(0);
     };
-    let mut removed = 0u16;
+    let mut removed = 0u32;
     for (object, kind, n) in taken {
         let before = cx.s().obj(object).counters(kind);
         remove(cx, object, kind, n as i32);
-        removed += (before - cx.s().obj(object).counters(kind)) as u16;
+        removed += (before - cx.s().obj(object).counters(kind)) as u32;
     }
     Ok(removed)
 }
@@ -380,6 +445,7 @@ pub fn choose_kind(cx: &mut Cx, player: PlayerId, source: ObjectId, object: Obje
         affordable: Vec::new(),
         additional_cost: cost,
         repeat: false,
+        pawprints: Vec::new(),
     };
     match cx.ask_core(player, ask, cost)? {
         Answer::Modes(chosen) => Ok(chosen.first().map(|&index| kinds[index as usize])),
@@ -452,9 +518,9 @@ pub(crate) fn hypothetical(o: &mut Obj, counts: &[i32; CounterKind::COUNT]) {
 /// Counters of a player's kinds (CR 122.1): poison, energy, experience.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlayerCounts {
-    pub poison: u16,
-    pub energy: u16,
-    pub experience: u16,
+    pub poison: u32,
+    pub energy: u32,
+    pub experience: u32,
 }
 
 /// One occurrence of counters given to a player, kept separate from other sources' occurrences (CR 120.3b, 120.3g).
@@ -490,7 +556,7 @@ pub(crate) fn retain_players_allowed(cx: &Cx, placements: &mut [PlayerPlacement]
             placement.counts = PlayerCounts::default();
             continue;
         }
-        let banned = |n: u16, kind| n > 0 && crate::static_rules::player_counters_banned(cx, cx.cards(), player, kind);
+        let banned = |n: u32, kind| n > 0 && crate::static_rules::player_counters_banned(cx, cx.cards(), player, kind);
         let counts = &mut placement.counts;
         if banned(counts.poison, PlayerCounter::Poison) {
             counts.poison = 0;
@@ -585,12 +651,40 @@ mod tests {
         assert!(matches!(context.g.log.last().unwrap().event, Event::CountersPut { object, amount: 2, total: 4, by: THEM, .. } if object == bear));
     }
 
+    fn no_minus_one_counters(_: &dyn Query, _: &Asker, _: ObjectId, _: PlayerId, kind: CounterKind) -> bool {
+        kind == CounterKind::MinusOne
+    }
+
+    static NO_MINUS: CardDef = CardDef {
+        name: "Counter Move Test Ban", types: TypeSet::of(&[CardType::Enchantment]),
+        counter_bans: &[no_minus_one_counters],
+        ..CardDef::BLANK
+    };
+
+    fn effect_counters(_: &dyn Query, _: &Asker, proposal: &Proposal) -> bool {
+        matches!(proposal, Proposal::Counters(c) if c.effect)
+    }
+
+    fn one_more_charge(_: &dyn Query, _: &Asker, proposal: &mut Proposal) {
+        if let Proposal::Counters(c) = proposal {
+            c.counts[CounterKind::Charge as usize] += 1;
+        }
+    }
+
+    static ONE_MORE: CardDef = CardDef {
+        name: "Counter Move Test One More", types: TypeSet::of(&[CardType::Enchantment]),
+        replacements: &[replacement(ReplacementKind::Counters, effect_counters, one_more_charge, "one more charge counter on each placement")],
+        ..CardDef::BLANK
+    };
+
     /// CR 122.5: a counter moves only if it can come off the first object and go onto a second, other one that is still in
     /// play: the same object, a first with none, a phased-out second, and one that can't be put on by Solemnity-like rules
-    /// (the scenario) move nothing; an ordinary move takes them off and puts them on, up to what is there.
+    /// move nothing; an ordinary move takes them off and puts them on, up to what is there. Moving several kinds judges each
+    /// kind alone - one the second can't have stays, the rest move - and puts what moved as one placement, which a
+    /// replacement of counters being put applies to once, each kind taken off its own removal.
     #[test]
     fn counters_move_only_when_both_halves_are_possible() {
-        let table = Box::leak(Box::new(CardTable::new([&BEAR])));
+        let table = Box::leak(Box::new(CardTable::new([&BEAR, &NO_MINUS, &ONE_MORE])));
         let mut game = Game::new(table, &Setup { decks: vec![Vec::new(), Vec::new()], ..Default::default() });
         let bear = |game: &mut Game| {
             let id = game.state.push_obj(Obj::new(table.id_of(&BEAR), YOU, Zone::BATTLEFIELD));
@@ -610,6 +704,103 @@ mod tests {
         assert_eq!(mv(&mut context, a, b, CounterKind::PlusOne, 5), 3, "as many as it has");
         assert_eq!(context.s().obj(a).counters(CounterKind::PlusOne), 0);
         assert_eq!(context.s().obj(b).counters(CounterKind::PlusOne), 3);
+
+        let mut counts = [0; CounterKind::COUNT];
+        counts[CounterKind::PlusOne as usize] = 2;
+        counts[CounterKind::MinusOne as usize] = 1;
+        counts[CounterKind::Charge as usize] = 1;
+        put_all(&mut context, a, counts, YOU, How::Effect);
+        let ban = context.g.state.push_obj(Obj::new(table.id_of(&NO_MINUS), YOU, Zone::BATTLEFIELD));
+        context.g.state.zone_push(Zone::BATTLEFIELD, ban);
+        assert_eq!(mv(&mut context, a, b, CounterKind::MinusOne, 1), 0, "a kind the second can't have");
+        assert_eq!(move_all(&mut context, a, a), 0, "all onto itself");
+        assert_eq!(move_all(&mut context, a, c), 0, "all onto a phased-out permanent");
+        assert_eq!(context.s().obj(a).counter_array(), counts);
+        let more = context.g.state.push_obj(Obj::new(table.id_of(&ONE_MORE), YOU, Zone::BATTLEFIELD));
+        context.g.state.zone_push(Zone::BATTLEFIELD, more);
+        let events = context.g.log.len();
+        assert_eq!(move_all(&mut context, a, b), 3, "every kind but the banned one");
+        assert_eq!(context.s().obj(a).counters(CounterKind::MinusOne), 1, "the banned kind stays");
+        assert_eq!(context.s().obj(a).counters(CounterKind::PlusOne), 0);
+        assert_eq!(context.s().obj(a).counters(CounterKind::Charge), 0);
+        assert_eq!(context.s().obj(b).counters(CounterKind::MinusOne), 0);
+        assert_eq!(context.s().obj(b).counters(CounterKind::PlusOne), 5);
+        assert_eq!(context.s().obj(b).counters(CounterKind::Charge), 2, "one placement, replaced once");
+        let removed = context.g.log[events..].iter().filter(|r| matches!(r.event, Event::CountersRemoved { object, .. } if object == a)).count();
+        assert_eq!(removed, 2, "each kind taken off is its own removal");
+    }
+
+    /// CR 122.5, 614.1a, 603.2c: counters moved by one instruction (`move_among`). Each move is judged alone, against the state
+    /// before any counter moves: onto the same object, from or onto an object that has left its zone (CR 400.7), or a kind
+    /// the recipient can't have, that move's counters stay where they are and nothing is removed for it, while the other
+    /// moves go ahead; moves drawing on one source's counters of one kind share what it has, in the order given. What comes
+    /// off a source is one removal of each kind however many objects it goes to, what goes onto an object is one placement
+    /// however many objects it came from (a replacement that adds one to each placement adds one), and every counter comes
+    /// off before any goes on.
+    #[test]
+    fn counters_moved_by_one_instruction_are_one_removal_from_each_source_and_one_placement_on_each_recipient() {
+        let table = Box::leak(Box::new(CardTable::new([&BEAR, &NO_MINUS, &ONE_MORE])));
+        let mut game = Game::new(table, &Setup { decks: vec![Vec::new(), Vec::new()], ..Default::default() });
+        let bear = |game: &mut Game| {
+            let id = game.state.push_obj(Obj::new(table.id_of(&BEAR), YOU, Zone::BATTLEFIELD));
+            game.state.zone_push(Zone::BATTLEFIELD, id);
+            id
+        };
+        let (a, b, c, d) = (bear(&mut game), bear(&mut game), bear(&mut game), bear(&mut game));
+        let (left, came_back, returned) = (bear(&mut game), bear(&mut game), bear(&mut game));
+        let mut context = cx(&mut game);
+        context.doer = Some(YOU);
+        let plus = CounterKind::PlusOne;
+        put(&mut context, a, plus, 4, YOU, How::Effect);
+        put(&mut context, a, CounterKind::MinusOne, 1, YOU, How::Effect);
+        put(&mut context, d, plus, 2, YOU, How::Effect);
+        put(&mut context, came_back, plus, 2, YOU, How::Effect);
+        // `left` and `came_back` have changed zones: what they became is another object (CR 400.7).
+        context.g.state.update_obj(left, |o| o.became = Some(returned));
+        context.g.state.update_obj(came_back, |o| o.became = Some(returned));
+        let ban = context.g.state.push_obj(Obj::new(table.id_of(&NO_MINUS), YOU, Zone::BATTLEFIELD));
+        context.g.state.zone_push(Zone::BATTLEFIELD, ban);
+        let more = context.g.state.push_obj(Obj::new(table.id_of(&ONE_MORE), YOU, Zone::BATTLEFIELD));
+        context.g.state.zone_push(Zone::BATTLEFIELD, more);
+
+        let events = context.g.log.len();
+        assert_eq!(move_among(&mut context, &[(a, a, plus, 2)]), 0, "onto itself");
+        assert_eq!(move_among(&mut context, &[(a, left, plus, 2)]), 0, "onto an object that has left");
+        assert_eq!(move_among(&mut context, &[(came_back, b, plus, 1)]), 0, "from an object that has left");
+        assert_eq!(move_among(&mut context, &[(a, b, CounterKind::MinusOne, 1)]), 0, "a kind the second can't have");
+        assert_eq!(move_among(&mut context, &[(b, c, plus, 1)]), 0, "none to move");
+        assert_eq!(context.g.log.len(), events, "a move that can't happen removes and puts nothing");
+        assert_eq!(context.s().obj(a).counters(plus), 4);
+        assert_eq!(context.s().obj(a).counters(CounterKind::MinusOne), 1);
+        assert_eq!(context.s().obj(came_back).counters(plus), 2);
+
+        // One source onto several and several onto one, in one instruction, beside moves that can't happen.
+        let moves = [
+            (a, b, plus, 1),
+            (a, a, plus, 1),
+            (a, c, plus, 2),
+            (a, left, plus, 1),
+            (a, b, CounterKind::MinusOne, 1),
+            (a, c, plus, 5),
+            (d, c, plus, 2),
+        ];
+        assert_eq!(move_among(&mut context, &moves), 6, "all but what can't move, a's four shared in order");
+        assert_eq!(context.s().obj(a).counters(plus), 0);
+        assert_eq!(context.s().obj(a).counters(CounterKind::MinusOne), 1, "the banned share stays");
+        assert_eq!(context.s().obj(d).counters(plus), 0);
+        assert_eq!(context.s().obj(b).counters(plus), 1);
+        assert_eq!(context.s().obj(c).counters(plus), 5, "two of a's, then the one a had left, and d's two");
+        assert_eq!(context.s().obj(b).counters(CounterKind::Charge), 1, "one placement on b");
+        assert_eq!(context.s().obj(c).counters(CounterKind::Charge), 1, "one placement on c, from two sources");
+        let happened: Vec<Event> = context.g.log[events..].iter().map(|r| r.event).collect();
+        let removed: Vec<(ObjectId, CounterKind, i32)> = happened
+            .iter()
+            .filter_map(|e| match *e { Event::CountersRemoved { object, kind, amount, .. } => Some((object, kind, amount)), _ => None })
+            .collect();
+        assert_eq!(removed, vec![(a, plus, 4), (d, plus, 2)], "one removal from each source of each kind");
+        let first_put = happened.iter().position(|e| matches!(e, Event::CountersPut { .. })).unwrap();
+        assert!(happened[first_put..].iter().all(|e| matches!(e, Event::CountersPut { by: YOU, .. })), "every counter off before any goes on");
+        assert_eq!(happened[first_put..].len(), 4, "b's and c's +1/+1 and charge counters");
     }
 
     fn phase_recipient(g: &mut dyn cantrip_api::Game, _: &Asker, _: &Proposal, after: &Proposal) {

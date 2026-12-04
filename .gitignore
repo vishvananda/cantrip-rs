@@ -77,5 +77,12 @@ ai/**/*.onnx
 ai/spike/rs/target/
 ai/spike/web/node_modules/
 
+# An agent's scratch files in its worktree (break lists, commit messages, probes): inside the working directory, so
+# writing them asks nobody's permission; emptied when the slot is released.
+/.agent-scratch/
+
 # llvm-cov raw profiles
 *.profraw
+
+# The rules engine built for the browser (tools\build-engine-wasm.cmd), served beside the web client.
+dotnet/src/Cantrip.Client.Web/Platforms/WebAssembly/wwwroot/engine/

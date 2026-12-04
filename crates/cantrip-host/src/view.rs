@@ -29,9 +29,11 @@ pub fn seat(player: PlayerId) -> i32 {
     if player == PUBLIC { 0 } else { i32::from(player.0) + 1 }
 }
 
-/// The player at a seat number, or none for zero.
+/// The player at a seat number, or none for zero and for a number no player's seat can be: never another seat's player for
+/// one past the last (257 is not seat 1), nor the public (`PUBLIC`), which is no seat.
 pub fn player_at(seat: i32) -> Option<PlayerId> {
-    (seat > 0).then(|| PlayerId((seat - 1) as u8))
+    let index = u8::try_from(seat.checked_sub(1)?).ok()?;
+    Some(PlayerId(index)).filter(|&p| p != PUBLIC)
 }
 
 pub fn zone_kind_view(kind: ZoneKind) -> ZoneKindView {
@@ -123,13 +125,23 @@ pub fn restriction_view(restriction: ManaRestriction) -> (ManaSpendFilterView, M
     let filter = match restriction {
         ManaRestriction::ManaValue(m) => {
             mana_value = i32::from(m.at_least);
-            if m.or_x { ManaSpendFilterView::ManaValueOrXSpells } else { ManaSpendFilterView::ManaValueSpells }
+            match (m.creature, m.or_x) {
+                (false, false) => ManaSpendFilterView::ManaValueSpells,
+                (false, true) => ManaSpendFilterView::ManaValueOrXSpells,
+                (true, false) => panic!("a mana restriction the wire has no word for: {}", restriction.name()),
+                (true, true) => ManaSpendFilterView::CreatureManaValueOrXSpells,
+            }
         }
         r if r == ManaRestriction::NONCREATURE_SPELLS => ManaSpendFilterView::NoncreatureSpells,
         // Equipment spells or equip abilities: the equip abilities come with no other kind of ability or creature limit.
         ManaRestriction::Subtypes(s) if s.equip && !s.creature && s.abilities.is_none() => {
             subtypes = s.subtypes.iter().map(|t| t.name().to_string()).collect();
             ManaSpendFilterView::SubtypeSpellsOrEquipAbilities
+        }
+        // Room spells and unlocking doors: the unlock comes with no other kind of ability or creature limit.
+        ManaRestriction::Subtypes(s) if s.unlock && !s.creature && s.abilities.is_none() && !s.equip => {
+            subtypes = s.subtypes.iter().map(|t| t.name().to_string()).collect();
+            ManaSpendFilterView::SubtypeSpellsOrUnlockingDoors
         }
         ManaRestriction::Subtypes(s) => {
             subtypes = s.subtypes.iter().map(|t| t.name().to_string()).collect();
@@ -155,6 +167,11 @@ pub fn restriction_view(restriction: ManaRestriction) -> (ManaSpendFilterView, M
         ManaRestriction::LegendaryUncounterable | ManaRestriction::LegendarySpells => ManaSpendFilterView::LegendarySpells,
         ManaRestriction::YourCommander => ManaSpendFilterView::YourCommander,
         r if r == ManaRestriction::ARTIFACT_SPELLS => ManaSpendFilterView::ArtifactSpells,
+        r if r == ManaRestriction::ENCHANTMENT_SPELLS => ManaSpendFilterView::EnchantmentSpells,
+        r if r == ManaRestriction::UNLOCK_DOORS => ManaSpendFilterView::UnlockingDoors,
+        r if r == ManaRestriction::FACE_DOWN_SPELLS => ManaSpendFilterView::FaceDownSpells,
+        r if r == ManaRestriction::TURN_FACE_UP => ManaSpendFilterView::TurningFaceUp,
+        r if r == ManaRestriction::TURN_CREATURES_FACE_UP => ManaSpendFilterView::TurningCreaturesFaceUp,
         r if r == ManaRestriction::INSTANT_OR_SORCERY_SPELLS => ManaSpendFilterView::InstantOrSorcerySpells,
         r if r == ManaRestriction::PLANESWALKER_SPELLS => ManaSpendFilterView::PlaneswalkerSpells,
         r if r == ManaRestriction::ABILITIES => ManaSpendFilterView::ActivatedAbilities,
@@ -170,6 +187,10 @@ pub fn restriction_view(restriction: ManaRestriction) -> (ManaSpendFilterView, M
         r if r == ManaRestriction::ARTIFACT_SPELLS_OR_ABILITIES_OF_ARTIFACTS => ManaSpendFilterView::ArtifactSpellsOrAbilitiesOfArtifacts,
         r if r == ManaRestriction::ARTIFACT_SPELLS_OR_ABILITIES => ManaSpendFilterView::ArtifactSpellsOrAbilities,
         r if r == ManaRestriction::ARTIFACT_SPELLS_OR_ANY_ABILITY => ManaSpendFilterView::ArtifactSpellsOrAnyAbility,
+        r if r == ManaRestriction::ENCHANTMENT_SPELLS_OR_UNLOCKING_DOORS_OR_TURNING_UP => {
+            ManaSpendFilterView::EnchantmentSpellsOrUnlockingDoorsOrTurningFaceUp
+        }
+        r if r == ManaRestriction::FACE_DOWN_SPELLS_OR_TURNING_CREATURES_FACE_UP => ManaSpendFilterView::FaceDownSpellsOrTurningCreaturesFaceUp,
         // The card goes beside it as the viewer's handle for it (`spend_card`).
         ManaRestriction::Card(_) => ManaSpendFilterView::Card,
         r => panic!("a mana restriction the wire has no word for: {}", r.name()),
@@ -213,9 +234,15 @@ pub fn restriction_of(filter: ManaSpendFilterView, effect: ManaSpendEffectView, 
     if filter == ManaSpendFilterView::Card {
         return Some(ManaRestriction::Card(card));
     }
-    if matches!(filter, ManaSpendFilterView::ManaValueSpells | ManaSpendFilterView::ManaValueOrXSpells) {
+    let mana_value_filter = match filter {
+        ManaSpendFilterView::ManaValueSpells => Some((false, false)),
+        ManaSpendFilterView::ManaValueOrXSpells => Some((false, true)),
+        ManaSpendFilterView::CreatureManaValueOrXSpells => Some((true, true)),
+        _ => None,
+    };
+    if let Some((creature, or_x)) = mana_value_filter {
         let at_least = u8::try_from(mana_value).ok()?;
-        return Some(ManaRestriction::ManaValue(ManaValueSpells { at_least, or_x: filter == ManaSpendFilterView::ManaValueOrXSpells }));
+        return Some(ManaRestriction::ManaValue(ManaValueSpells { at_least, or_x, creature }));
     }
     if matches!(
         filter,
@@ -225,6 +252,7 @@ pub fn restriction_of(filter: ManaSpendFilterView, effect: ManaSpendEffectView, 
             | ManaSpendFilterView::SubtypeCreatureSpellsOrAbilities
             | ManaSpendFilterView::SubtypeSpellsOrAbilitiesOfPermanents
             | ManaSpendFilterView::SubtypeSpellsOrEquipAbilities
+            | ManaSpendFilterView::SubtypeSpellsOrUnlockingDoors
     ) {
         let mut named = SubtypeSet::NONE;
         for name in subtypes {
@@ -236,6 +264,7 @@ pub fn restriction_of(filter: ManaSpendFilterView, effect: ManaSpendEffectView, 
             creature: matches!(filter, ManaSpendFilterView::SubtypeCreatureSpells | ManaSpendFilterView::SubtypeCreatureSpellsOrAbilities),
             uncounterable: effect == ManaSpendEffectView::CantBeCountered,
             equip: filter == ManaSpendFilterView::SubtypeSpellsOrEquipAbilities,
+            unlock: filter == ManaSpendFilterView::SubtypeSpellsOrUnlockingDoors,
             abilities: match filter {
                 ManaSpendFilterView::SubtypeSpellsOrAbilities | ManaSpendFilterView::SubtypeCreatureSpellsOrAbilities => Some(AbilitiesOf::Sources),
                 ManaSpendFilterView::SubtypeSpellsOrAbilitiesOfPermanents => Some(AbilitiesOf::Permanents),
@@ -298,6 +327,23 @@ pub fn types_view(types: TypeSet) -> Vec<CardTypeView> {
     TYPE_ORDER.iter().filter(|(t, _)| types.has(*t)).map(|(_, v)| *v).collect()
 }
 
+/// The spells a "cast as though they had flash" permission names (`EffectKind::CastAsThoughFlash`), as Oracle text words them:
+/// "spells" for every card type a spell can have (`cantrip_mechanics::effects::cast_spells_as_though_flash_this_turn`), otherwise
+/// its types ("sorcery spells", "instant and sorcery spells", "artifact, creature, and sorcery spells").
+fn flash_spells_text(types: TypeSet) -> String {
+    if types == TypeSet::of(&CardType::ALL) {
+        return "spells".to_string();
+    }
+    let words: Vec<String> = types.iter().map(|t| t.name().to_lowercase()).collect();
+    let list = match words.as_slice() {
+        [] => "no".to_string(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    };
+    format!("{list} spells")
+}
+
 pub fn supertypes_view(s: Supertypes) -> Vec<SupertypeView> {
     let mut out = Vec::new();
     if s.legendary {
@@ -344,7 +390,7 @@ pub fn hexproof_from_text(qualities: HexproofFrom) -> String {
 }
 
 /// The keywords as a card's text words them, for the ones an effect gave an object or took from it.
-const KEYWORD_WORDS: [(Keyword, &str); 86] = [
+const KEYWORD_WORDS: [(Keyword, &str); 87] = [
     (Keyword::Flying, "Flying"),
     (Keyword::Haste, "Haste"),
     (Keyword::Vigilance, "Vigilance"),
@@ -431,6 +477,7 @@ const KEYWORD_WORDS: [(Keyword, &str); 86] = [
     (Keyword::ReadAhead, "Read ahead"),
     (Keyword::AssignsDamageByToughness, "This creature assigns combat damage equal to its toughness rather than its power."),
     (Keyword::Suspend, "Suspend"),
+    (Keyword::Rebound, "Rebound"),
 ];
 
 /// A rules line without its parenthesized reminder text, trimmed.
@@ -484,6 +531,7 @@ pub fn printed(def: &CardDef) -> ObjectView {
         other_face: def.back.map(|back| Box::new(printed(back))),
         halves: def.split.map_or_else(Vec::new, |(left, right)| vec![printed(left), printed(right)]),
         inset_spell: inset_spell(def),
+        prepare_spell: prepare_spell(def),
         prototype: def.prototype.map_or_else(String::new, |p| p.text.to_string()),
         prototyped: def.prototyped,
         ..Default::default()
@@ -494,6 +542,12 @@ pub fn printed(def: &CardDef) -> ObjectView {
 /// card: it is part of the card in every zone, though the card has only its normal characteristics there (CR 715.4, 720.4).
 fn inset_spell(def: &CardDef) -> Option<Box<ObjectView>> {
     def.inset_faces().next().map(|(_, face)| Box::new(printed(face)))
+}
+
+/// A preparation card's prepare spell (CR 722.2a), as printed, for a player to read beside the card as a double-faced card's
+/// back is: printed on the card, it is part of it whether or not the permanent is prepared.
+fn prepare_spell(def: &CardDef) -> Option<Box<ObjectView>> {
+    def.prepare.map(|spell| Box::new(printed(spell)))
 }
 
 fn target_view(game: &Game, handles: &mut HandleSpace, target: Target) -> Option<TargetMessage> {
@@ -646,7 +700,7 @@ impl<'a> Projector<'a> {
             } else {
                 PlayerStatusView::Active
             },
-            poison_counters: i32::from(player.poison()),
+            poison_counters: crate::prompt::wire(player.poison()),
             hand_count: s.zone(Zone::hand(p)).len() as i32,
             library_count: s.zone(Zone::library(p)).len() as i32,
             lands_played_this_turn: crate::prompt::wire(player.lands_played),
@@ -655,7 +709,7 @@ impl<'a> Projector<'a> {
             has_citys_blessing: player.citys_blessing,
             has_enduring_story: player.enduring_story,
             speed: player.speed.map(i32::from),
-            energy: i32::from(player.energy()),
+            energy: crate::prompt::wire(player.energy()),
             // Asked of the history: every completion is recorded (CR 309.7).
             dungeons_completed: crate::prompt::wire(count_u32(game.history().select(EventQuery::kind(EventMask::DUNGEON_COMPLETED).player(p)).count())),
             ..Default::default()
@@ -760,16 +814,39 @@ impl<'a> Projector<'a> {
             summary.controlled_by = seat(controller);
             let (who, whose) = if p == self.viewer { ("you", "your") } else { ("them", "their") };
             let verb = if controller == self.viewer { "control" } else { "controls" };
-            summary.pending_effects.push(format!("{} {verb} {who} during {whose} turn.", self.player_name(controller)));
+            // The control that works is the newest (723.1a): of a combat phase, of the turn, or of a resolution (CR 723.2).
+            let working = s.effects.iter()
+                .filter(|e| e.kind == EffectKind::ControlsPlayer(p) && s.in_game(e.controller))
+                .max_by_key(|e| e.timestamp);
+            let text = match working.map(|e| e.duration) {
+                Some(Duration::EndOfCombat) => format!("{} {verb} {who} during {whose} combat phase.", self.player_name(controller)),
+                Some(Duration::UntilResolved(serial)) => {
+                    let what = s.stack.iter().find(|i| i.serial == serial).map_or("it", |i| self.game.name(i.object));
+                    format!("{} {verb} {who} until {what} finishes resolving.", self.player_name(controller))
+                }
+                _ => format!("{} {verb} {who} during {whose} turn.", self.player_name(controller)),
+            };
+            summary.pending_effects.push(text);
         }
         for e in s.effects.iter() {
-            if let EffectKind::ControlNextTurn { player, then_extra_turn } = e.kind
+            if let EffectKind::ControlNext { player, window } = e.kind
                 && player == p
             {
                 let (who, whose, they) = if p == self.viewer { ("you", "your", "you take") } else { ("them", "their", "they take") };
                 let verb = if e.controller == self.viewer { "control" } else { "controls" };
-                let extra = if then_extra_turn { format!(" After that turn, {they} an extra turn.") } else { String::new() };
-                summary.pending_effects.push(format!("{} {verb} {who} during {whose} next turn.{extra}", self.player_name(e.controller)));
+                let (next, extra) = match window {
+                    ControlWindow::Turn { then_extra_turn } => (
+                        "turn",
+                        if then_extra_turn { format!(" After that turn, {they} an extra turn.") } else { String::new() },
+                    ),
+                    ControlWindow::CombatPhase => ("combat phase", String::new()),
+                    // "While that spell is resolving" (CR 723.2): about the spell it waits on.
+                    ControlWindow::Resolution => {
+                        summary.pending_effects.push(format!("{} {verb} {who} while {} is resolving.", self.player_name(e.controller), self.game.name(e.affected)));
+                        continue;
+                    }
+                };
+                summary.pending_effects.push(format!("{} {verb} {who} during {whose} next {next}.{extra}", self.player_name(e.controller)));
             }
         }
         // "The 'legend rule' doesn't apply to permanents you control this turn" (CR 704.5j, 611.2c): a rule about the player, on
@@ -783,7 +860,7 @@ impl<'a> Projector<'a> {
         // made about the player's spells, on no object, so the page says it beside their life total in the card's own words,
         // named for the card that made it. The other seat is told whose spells it changes.
         for e in s.effects.iter() {
-            if let EffectKind::SpellCostChange { card, index, player } = e.kind
+            if let EffectKind::SpellCostChange { card, index, player, .. } = e.kind
                 && player == p
             {
                 let def = game.cards.get(card);
@@ -792,6 +869,22 @@ impl<'a> Projector<'a> {
                     format!("{}: {text}", def.name)
                 } else {
                     format!("{}'s effect on their spells: {text}", def.name)
+                });
+            }
+        }
+        // "For one spell this turn, you may spend mana as though it were mana of any type to pay that spell's mana cost" (CR
+        // 609.4b, 611.2a): a rule a resolved ability gave the player for paying their spells' mana costs, on no object, said as
+        // the cost changes are, in the card's own words and named for it, until it ends or a spell uses it up.
+        for e in s.effects.iter() {
+            if let EffectKind::ManaCostRuleForOneSpell { card, index } = e.kind
+                && e.controller == p
+                && let Some(rule) = game.cards.get(card).mana_cost_spend_rules.get(index as usize)
+            {
+                let name = game.cards.get(card).name;
+                summary.pending_effects.push(if p == self.viewer {
+                    format!("{name}: {}", rule.text)
+                } else {
+                    format!("{name}'s effect on their spells: {}", rule.text)
                 });
             }
         }
@@ -881,6 +974,7 @@ impl<'a> Projector<'a> {
                         | DelayedWhen::StepOfNextTurn { .. }
                         | DelayedWhen::NextThisTurn
                         | DelayedWhen::UntilNextTurnOf(_)
+                        | DelayedWhen::ThroughNextTurnOf { .. }
                         | DelayedWhen::EachStep { .. }
                         | DelayedWhen::ExtraTurnStep { .. }
                         | DelayedWhen::NextTurnStep { .. }
@@ -950,6 +1044,7 @@ impl<'a> Projector<'a> {
             let text = match e.kind {
                 EffectKind::PlayerProtectionFromEverything if e.controller == p => format!("{you} have protection from everything"),
                 EffectKind::PlayerHexproof if e.controller == p => format!("{you} have hexproof"),
+                EffectKind::ManaKept(mana) if e.controller == p => format!("{you} don't lose unspent {} mana as steps and phases end", mana.color().map_or("colorless", |c| c.name()).to_lowercase()),
                 EffectKind::CantActivatePowerUp => "Power-up abilities can't be activated".to_string(),
                 EffectKind::CreaturesAssignDamageByToughness if e.controller == p => {
                     format!("{} creatures with toughness greater than power assign combat damage equal to toughness", if p == self.viewer { "Your" } else { "Their" })
@@ -957,6 +1052,9 @@ impl<'a> Projector<'a> {
                 EffectKind::LifeTotalCantChange(q) if q == p => {
                     format!("{} life total can't change", if p == self.viewer { "Your" } else { "Their" })
                 }
+                // "You may cast [sorcery] spells as though they had flash" (CR 702.8a, 611.2c): a permission about the player, on no
+                // object (Borne Upon a Wind, Teferi, Time Raveler's +1).
+                EffectKind::CastAsThoughFlash(types) if e.controller == p => format!("{you} may cast {} as though they had flash", flash_spells_text(types)),
                 _ => continue,
             };
             summary.pending_effects.push(format!("{text}{}.", self.effect_until_text(e)));
@@ -1228,6 +1326,11 @@ impl<'a> Projector<'a> {
             oracle_text: text,
             ..Default::default()
         };
+        // The creature type revealed as its cost was paid (`Cost::reveal_secret_type`, CR 601.2h) is public, as the one a spell's
+        // cost announced is (`describe`): it decides what the ability does, and the permanent that chose it may be gone.
+        if let Some(sub) = item.announced_type() {
+            view.choices.push(ChoiceView { key: "creature type".into(), value: sub.name().to_string(), ..Default::default() });
+        }
         for t in self.game.state.targets(item) {
             if let Some(message) = target_view(game, handles, *t) {
                 view.targets.push(SpellTargetView {
@@ -1403,6 +1506,7 @@ impl<'a> Projector<'a> {
             Expiry::EndOfYourNextTurn => format!("until {whose} next turn ends"),
             Expiry::UntilYourNextEndStep => format!("until {whose} next end step"),
             Expiry::UntilYourNextStep(step) => format!("until {whose} next {} begins", step.name()),
+            Expiry::UntilNextTurnOf(player) => format!("until {} next turn", if player == self.viewer { "your".to_string() } else { format!("{}'s", self.names.get(player.index()).cloned().unwrap_or_default()) }),
             // Named as the permanent is now: a transformed one by its other face (CR 712.18).
             Expiry::WhileControls(source) => {
                 let name = self.game.cards.get(self.game.chars(source).card).name;
@@ -1424,6 +1528,7 @@ impl<'a> Projector<'a> {
                 let name = self.game.cards.get(self.game.chars(object).card).name;
                 text.push_str(&format!(", during any turn {who} put a {} counter on {name}", kind.name()))
             }
+            Some(PlayCondition::DuringYourTurn) => text.push_str(&format!(", during {whose} turn")),
             None => {}
         }
         // "A card exiled with [it]" (CR 607.2a): one card of those it covers, then it is used up.
@@ -1443,8 +1548,13 @@ impl<'a> Projector<'a> {
         if grant.flashback {
             text.push_str(", then exiled");
         }
-        if grant.exile_instead != ExileInstead::Never {
-            text.push_str(", exiled instead of put into the graveyard");
+        if grant.harmonize {
+            text.push_str(", for its harmonize cost, then exiled");
+        }
+        match grant.exile_instead {
+            ExileInstead::Never => {}
+            ExileInstead::BottomOfLibrary => text.push_str(", put on the bottom of its owner's library instead of into the graveyard"),
+            _ => text.push_str(", exiled instead of put into the graveyard"),
         }
         // What the permission adds to playing it, for what the card can be played as: a spell's extra cost (CR 601.2f), a land's
         // entering tapped (CR 614.1c). A modal double-faced card may be either (CR 712.3, 712.12).
@@ -1457,6 +1567,10 @@ impl<'a> Projector<'a> {
         }
         if grant.life_for_mana_value && spell {
             text.push_str(", a spell for life equal to its mana value");
+        }
+        // What a spell cast by it is waterbent for, where that is the cost it names instead of its mana cost (CR 701.67a, 118.9).
+        if let Some(instead) = grant.instead.filter(|_| grant.waterbend && spell) {
+            text.push_str(&format!(", a spell by waterbending {{{}}}", instead.generic));
         }
         if grant.lands && grant.enters_tapped && land {
             text.push_str(", a land enters tapped");
@@ -1513,6 +1627,13 @@ impl<'a> Projector<'a> {
             for (ordinal, sub) in [("first", first), ("second", second)] {
                 choices.push(ChoiceView { key: format!("{ordinal} {}", crate::text::subtype_kind(sub)), value: sub.name().to_string(), ..Default::default() });
             }
+        }
+        // A type chosen in secret is shown only to the player who chose it, until it is revealed as a cost (CR 607.2d): then it is
+        // the announced type of the ability on the stack, below.
+        if let Some((sub, chooser)) = s.secret_subtype(text)
+            && chooser == self.viewer
+        {
+            choices.push(ChoiceView { key: "secret creature type".into(), value: sub.name().to_string(), ..Default::default() });
         }
         if let Some(p) = s.chosen_player(text) {
             choices.push(ChoiceView { key: "player".into(), value: seat(p).to_string(), ..Default::default() });
@@ -1595,6 +1716,7 @@ impl<'a> Projector<'a> {
             monstrous: obj.marks.monstrous,
             solved: on_battlefield && obj.marks.solved,
             suspected: on_battlefield && effect(EffectKind::Suspected),
+            ring_bearer: game.is_ring_bearer(id),
             phased_out,
             station_pt: cantrip_oracle::station_pt(def.name).unwrap_or_default().to_string(),
             printed_power: printed_pt.map(|(p, _)| p),
@@ -1631,6 +1753,8 @@ impl<'a> Projector<'a> {
             halves: def.split.map_or_else(Vec::new, |(left, right)| vec![printed(left), printed(right)]),
             // Cast as its Adventure or Omen, it is that face alone (CR 715.3b, 720.3b), whose definition has no inset.
             inset_spell: inset_spell(def),
+            // A preparation card's prepare spell is printed beside the creature (CR 722.2a): read with it, prepared or not.
+            prepare_spell: prepare_spell(def),
             // The prototype line is part of the card, and of its prototyped face (CR 718.2a).
             prototype: def.prototype.map_or_else(String::new, |p| p.text.to_string()),
             prototyped: def.prototyped,
@@ -1709,6 +1833,14 @@ impl<'a> Projector<'a> {
                 if idle {
                     view.spent_lines.push(i as i32);
                 }
+            }
+        }
+        // The Ring (CR 701.54c): one line for each of its abilities in the order it gains them, one each time the Ring tempts
+        // its owner; the lines it has not gained yet are greyed.
+        if zone.is(ZoneKind::Command) && std::ptr::eq(def, &cantrip_mechanics::the_ring::THE_RING) {
+            let gained = game.history().times_ring_tempted(obj.owner);
+            for i in gained..view.oracle_text.split('\n').count() {
+                view.spent_lines.push(i as i32);
             }
         }
         for permission in s.permissions.iter().filter(|p| s.permission_covers(p, id)) {
@@ -1922,7 +2054,7 @@ impl<'a> Projector<'a> {
             // the stack (a spell cast face down by morph or disguise, CR 708.4) and no characteristics at all in exile; what it
             // really is only to a seat that may look at it, its controller for a permanent or a spell (CR 708.5) and those who
             // saw it go there for a card (CR 406.3), and to a seat it is being shown to (a reveal, CR 701.20a, 701.40g).
-            let looks = knows_face(s, self.viewer, id) || self.faces.contains(&id);
+            let looks = knows_face(game, self.viewer, id) || self.faces.contains(&id);
             if !on_battlefield && !zone.is(ZoneKind::Stack) {
                 view.name = String::new();
                 view.mana_cost = String::new();
@@ -1937,6 +2069,7 @@ impl<'a> Projector<'a> {
                 view.produces_mana = false;
                 view.other_face = None;
                 view.inset_spell = None;
+                view.prepare_spell = None;
                 view.starting_counter = None;
                 view.station_pt = String::new();
                 // Nothing the layers or the printed card say about it crosses either (CR 406.3): not that it is every creature
@@ -2064,7 +2197,7 @@ mod tests {
         let source = game.state.push_obj(Obj::new(cards.id_of(&SOURCE), PlayerId(0), Zone::BATTLEFIELD));
         game.state.zone_push(Zone::BATTLEFIELD, source);
         let members = game.state.members_push(&[source]);
-        game.state.delayed_push(cantrip_state::Delayed { when: DelayedWhen::AnyOfObjectsLeaves, source, controller: PlayerId(0),
+        game.state.delayed_push(cantrip_state::Delayed { chosen: None, when: DelayedWhen::AnyOfObjectsLeaves, source, controller: PlayerId(0),
             ability: AbilityRef::delayed(cards.id_of(&SOURCE), 0), subject: Target::None, members, since: 0,
             acquired: Acquired::OWN, words: None, unless: None });
         let names = vec!["A".to_string(), "B".to_string()]; let faces = HashSet::new();
@@ -2357,7 +2490,7 @@ mod tests {
         game.state.zone_push(Zone::BATTLEFIELD, target);
         let timestamp = game.state.timestamp();
         game.state.effect_push(ContinuousEffect { source, controller: owner, timestamp, affected: target,
-            kind: EffectKind::Replacement { card, index: 0, to: Target::None, into: Target::None }, duration: Duration::EndOfTurn, words: Words::NONE });
+            kind: EffectKind::Replacement { card, index: 0, to: Target::None, into: Target::None, value: 0 }, duration: Duration::EndOfTurn, words: Words::NONE });
         let names = vec!["A".to_string(), "B".to_string()];
         let faces = HashSet::new();
         for viewer in [owner, PlayerId(1), PUBLIC] {
@@ -2395,7 +2528,7 @@ mod tests {
         let (monolith, chosen, creature, other) = (put("Jade Monolith", owner), put("Fencing Ace", PlayerId(1)), put("Grizzly Bears", owner), put("Yoked Ox", owner));
         let timestamp = game.state.timestamp();
         game.state.effect_push(ContinuousEffect { source: monolith, controller: owner, timestamp, affected: chosen,
-            kind: EffectKind::Replacement { card, index: 0, to: Target::Object(creature), into: Target::None }, duration: Duration::EndOfTurn, words: Words::NONE });
+            kind: EffectKind::Replacement { card, index: 0, to: Target::Object(creature), into: Target::None, value: 0 }, duration: Duration::EndOfTurn, words: Words::NONE });
         let names = vec!["A".to_string(), "B".to_string()];
         let faces = HashSet::new();
         let projector = Projector { game: &game, viewer: owner, names: &names, conceded: &[false, false], faces: &faces };
@@ -2486,6 +2619,11 @@ mod tests {
         let (filter, effect, subtypes, mana_value) = restriction_view(carnelian);
         assert_eq!((filter, effect, subtypes.as_slice()), (ManaSpendFilterView::None, ManaSpendEffectView::GainsHaste, ["Dragon".to_string()].as_slice()));
         assert_eq!(restriction_of(filter, effect, &subtypes, mana_value, ObjectId::NONE), Some(carnelian));
+        // Smoky Lounge's: Room spells and unlocking doors.
+        let lounge = ManaRestriction::Subtypes(SubtypeSpells::of(Subtype::Room).or_unlocking_doors());
+        let (filter, effect, subtypes, mana_value) = restriction_view(lounge);
+        assert_eq!((filter, subtypes.as_slice()), (ManaSpendFilterView::SubtypeSpellsOrUnlockingDoors, ["Room".to_string()].as_slice()));
+        assert_eq!(restriction_of(filter, effect, &subtypes, mana_value, ObjectId::NONE), Some(lounge));
     }
 
     /// A power and toughness printed as stars are not a number on the printed card: the goyfs' sizes are their abilities'
@@ -2554,6 +2692,35 @@ mod tests {
         assert!(goaded(&game), "Koloth's static ability goads every Tribble");
     }
 
+    /// A permission whose spell would go to the bottom of its owner's library instead of the graveyard says so, not "exiled"
+    /// (CR 614.1a, 401.4: `ExileInstead::BottomOfLibrary`, the rider of Kylox's Voltstrider's cast).
+    #[test]
+    fn a_bottom_of_library_rider_is_not_worded_as_an_exile() {
+        let cards = cantrip_engine::cards();
+        let mut game = cantrip_engine::Game::new(cards, &Setup { decks: vec![vec![], vec![]], ..Default::default() });
+        let you = PlayerId(0);
+        let bolt = game.state.push_obj(Obj::new(cards.find("Lightning Bolt").expect("the card"), you, Zone::exile(you)));
+        game.state.zone_push(Zone::exile(you), bolt);
+        let text = |game: &cantrip_engine::Game| {
+            let mut handles = HandleSpace::new();
+            let view = player_view(game, you, &mut handles, &["Alice".into(), "Bob".into()], &[false, false], &HashSet::new(), &HashSet::new(), &HashSet::new());
+            let bolt = view.objects.iter().find(|o| o.handle == handles.handle(bolt)).expect("the Bolt");
+            bolt.play_permissions.iter().map(|p| p.text.clone()).collect::<Vec<_>>()
+        };
+        for (exile_instead, words) in [
+            (ExileInstead::BottomOfLibrary, ", put on the bottom of its owner's library instead of into the graveyard"),
+            (ExileInstead::Spell, ", exiled instead of put into the graveyard"),
+        ] {
+            game.state.permissions.clear();
+            let grant = PlayGrant { exile_instead, expiry: Expiry::EndOfTurn, ..PlayGrant::CAST };
+            game.state.permission_push(PlayPermission { what: Playable::Card(bolt), player: you, grant, by: Grant { object: bolt, ability: AbilityRef::default() }, turn: 0 });
+            let lines = text(&game);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(words), "{lines:?}");
+            assert_eq!(lines[0].contains("exiled"), exile_instead == ExileInstead::Spell, "{lines:?}");
+        }
+    }
+
     /// "Hexproof from [quality]" granted to a card is worded as printed cards word it (CR 702.11d, 702.11f-g).
     #[test]
     fn hexproof_from_is_worded_as_cards_print_it() {
@@ -2594,7 +2761,7 @@ mod tests {
         let deck = vec![cards.find("Celestial Reunion").expect("the card"); 20];
         let game = cantrip_engine::Game::new(cards, &Setup { decks: vec![deck.clone(), deck], ..Default::default() });
         let id = game.state.zone(Zone::library(PlayerId(0)))[0];
-        let item = StackItem { event_amount: None,
+        let item = StackItem { chosen: None, event_amount: None,
             kind: StackKind::Spell,
             object: id,
             ability: AbilityRef { card: game.chars(id).card, index: 0 },
@@ -2617,7 +2784,7 @@ mod tests {
             shares: StackItem::NO_SHARES,
             opponent_choosing: None,
             spill: 0,
-            exile_instead: ExileInstead::Never,
+            exile_instead: ExileInsteads::NONE,
             flashback: false,
             attacking: false,
             since: 0, tapped_since: 0,
@@ -2643,5 +2810,39 @@ mod tests {
     fn stangg_twin_shows_no_mana_cost() {
         let twin = cantrip_engine::cards().get(cantrip_engine::card("Stangg Twin").unwrap());
         assert_eq!(cost_text(twin), "");
+    }
+
+    /// The Ring-bearer is shown as one (CR 701.54b), to every viewer, and its owner's Ring greys the abilities it has not gained
+    /// yet: one for each time the Ring has tempted them (CR 701.54c).
+    #[test]
+    fn the_ring_bearer_and_the_abilities_the_ring_has_gained_are_shown() {
+        static BEAR: CardDef =
+            CardDef { name: "Ring view bear", types: TypeSet::of(&[CardType::Creature]), power: Some(2), toughness: Some(2), ..CardDef::BLANK };
+        let ring_def = &cantrip_mechanics::the_ring::THE_RING;
+        let cards = Box::leak(Box::new(CardTable::new([&BEAR, ring_def])));
+        let mut game = Game::new(cards, &Setup { decks: vec![vec![], vec![]], ..Default::default() });
+        let owner = PlayerId(0);
+        let bear = game.state.push_obj(Obj::new(cards.id_of(&BEAR), owner, Zone::BATTLEFIELD));
+        game.state.zone_push(Zone::BATTLEFIELD, bear);
+        let ring = game.state.push_obj(Obj::new(cards.id_of(ring_def), owner, Zone::COMMAND));
+        game.state.zone_push(Zone::COMMAND, ring);
+        game.state.update_obj(bear, |o| o.marks.ring_bearer = true);
+        for _ in 0..2 {
+            let serial = game.log.len() as u32;
+            game.log.push(Record { serial, turn: 1, step: Step::PrecombatMain, active: owner, cause: Cause::Rules,
+                event: Event::RingTempted { player: owner, bearer: Some(bear) } });
+        }
+        let names = vec!["A".to_string(), "B".to_string()];
+        let faces = HashSet::new();
+        for viewer in [owner, PlayerId(1), PUBLIC] {
+            let projector = Projector { game: &game, viewer, names: &names, conceded: &[false, false], faces: &faces };
+            let mut handles = HandleSpace::new();
+            let handle = handles.handle(bear);
+            assert!(projector.describe(bear, handle, None, &mut handles).ring_bearer);
+            let handle = handles.handle(ring);
+            let shown = projector.describe(ring, handle, None, &mut handles);
+            assert_eq!(shown.oracle_text.split('\n').count(), 4);
+            assert_eq!(shown.spent_lines, vec![2, 3], "two temptations, two abilities");
+        }
     }
 }

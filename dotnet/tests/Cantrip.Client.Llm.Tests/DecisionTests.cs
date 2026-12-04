@@ -653,6 +653,21 @@ public sealed class DecisionTests
     }
 
     [Fact]
+    public void Asks_who_chooses_a_target_of_an_opponents_choice_in_the_rules_words()
+    {
+        // Cuombajj Witches with more than one player to leave its target to (CR 601.7a, 602.3a): the engine's verb says what
+        // the player chosen does.
+        var chooser = new ScriptedChooser([1]);
+
+        AnswerPayload answer = new Decisions(chooser).Answer(
+            Seated(Creature(1, "Cuombajj Witches", 1, 3)),
+            new ChoosePlayerPromptMessage { Player = Me, Source = Handle(1), Candidates = [Me, Them], Verb = "chooses its targets" });
+
+        Assert.Equal(Them, Assert.IsType<PlayerChosenAnswer>(answer).Player);
+        Assert.EndsWith(": choose a player, who chooses its targets.", chooser.Asked[0].Heading, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Asks_a_counter_payments_x_as_counters_up_to_those_on_the_source()
     {
         // Tetravus: "you may remove any number of +1/+1 counters from this creature" (CR 118.3). X is counters removed, up to
@@ -681,6 +696,51 @@ public sealed class DecisionTests
         Assert.Equal(ActionKindView.IncreaseX, Assert.IsType<TakeActionAnswer>(answer).Kind);
         Assert.Contains("number of +1/+1 counters you remove from", chooser.Asked[0].Heading, StringComparison.Ordinal);
         Assert.Equal(["Don't pay.", "Remove X = 0.", "Remove X = 1.", "Remove X = 2.", "Remove X = 3."], chooser.Asked[0].Choices);
+    }
+
+    [Fact]
+    public void Asks_a_collect_evidence_x_as_mana_value_up_to_what_the_graveyard_adds_up_to()
+    {
+        // Incinerator of the Guilty: "you may collect evidence X" (CR 701.59a). X is the total mana value of the cards exiled
+        // from the graveyard - here a 1 and a 2 - not mana, and choosing two raises X toward it.
+        var chooser = new ScriptedChooser([3]);
+        ObjectView incinerator = Creature(1, "Incinerator of the Guilty", 6, 6);
+        ObjectView bolt = Card(2, "Lightning Bolt", "{R}");
+        ObjectView bears = Card(3, "Grizzly Bears", "{1}{G}");
+        foreach ((ObjectView card, int value) in new[] { (bolt, 1), (bears, 2) })
+        {
+            card.Zone = ZoneKindView.Graveyard;
+            card.ManaValue = value;
+        }
+
+        PlayerView view = View(incinerator, bolt, bears);
+        view.Zones.Add(new() { Kind = ZoneKindView.Graveyard, Owner = Me, ContentsVisible = true, Contents = [bolt.Handle, bears.Handle], Count = 2 });
+        var transport = new Held();
+        var client = new GameClient(transport);
+        transport.Inbound.Enqueue(new WelcomeMessage { Seat = Me, PlayerNames = ["Bot 1", "Bot 2"] });
+        transport.Inbound.Enqueue(new StateMessage { View = view });
+        client.Pump();
+
+        AnswerPayload answer = new Decisions(chooser).Answer(
+            client,
+            new UnlessPaysPromptMessage
+            {
+                Player = Me,
+                Source = Handle(1),
+                Subject = Handle(1),
+                Verb = "CollectEvidenceX",
+                Question = "collect evidence X?",
+                Total = "{0}",
+                Remaining = "{0}",
+                ChoosingX = true,
+                X = 0,
+                XCollectsEvidence = true,
+                Options = [new() { Kind = ActionKindView.PayCost }, new() { Kind = ActionKindView.IncreaseX }, new() { Kind = ActionKindView.DeclineCost }],
+            });
+
+        Assert.Equal(ActionKindView.IncreaseX, Assert.IsType<TakeActionAnswer>(answer).Kind);
+        Assert.Contains("total mana value X or more from your graveyard, whose cards add up to 3", chooser.Asked[0].Heading, StringComparison.Ordinal);
+        Assert.Equal(["Don't collect evidence.", "Collect evidence X = 0.", "Collect evidence X = 1.", "Collect evidence X = 2.", "Collect evidence X = 3."], chooser.Asked[0].Choices);
     }
 
     [Fact]
@@ -766,9 +826,38 @@ public sealed class DecisionTests
         }
     }
 
+    [Fact]
+    public void A_mana_ability_an_effect_has_it_activate_is_the_one_that_costs_it_least()
+    {
+        // Drain Power's "target player activates a mana ability of each land they control" (CR 117.2e): it must be activated,
+        // and its mana goes to Drain Power's caster, so the seat takes Shivan Reef's {C} rather than its damaging {U} or {R}.
+        var decisions = new Decisions(new SilentChooser());
+        GameClient client = Seated(Creature(5, "Grizzly Bears", 2, 2));
+        var prompt = new ActivateManaAbilityPromptMessage
+        {
+            Player = Me,
+            Source = Handle(9),
+            Options =
+            [
+                new() { Kind = ActionKindView.ActivateAbility, Source = Handle(7), AbilityIndex = 1, DamageToController = 1, ColorChoices = [ColorView.Blue, ColorView.Red], ProducesOfAnyOneColor = 1 },
+                new() { Kind = ActionKindView.ActivateAbility, Source = Handle(7), AbilityIndex = 0, Produces = [ManaTypeView.Colorless] },
+            ],
+        };
+
+        TakeActionAnswer answer = Assert.IsType<TakeActionAnswer>(decisions.Answer(client, prompt));
+        Assert.Equal(0, answer.AbilityIndex);
+        Assert.Equal(Handle(7), answer.Source);
+    }
+
     public static TheoryData<PromptPayload> EveryPrompt() =>
     [
         new ChooseNumberPromptMessage { Player = Me, Least = 300, Most = uint.MaxValue },
+        new ActivateManaAbilityPromptMessage
+        {
+            Player = Me,
+            Source = Handle(9),
+            Options = [new() { Kind = ActionKindView.ActivateAbility, Source = Handle(5), ColorChoices = [ColorView.Green] }],
+        },
         new PriorityPromptMessage
         {
             Player = Me,

@@ -4,10 +4,15 @@ A Magic-like rules engine, server and web client. The rules engine is Rust: the 
 (`Cargo.toml`, `crates/`). The server, Discord bot and web client are C#, under `dotnet/`, and reach the engine through
 `IRulesHost`. `tools\test.cmd` builds everything and runs the fast tests - every test that does not run on the wall
 clock, the Rust workspace included (`cargo test --profile checked --workspace` with `CANTRIP_VERIFY=1`: the cards
-profile with the debug assertions on); run it before
-finishing a change. A change that touches only cards, content, mechanics or scenarios runs `tools\test.cmd
-/engine`, the Rust workspace alone: nothing on the .NET side can tell a card apart. A core, host or client change
-runs the whole suite. Wall-clock tests - the browser tests, and those marked `[Trait("Category", "WallClock")]` (real
+profile with the debug assertions on). **It is the per-chunk and nightly run, not a gate on every commit:** a change
+runs the tests of what it touches - a card its own scenarios (`corpus -- --card "Name"`), an engine change the unit
+tests of its crates and the scenario and test categories of its impact surface, a client change the tests that cover
+what it changed - and lands by merge to head and, when it changed more than a card, a type-check of every crate and
+test (`cargo check --profile checked --workspace --tests`, and `dotnet build` when `dotnet/` changed). **Building and
+running every engine test is a once-per-chunk job, never a landing's:** the whole suite (`tools\test.cmd`; `/engine`
+is the Rust workspace alone - `cargo test --profile checked --workspace`, built and run) runs when a chunk of work is
+done - every hundred cards - and at most nightly, on a machine with no other build running; what it finds is fixed at
+once. Wall-clock tests - the browser tests, and those marked `[Trait("Category", "WallClock")]` (real
 sockets, the engine host's whole games, the Discord bot's tables, whole events played by bots) - run only when the work
 touches what they cover: `test.cmd /filter "..."` for those, `/noweb` for all but the browser's, `/all` for everything.
 Never run them as a habit or to time the suite; a new test that waits on time takes a fake `TimeProvider` instead,
@@ -77,6 +82,15 @@ first card that has it** - one function or module in `cantrip-mechanics` named f
 printed again. It goes in the core instead only when it changes a core procedure (trample, first strike, split
 second).
 
+**A second card is necessary, never sufficient: shared code needs an engineering reason.** A non-keyword function
+goes into `cantrip-mechanics` when it holds something that has to be decided in one place, so that a fix or a rule
+change lands once: a rules subtlety a card would get wrong on its own, how a fact is represented (`teamwork::used`,
+never `paid > 0` in a card), a procedure with real logic. A couple of lines that only combine pieces already shared -
+an existing filter and "you control", an existing helper called after the card's own step - stay in every card that
+writes them, however many do. Two cards with the same three lines are not a finding and not a cleanup to file: a
+shared name for them saves nothing and grows the surface every card has to search. Using what is already shared
+is still required: a hand-written copy of an existing shared function is replaced by a call to it.
+
 **The past is asked of the event history, never of a counter.** Every event since the game began is in
 `q.history()` (`cantrip_api::history`). A one-off question is written in the card's file (`EventQuery`, or an iterator
 over the records); a question a second printed card asks moves to `cantrip_mechanics::history`; the core only records
@@ -144,7 +158,8 @@ is pushed from there. Card art never goes in: `content/*/images/` is gitignored 
 - `crates/` — the rules engine (the Rust workspace, `Cargo.toml` at the root): `cantrip-state`, `cantrip-api`,
   `cantrip-rules`, `cantrip-mechanics`, `cantrip-oracle` (generated), `cantrip-cards` (the cards), `cantrip-engine`,
   `cantrip-script` (scenarios), `cantrip-bench`, `cantrip-host` (the `cantrip-native-host` sidecar the server drives
-  over JSON lines; protocol in `docs/host-protocol.md`). Build output is `target/`.
+  over JSON lines; protocol in `docs/host-protocol.md`), `cantrip-wasm` (the same requests served in a web page,
+  `docs/engine-in-the-browser.md`). Build output is `target/`.
 - `.claude/worktrees/pool-<n>` — the agents' worktree pool, reached only through `tools\worktree.cmd`: a lease for
   new work, a single-use token for each agent let into it, one member at a time (`coordinator.md` step 0). Opt-in per
   machine: the `worktree-pool-setup` skill installs its hooks in the gitignored `.claude/settings.local.json`.
@@ -179,6 +194,10 @@ is pushed from there. Card art never goes in: `content/*/images/` is gitignored 
   `draft-winston-vs-bot.cmd`, `draft-grid-vs-bot.cmd` and `draft-booster-vs-bots.cmd` (a draft against bots, then the
   games), `play-release-build.cmd` (the shipping build), and the bot labs. Generators are in `tools/maintenance/`
   (`new-card.py`); `tools/README.md` lists everything.
+- `tools/workers/` — the worker manager, `tools\cantrip-workers.cmd` (`docs/workers.md`): the one way code and agents
+  get and use a compute machine - this one, another on the network, a rented vast.ai box - through a lease
+  (`lease`, `exec`, `push`, `pull`, `release`). Never `ssh` or `scp` to a worker directly; the pool (addresses, keys,
+  budgets) is local to each machine and never in the repository.
 - `docs/engine-design.md` — the engine's design and plan; keep it current when it moves.
 - `docs/known-issues.md` — bugs being tracked: client, tooling and harness problems, and paths no scenario runs yet,
   with severity, notes and the scenarios that show them. A rules deviation is listed there only while its fix is under

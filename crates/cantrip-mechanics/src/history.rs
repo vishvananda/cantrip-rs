@@ -25,6 +25,22 @@ pub fn done_this_turn(q: &dyn Query, asker: &Asker) -> bool {
     asker.asked_ability().is_some_and(|ability| q.history().done(asker.source, ability, asker.controller))
 }
 
+/// "If you haven't cast a spell from your hand this turn" (CR 603.4, 601.2i, 400.1), the intervening "if" of a triggered ability: true
+/// while its controller has cast no spell this turn from their own hand, the card being theirs. A spell cast from a graveyard,
+/// exile or the library, from another player's hand, or by an opponent does not count. Canyon Crab and Emergent Haunting print it.
+pub fn you_havent_cast_a_spell_from_your_hand(q: &dyn Query, asker: &Asker) -> bool {
+    !q.history().casts_by(asker.controller).any(|cast| cast.from == ZoneKind::Hand && q.state().obj(cast.spell).owner == asker.controller)
+}
+
+/// "If you've cast two or more spells this turn" (CR 601.2i): whether `player` has cast at least two spells this turn, whichever
+/// zone they were cast from and however they ended up (a countered spell, or one still on the stack, was cast; a copy is not, CR
+/// 707.10). A permanent spell that has since entered counts, so a creature that was itself the second spell cast sees that. Loan
+/// Shark and Reverberating Summons ask it as an intervening "if" (CR 603.4), Brightspear Zealot as a static ability, Effortless
+/// Master as it enters and Illvoi Infiltrator of a block.
+pub fn cast_two_or_more_spells_this_turn(history: History<'_>, player: PlayerId) -> bool {
+    history.casts_by(player).nth(1).is_some()
+}
+
 /// "[It] attacked during your last turn" (CR 508.1, 500.1): `object` was declared as an attacker in the most recent turn before
 /// this one that `player` was the active player of (turns they had no events in do not count, so a skipped turn is not
 /// their last). The object is the one that attacked, so a permanent that left and came back has not (CR 400.7). Giant Turtle
@@ -49,7 +65,7 @@ pub fn cast_of(q: &dyn Query, id: ObjectId) -> Option<Cast> {
 /// permission.
 pub fn way_kind_of(q: &dyn Query, cast: Cast) -> Option<WayKind> {
     match cast.granted_by() {
-        Some(grant) => grant.ability.as_granted_way().and_then(|k| q.card(grant.ability.card).granted_ways.get(k)).map(|w| w.kind),
+        Some(grant) => q.card(grant.ability.card).permanent_way(grant.ability).map(|w| w.kind),
         None => (cast.way > 0).then(|| q.card(q.obj(cast.spell).card).ways.get(cast.way as usize - 1)).flatten().map(|w| w.kind),
     }
 }
@@ -126,6 +142,15 @@ pub fn cast_from_graveyard_as_it_entered<'a>(history: History<'a>, permanent: Ob
         .and_then(|spell| cast_from_graveyard(history, spell))
 }
 
+/// "If one or more cards were put into exile this turn" (CR 603.4): asked of the history, by anyone, from any zone. A token is not a
+/// card (CR 108.2, 111.1). Ennis, Debate Moderator and Ashiok, Wicked Manipulator's Nightmare tokens print it, each checked as the
+/// ability would trigger and again as it resolves.
+pub fn a_card_was_put_into_exile_this_turn(q: &dyn Query, _: &Asker) -> bool {
+    q.history()
+        .select(EventQuery::kind(EventMask::ZONE_CHANGE).to(ZoneKind::Exile).this_turn())
+        .any(|r| matches!(r.event, Event::ZoneChange { new, .. } if !q.obj(new).token))
+}
+
 /// An opponent was dealt noncombat damage this turn (CR 120.2). Grim Repriser and Whiplash Wordsmith ask this
 /// same question, from an activated ability's condition and a static ability's layers respectively.
 pub fn opponent_dealt_noncombat_damage_this_turn(history: History<'_>, state: &GameState, player: PlayerId) -> bool {
@@ -170,6 +195,23 @@ pub fn second_card_drawn_this_turn(q: &dyn Query, event: &Event) -> Option<Playe
 /// Spells cast this turn by every player (storm, CR 702.40a, counts those cast before the storm spell: subtract it).
 pub fn spells_cast_this_turn(q: &dyn Query) -> usize {
     q.history().casts().count()
+}
+
+/// The spells cast during the previous turn (CR 500.1), by every player, in order, whether or not the asking permanent was on the
+/// battlefield for any of it: the Werewolves' "if no spells were cast last turn" and "if a player cast two or more spells last
+/// turn" (Kessig Forgemaster, Hanweir Watchkeep). A copy of a spell was not cast (CR 707.10), so it is none of them.
+pub fn casts_last_turn(q: &dyn Query) -> impl Iterator<Item = &Cast> + '_ {
+    let last_turn = q.state().turn.number.saturating_sub(1);
+    q.history().all().iter().filter(move |r| r.turn == last_turn).filter_map(|r| match &r.event {
+        Event::Cast(c) => Some(c),
+        _ => None,
+    })
+}
+
+/// "You've cast N or more instant and sorcery spells this turn" (CR 601.2i): how many instant and sorcery spells `player` has cast this
+/// turn, counted as they were cast, countered ones too. Arclight Phoenix and Case of the Ransacked Lab print it.
+pub fn instants_and_sorceries_cast_this_turn(q: &dyn Query, player: PlayerId) -> usize {
+    q.history().casts_by(player).filter(|c| c.is(CardType::Instant) || c.is(CardType::Sorcery)).count()
 }
 
 /// Revolt (CR 207.2c): whether a permanent `player` controlled left the battlefield this turn. The leaving object's
@@ -218,6 +260,50 @@ pub fn artifact_entered_under_control_this_turn(history: History<'_>, player: Pl
     history.entered().any(|e| e.controller == player && e.is(CardType::Artifact))
 }
 
+/// "A land entered the battlefield under your control this turn" (CR 603.6a): a permanent that entered this turn under `player`'s
+/// control and was a land as it entered (the controller and card types `Event::Entered` holds), whatever has happened to it since.
+/// A land that came in under an opponent's control does not count, nor does one that came in on an earlier turn. Zimone,
+/// All-Questioning and Earth Rumble Wrestlers print it.
+pub fn land_entered_under_control_this_turn(history: History<'_>, player: PlayerId) -> bool {
+    history.entered().any(|e| e.controller == player && e.is(CardType::Land))
+}
+
+/// "Celebration" (CR 207.2c, ability word with no rules meaning of its own): two or more nonland permanents entered the battlefield
+/// under `player`'s control this turn (CR 603.6a), each judged as it entered (the controller and card types `Event::Entered`
+/// holds), tokens included, whatever has happened to it since: one that has since died or been stolen
+/// still counts, a land does not, and one that entered under an opponent's control and was stolen does not. A permanent that
+/// left and came back is another (CR 400.7). Armory Mice asks it from its static ability's layers, a triggered ability from its
+/// condition.
+pub fn celebration(history: History<'_>, player: PlayerId) -> bool {
+    history.entered().filter(|e| e.controller == player && !e.is(CardType::Land)).count() >= 2
+}
+
+/// `celebration` as a condition of the ability's controller: a triggered ability's intervening "if two or more nonland permanents
+/// entered the battlefield under your control this turn" (CR 207.2c, 603.4), checked as the trigger event happens and again as the
+/// ability resolves. Lady of Laughter and Pests of Honor print it.
+pub fn you_celebrate(q: &dyn Query, asker: &Asker) -> bool {
+    celebration(q.history(), asker.controller)
+}
+
+/// `celebration` as a static ability's `StaticDef::affects`: only the source itself, and only while its controller celebrates
+/// (CR 207.2c, 611.3a). The layers ask again whenever characteristics are computed, so it turns on with the second permanent,
+/// off as the turn ends, and follows the source to a new controller. Gallant Pie-Wielder, Tuinvale Guide and Armory Mice
+/// print it.
+pub fn this_while_you_celebrate(q: &dyn LayerQuery, source: ObjectId, affected: ObjectId, _: &Chars) -> bool {
+    source == affected && celebration(q.history(), q.state().obj(source).controller)
+}
+
+/// "If you created a token this turn" (CR 111.2, 701.7a): `player` created a token this turn - its creator is its owner - whatever
+/// has happened to it since: one that has since left the battlefield, or was created before the permanent that asks entered, still
+/// counts. A copy of a permanent spell that becomes a token as it resolves was not created (CR 608.3f, 111.13). Idol of Oblivion
+/// and Bennie Bracks, Zoologist ask it; Mirrormind Crown and Moonlit Meditation ("the first time you would create one or more
+/// tokens each turn") ask whether there was none.
+pub fn created_a_token_this_turn(q: &dyn Query, player: PlayerId) -> bool {
+    q.history()
+        .select(EventQuery::kind(EventMask::ZONE_CHANGE).to(ZoneKind::Battlefield).reason(ZoneReason::Created).this_turn())
+        .any(|r| crate::triggers::created_by(q, player, &r.event).is_some())
+}
+
 /// The number of permanents `player` has sacrificed this turn (CR 701.21a): every permanent that went from the battlefield to a
 /// graveyard as a sacrifice this turn, token or not, under that player's control as it left. Asked of the history (CR 603.10a).
 /// Obsessive Pursuit counts them; Phoenix Fleet Airship asks whether there was one ("if you sacrificed a permanent this turn").
@@ -226,6 +312,31 @@ pub fn permanents_sacrificed_this_turn(q: &dyn Query, player: PlayerId) -> usize
         .select(EventQuery::kind(EventMask::ZONE_CHANGE).from(ZoneKind::Battlefield).this_turn())
         .filter(|r| crate::triggers::sacrificed_by(q, player, &r.event).is_some())
         .count()
+}
+
+/// "You've sacrificed a [quality] this turn" (CR 701.21a): a permanent, token or card, left the battlefield as a sacrifice under
+/// `player`'s control this turn with the quality `matching` names, both judged as it last was on the battlefield (CR 603.10a,
+/// 608.2h), so one that has since stopped existing or changed still counts. It takes the state and the history rather than a
+/// `Query` so that a static ability's condition asks it too (`LayerQuery`; CR 611.3a). Bonecache Overseer (a Food) and Furtive
+/// Courier (an artifact) print it.
+pub fn sacrificed_this_turn(state: &GameState, history: History<'_>, player: PlayerId, matching: impl Fn(&LastKnown) -> bool) -> bool {
+    history
+        .select(EventQuery::kind(EventMask::ZONE_CHANGE).from(ZoneKind::Battlefield).this_turn())
+        .filter_map(|r| crate::triggers::sacrificed(&r.event))
+        .any(|old| state.last_known(old).is_some_and(|l| l.controller == player && matching(l)))
+}
+
+/// "You've sacrificed a Food this turn" (CR 701.21a, 111.10b): `sacrificed_this_turn` of a Food. Bonecache Overseer and Elanor
+/// Gardner ("if you sacrificed a Food this turn") print it.
+pub fn sacrificed_a_food_this_turn(q: &dyn Query, player: PlayerId) -> bool {
+    sacrificed_this_turn(q.state(), q.history(), player, |l| l.subtypes.has(Subtype::Food))
+}
+
+/// "If you sacrificed one or more permanents this turn" (CR 603.4, 701.21a): the ability's controller sacrificed a permanent this turn,
+/// the `condition` of a triggered ability (asked as it would trigger and again as it resolves). Phoenix Fleet Airship and Sawblade
+/// Skinripper print it.
+pub fn you_sacrificed_a_permanent_this_turn(q: &dyn Query, asker: &Asker) -> bool {
+    permanents_sacrificed_this_turn(q, asker.controller) > 0
 }
 
 /// The void condition: "a nonland permanent left the battlefield this turn or a spell was warped this turn". Void is an
@@ -237,6 +348,26 @@ pub fn void(q: &dyn Query) -> bool {
         .select(EventQuery::kind(EventMask::ZONE_CHANGE).from(ZoneKind::Battlefield).this_turn())
         .any(|r| matches!(r.event, Event::ZoneChange { old, .. } if q.state().last_known(old).is_some_and(|l| !l.types.has(CardType::Land))))
         || crate::warp::spell_was_warped_this_turn(q)
+}
+
+/// "The number of times you descended this turn" (CR 700.11): the permanent cards put into the player's graveyard from anywhere
+/// this turn, one descent for each, whether or not it is still there. A token is not a card (CR 111.7): the object that arrived,
+/// which for a merged permanent with a token on top is each of its card components still (CR 730.3). The Mycotyrant makes that
+/// many Fungi.
+pub fn times_descended_this_turn(q: &dyn Query, player: PlayerId) -> usize {
+    q.history()
+        .select(EventQuery::kind(EventMask::ZONE_CHANGE).to(ZoneKind::Graveyard).this_turn())
+        .filter(|r| {
+            matches!(r.event, Event::ZoneChange { new, to, .. }
+                if to == Zone::graveyard(player) && !q.obj(new).token && crate::targets::is_permanent_card(&q.chars(new)))
+        })
+        .count()
+}
+
+/// "If you descended this turn" (CR 700.11): a permanent card was put into the asker's graveyard from anywhere this turn, that
+/// is `times_descended_this_turn` is not zero (Corpses of the Lost, Molten Collapse).
+pub fn descended_this_turn(q: &dyn Query, asker: &Asker) -> bool {
+    times_descended_this_turn(q, asker.controller) > 0
 }
 
 /// Cards (not tokens) that left `player`'s graveyard this turn (Gau, Feral Youth; Wilt in the Heat).
@@ -322,11 +453,18 @@ pub fn arrived_this_turn(q: &dyn Query, object: ObjectId) -> bool {
 /// With `under`, only those that player controlled as they died (Callous Sell-Sword's "under your control"; the leaving
 /// object's row is as it was when it left). Spymaster's Vault counts them all.
 pub fn creatures_died_this_turn(q: &dyn Query, under: Option<PlayerId>) -> usize {
+    creatures_died_this_turn_that(q, under, |_| true)
+}
+
+/// The creatures that died this turn (CR 700.4) as `creatures_died_this_turn` counts them, only those whose last known information
+/// `matching` accepts: a creature judged as it last existed on the battlefield (CR 608.2h), so a "non-Zombie creature died" is one
+/// that was not a Zombie as it left. Undead Sprinter asks whether there was one.
+pub fn creatures_died_this_turn_that(q: &dyn Query, under: Option<PlayerId>, matching: impl Fn(&LastKnown) -> bool) -> usize {
     q.history()
         .select(EventQuery::kind(EventMask::ZONE_CHANGE).from(ZoneKind::Battlefield).to(ZoneKind::Graveyard).this_turn())
         .filter(|r| {
             matches!(r.event, Event::ZoneChange { old, .. }
-                if q.state().last_known(old).is_some_and(|l| l.types.has(CardType::Creature))
+                if q.state().last_known(old).is_some_and(|l| l.types.has(CardType::Creature) && matching(l))
                     && under.is_none_or(|p| q.obj(old).controller == p))
         })
         .count()
@@ -336,6 +474,22 @@ pub fn creatures_died_this_turn(q: &dyn Query, under: Option<PlayerId>) -> usize
 /// trigger event happens and again as the ability resolves. Osai Vultures, Scorpion, Seething Striker and Slumbering Cerberus print it.
 pub fn a_creature_died_this_turn(q: &dyn Query, _: &Asker) -> bool {
     creatures_died_this_turn(q, None) > 0
+}
+
+/// "If N or more creatures died this turn" (CR 603.4, 700.4) as a condition: any creature's, a token's included, asked of the history as the
+/// trigger event happens and again as the ability resolves. Bloodline Recollector (three), Darklight Phoenix and Emeritus of Woe (two) print it.
+pub fn n_or_more_creatures_died_this_turn<const N: usize>(q: &dyn Query, _: &Asker) -> bool {
+    creatures_died_this_turn(q, None) >= N
+}
+
+/// "This creature enters with a +1/+1 counter on it if a creature died this turn" (CR 614.1c, 700.4): judged as it enters, from the
+/// event history; any creature's death this turn counts, the opponents' and tokens' too, and the entering permanent is not yet on the
+/// battlefield, so it is not one of them. Cackling Slasher and Blacksnag Buzzard print it.
+pub fn enters_with_a_plus_one_counter_if_a_creature_died(g: &mut dyn Game, entering: &mut Entering) -> Result<(), Suspend> {
+    if creatures_died_this_turn(g, None) > 0 {
+        entering.counters[CounterKind::PlusOne as usize] += 1;
+    }
+    Ok(())
 }
 
 /// "If you gained life this turn" (CR 603.4, 119.3): whether `player` has gained any life this turn. Ocelot Pride's and
@@ -356,10 +510,25 @@ pub fn you_gained_five_or_more_life_this_turn(q: &dyn Query, asker: &Asker) -> b
     q.history().life_gained(asker.controller) >= 5
 }
 
+/// "If you've committed a crime this turn" (CR 700.13): whether `player` has committed a crime this turn, as the history records it
+/// (`Event::CrimeCommitted`, made as a spell is cast or an ability goes on the stack with an opponent, something of theirs or a
+/// card in their graveyard targeted). Nimble Brigand and Slickshot Vault-Buster ask it as a static ability
+/// (`statics::itself_while_you_committed_a_crime`), Seize the Secrets as its cost change.
+pub fn committed_a_crime_this_turn(history: History<'_>, player: PlayerId) -> bool {
+    history.this_turn().iter().any(|r| matches!(r.event, Event::CrimeCommitted { player: p, .. } if p == player))
+}
+
 /// "If you lost life this turn" (CR 603.4, 119.3): whether `player` has lost any life this turn, however much they also gained
 /// (damage and paying life count). Lunar Convocation and Thought-Stalker Warlock print it.
 pub fn lost_life_this_turn(q: &dyn Query, player: PlayerId) -> bool {
     q.history().life_lost(player) > 0
+}
+
+/// "If you gained or lost life this turn" (CR 603.4, 119.3), a condition of the ability's controller: a triggered ability's
+/// intervening "if"; each counts whatever else happened (gaining 2 and losing 2 is still both). Star Charter, Starlit Soothsayer
+/// and Starseer Mentor print it.
+pub fn you_gained_or_lost_life_this_turn(q: &dyn Query, asker: &Asker) -> bool {
+    you_gained_life_this_turn(q, asker) || lost_life_this_turn(q, asker.controller)
 }
 
 /// Whether `player` has activated an equip ability this turn (CR 702.6a, 602.2): what "the first equip ability you activate
@@ -546,6 +715,17 @@ pub fn cast_during_your_main_phase(q: &dyn Query, me: &Asker) -> u32 {
     (turn.active == me.controller && turn.step().is_main()) as u32
 }
 
+/// "If you controlled a [subtype] as you cast this spell" (CR 601.2i) as a `CardDef::cast_fact`, `SUBTYPE` a `Subtype` as `u16`
+/// (`lands::sub`): 1 if its caster controlled a permanent with that subtype as it became cast, else 0, asked once and kept in
+/// the cast record (`history().fact_as_cast`): one lost since still counts and one gained since does not, and a copy, which was
+/// not cast (CR 707.10), never has it. The subtype is read through the words of the spell's text (CR 612.2) and as the layers
+/// have it (a changeling is every creature type, CR 702.73a); an opponent's does not count. Faerie Fencing (Faerie) and Steer
+/// Clear (Mount) print it.
+pub fn controlled_a_as_cast<const SUBTYPE: u16>(q: &dyn Query, me: &Asker) -> u32 {
+    let word = crate::lands::word(q, me.source, SUBTYPE);
+    q.permanents_of(me.controller).into_iter().any(|id| q.chars(id).has_subtype(word)) as u32
+}
+
 /// "Attacked with N creatures this turn" (CR 508.1): how many different creatures were declared as attackers this turn by
 /// `player`, who declares them only on their own turn (CR 506.2, 508.1a), so any other player has attacked with none - an
 /// ability's controller need not be the active player when a copy of it is controlled by another (CR 707.10). A creature
@@ -578,6 +758,14 @@ pub fn this_combat(q: &dyn Query) -> &[Record] {
         Some(began) => &turn[began..],
         None => &[],
     }
+}
+
+/// Whether `object` was declared as an attacker in this combat phase (CR 508.1, 506.1): an `Event::Attacks` of it among
+/// `this_combat`'s records, whether or not it is still attacking or on the battlefield; a creature put onto the battlefield
+/// attacking was never declared (CR 508.4). Total War's "creatures that player controls that didn't attack", Tolsimir,
+/// Midnight's Light's "if Tolsimir attacked this combat" and Tomik, Wielder of Law's "those creatures" ask it.
+pub fn attacked_this_combat(q: &dyn Query, object: ObjectId) -> bool {
+    this_combat(q).iter().any(|r| matches!(r.event, Event::Attacks { attacker, .. } if attacker == object))
 }
 
 /// "If it's the first combat phase of the turn" (CR 603.4, 500.8) as an intervening "if" (`AbilityDef::condition`): the turn's
@@ -620,18 +808,34 @@ fn activation_of(records: &[Record], before: usize, mut serial: u32) -> Option<(
 /// ruling on Ice Cauldron: {C}{C}{R}{R} for an X of 6 reduced to 4).
 fn mana_spent_on(records: &[Record], end: usize, source: ObjectId) -> ManaPool {
     let mut spent = ManaPool::default();
+    for (m, n, _) in mana_units_spent_on(records, end, source) {
+        spent.0[m as usize] += n;
+    }
+    spent
+}
+
+/// `mana_spent_on`, each part by type and by whether it came from a snow source (CR 107.4h; each `Event::ManaSpent` is all
+/// snow mana or none): how much of each, a type that none was spent of included at 0.
+fn mana_units_spent_on(records: &[Record], end: usize, source: ObjectId) -> Vec<(Mana, u32, bool)> {
+    let mut spent = Vec::new();
     for r in records[..end].iter().rev() {
         match r.event {
-            Event::ManaSpent { on, cast: false, mana, .. } if on == source => {
-                for m in Mana::ALL {
-                    spent.0[m as usize] += u32::from(mana.get(m));
-                }
+            Event::ManaSpent { on, cast: false, mana, snow, .. } if on == source => {
+                spent.extend(Mana::ALL.map(|m| (m, u32::from(mana.get(m)), snow > 0)));
             }
             Event::AbilityActivated { .. } | Event::Resolved { .. } => break,
             _ => {}
         }
     }
     spent
+}
+
+/// "The mana you spent on {X}" of an activated ability of `source` whose activation is the `AbilityActivated` record at `end`
+/// of `q.history().all()` (CR 601.2h by way of 602.2b): the mana spent to pay that activation, as `mana_spent_on` finds it
+/// (Ice Cauldron's note), each part by type and from a snow source or not, for `Query::mana_could_pay`. Which activation it
+/// is, and how much of it was X's, the asking card says. Illusionary Mask asks it; Ice Cauldron reads the same walk.
+pub fn mana_spent_activating(q: &dyn Query, end: usize, source: ObjectId) -> Vec<(Mana, u32, bool)> {
+    mana_units_spent_on(q.history().all(), end, source)
 }
 
 /// "This artifact's last noted type [and amount] of mana" (CR 607.2e), asked by the ability linked to `by`: the mana spent
@@ -656,4 +860,20 @@ pub fn last_noted_mana(q: &dyn Query, by: Linked, notes: u8) -> ManaPool {
         Some((end, false)) => mana_spent_on(records, end, by.object),
         Some((_, true)) | None => ManaPool::default(),
     }
+}
+
+/// "A creature card was put into [a/your] graveyard from anywhere this turn" (CR 400.7): the creature cards, counted once each,
+/// that a move into a graveyard this turn made, whether or not they are still there, destroyed, sacrificed, discarded, milled,
+/// countered or put there by any other way, from any zone. With `owner`, only that player's graveyard. A token is not a card
+/// (CR 111.7): the object that arrived, which for a merged permanent with a token on top is each of its card components still
+/// (CR 730.3). Case of the Gorgon's Kiss ("three or more ... into graveyards", any player's) and Macabre Reconstruction ("into your
+/// graveyard") print it.
+pub fn creature_cards_put_into_graveyards_this_turn(q: &dyn Query, owner: Option<PlayerId>) -> usize {
+    q.history()
+        .select(EventQuery::kind(EventMask::ZONE_CHANGE).to(ZoneKind::Graveyard).this_turn())
+        .filter(|r| {
+            matches!(r.event, Event::ZoneChange { new, to, .. }
+                if owner.is_none_or(|p| to == Zone::graveyard(p)) && !q.obj(new).token && q.chars(new).is(CardType::Creature))
+        })
+        .count()
 }

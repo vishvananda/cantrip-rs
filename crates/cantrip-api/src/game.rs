@@ -9,7 +9,7 @@ use crate::card::{AbilityDef, ActivatedDef, Asker, CardDef, CauseKind, PlayerCou
 use crate::chars::Chars;
 use crate::history::{History, Record};
 use crate::{DamageResult, LeftBattlefield, MillResult, Together};
-use crate::Event;
+use crate::{Bending, Event, ExploreReveal};
 
 /// A die roll (CR 706.2): the face the die showed, and the result once the roll was modified (CR 706.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,10 +38,71 @@ impl EntersAttacking {
     }
 }
 
+/// An activated ability being activated (`Query::activation_under_way`): `source`'s `ability`, by `player`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivationUnderWay {
+    pub player: PlayerId,
+    pub source: ObjectId,
+    pub ability: AbilityRef,
+}
+
 /// The effect has asked a question that has no answer yet. Returned with `?` all the way out of the card's code; the
 /// engine records the question and runs the effect again once it is answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Suspend;
+
+/// One way a speculative resolution came out (`Query::speculate_resolution`): the hidden copy of the game as the end of the
+/// resolution left it, read as any game is (`game.history()` holds the whole past, these records included), and the records
+/// the resolution made, in the order it made them. `ended` is false for a way cut short as settled, where the resolution was
+/// still to ask a question.
+pub struct Speculated<'a> {
+    pub game: &'a dyn Query,
+    pub records: &'a [Record],
+    pub ended: bool,
+}
+
+/// What a speculative resolution came to (`speculate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speculation<R> {
+    /// A visit broke off with this value: the outcomes after it were not visited.
+    Decided(R),
+    /// Every outcome was visited, and every visit went on.
+    Undecided,
+    /// The resolution has more ways to come out than the engine follows (docs/known-issues.md, KI-179): not every outcome
+    /// was visited, and none broke off.
+    Unjudged,
+    /// `item` names no spell or ability on the stack: there is nothing to resolve, and nothing was visited.
+    NotOnStack,
+}
+
+/// Visits each way the spell or ability `item` would come out if it resolved now (`Query::speculate_resolution`, CR 608.2):
+/// `visit` sees each outcome and breaks off with a value once that value is decided. What a card says it "would" do is
+/// every outcome doing it (break with `false` on the first that does not; `Undecided` then means it would); what it
+/// "could" do is any outcome doing it (break with `true` on the first that does). Equinox asks it.
+pub fn speculate<R>(q: &dyn Query, item: Target, visit: impl FnMut(&Speculated<'_>) -> std::ops::ControlFlow<R>) -> Speculation<R> {
+    speculate_settled(q, item, |_| false, visit)
+}
+
+/// `speculate`, with `settled` saying of a way the resolution has come part of that every outcome going on from it would be
+/// visited alike (`Query::speculate_resolution`): it is visited in their place, `ended` false. What has happened stays
+/// happened, so "the resolution has destroyed one of your lands so far" settles "would destroy a land you control".
+pub fn speculate_settled<R>(q: &dyn Query, item: Target, settled: impl Fn(&Speculated<'_>) -> bool,
+    mut visit: impl FnMut(&Speculated<'_>) -> std::ops::ControlFlow<R>) -> Speculation<R> {
+    let mut decided = None;
+    let came = q.speculate_resolution(item, &settled, &mut |outcome| match visit(outcome) {
+        std::ops::ControlFlow::Break(value) => {
+            decided = Some(value);
+            std::ops::ControlFlow::Break(())
+        }
+        std::ops::ControlFlow::Continue(()) => std::ops::ControlFlow::Continue(()),
+    });
+    match (came, decided) {
+        (_, Some(value)) => Speculation::Decided(value),
+        (Speculation::Unjudged, None) => Speculation::Unjudged,
+        (Speculation::NotOnStack, None) => Speculation::NotOnStack,
+        _ => Speculation::Undecided,
+    }
+}
 
 /// Whether an object is still the object it was: it has not changed zones (CR 400.7) or ceased to exist.
 pub fn is_live(q: &dyn Query, id: ObjectId) -> bool {
@@ -81,12 +142,24 @@ pub struct CastTerms {
     pub less: u32,
     /// Life paid with its cost (CR 118.9, 119.4): Bolas's Citadel's mana value.
     pub life: u8,
+    /// Cards discarded as the cost paid rather than the mana cost (CR 118.9, 701.9): "you may cast that card by discarding a
+    /// card rather than paying its mana cost" (The Infamous Cruelclaw). It is the one alternative cost of the cast (CR 118.9a),
+    /// its X is 0 (CR 107.3b) and additional costs are paid as usual (CR 118.8); a cast it cannot pay for is not made.
+    pub discard: u8,
+    /// The generic mana of `instead` is a waterbend cost (CR 701.67a-b, 118.9): an untapped artifact or creature may be tapped
+    /// for each of it, and paying it is a waterbend (CR 701.67c). Hama, the Bloodbender's "by waterbending {X} rather than
+    /// paying its mana cost".
+    pub waterbend: bool,
     /// "If that spell would be put into your graveyard, exile it instead" (CR 614.1a), as the effect's text words it: of any
     /// spell (`ExileInstead::Spell`), or only of an instant or sorcery spell (`ExileInstead::InstantOrSorcery`). A move to a
-    /// hand or a library is not replaced.
+    /// hand or a library is not replaced. Or "put it on the bottom of its owner's library instead" of a graveyard
+    /// (`ExileInstead::BottomOfLibrary`), of the same move.
     pub exile_instead: ExileInstead,
     /// Cast with flashback (CR 702.34a): exiled instead of put anywhere else any time it would leave the stack.
     pub flashback: bool,
+    /// Cast with harmonize (CR 702.180a): a creature may be tapped for its power off the generic mana of the cost, and the
+    /// spell is exiled instead of put anywhere else any time it would leave the stack.
+    pub harmonize: bool,
     /// Cast a copy of the card, which stays where it is (CR 707.12, 702.170a): the copy is a card_copy in the same zone, and
     /// ceases to exist when it leaves the stack or the cast is given up.
     pub copy: bool,
@@ -101,6 +174,19 @@ pub struct CastTerms {
     /// effect's controller casts it. Whether they may is judged by `could_cast_during_resolution_by` and
     /// `cast_ways_during_resolution_by` with the same player.
     pub caster: Option<PlayerId>,
+    /// "[The player] casts it if able" (CR 608.2g): the cast is required, not offered. Its caster can't give it up; one that
+    /// can't be completed for a choice they made is reversed (CR 733.1) and made again, as the effect still says (CR 733.2);
+    /// and it is cast for a cost they could pay - an alternative cost where only that one could be (Word of Command's
+    /// ruling: "if there is a non-mana way to cast a spell, ... you may require that way to be used"). Only a card that can't
+    /// be cast at all is not. Omen Machine's and Wild Evocation's "the player casts it without paying its mana cost if able",
+    /// Word of Command's "the player plays that card if able".
+    pub if_able: bool,
+    /// "While doing so, the player can activate mana abilities only if they're from lands that player controls and only if
+    /// mana they produce is spent to activate other mana abilities of lands the player controls and/or to play that card"
+    /// (Word of Command, CR 723.7; owner ruling 2026-11-27): while the cast is being made its caster may activate the mana
+    /// abilities of lands they control and no others (`EffectKind::LandManaOnly`), each only if some of its mana is spent on
+    /// what is paid for; what is left over is ordinary mana. Whether they are able is judged by their pool and those lands.
+    pub land_mana_only: bool,
 }
 
 /// One way a card could be cast as an effect resolves (CR 608.2g): the card as itself, one half of a split card (CR 709.3),
@@ -217,6 +303,40 @@ pub trait Query {
         panic!("mana production requires a rules-host query")
     }
 
+    /// Whether some or all of `mana`, `at_most` of it in all, could pay `cost` (CR 601.2h, 107.4): `mana` as units of a type,
+    /// `n` of each, from a snow source or not (CR 107.4h). Each colored symbol is paid with its color, a hybrid one with either half, a Phyrexian one
+    /// with its color only (this is mana, not life), a monocolored hybrid one with its color or two of any, {C} with
+    /// colorless mana, {S} with mana from a snow source, an {X} as 0 (CR 107.3g), and the generic mana with any. Illusionary
+    /// Mask's "a creature card in your hand whose mana cost could be paid by some amount of, or all of, the mana you spent on
+    /// {X}" (its ruling: {U}{U} pays {U}{U}, {1}{U}, {2} or {W/U}{W/U}, not {2}{U} or {G}), at most X of the mana spent where
+    /// an increase made it more (owner ruling 2026-11-27). Implemented by the rules host, which pays costs.
+    fn mana_could_pay(&self, _mana: &[(Mana, u32, bool)], _at_most: u32, _cost: &ManaCost) -> bool {
+        panic!("judging a payment requires a rules-host query")
+    }
+
+    /// Speculative resolution (CR 608.2): what the spell or ability `item` on the stack (`Target::Object` for a spell,
+    /// `Target::Ability` for an ability) would do if it resolved now, as it is and wherever it is on the stack. The engine
+    /// resolves it on a hidden copy of the game, once for each way it could come out - each legal answer to each question
+    /// its resolution asks (its targets stay as chosen) and each outcome of each random event - and hands `visit` each
+    /// outcome as the end of that resolution leaves it: before state-based actions and before any triggered ability is put
+    /// on the stack (CR 704.3, 603.3). `ControlFlow::Break` ends the search at once; `Continue` asks for the next outcome.
+    /// `settled` may cut a way short where the resolution has yet to ask something: true for a part-way outcome
+    /// (`Speculated::ended` false) says every outcome that goes on from it would be visited alike, and it is visited
+    /// instead of them. A shuffle's order, and the order an owner arranges cards put into a graveyard together (CR 404.3),
+    /// are tried only as far as the resolution goes on to tell them apart; an outcome shows them in one such order.
+    /// Outcomes are visited depth first: a question's answers are tried in the order it offers them, each followed to every
+    /// outcome below it before the next answer is tried, and an answer not yet reached costs nothing, so a visit that
+    /// breaks off early is cheap however many answers a question has. A choice of cards offers no card first, then each
+    /// set of the cards by their places in the question - the first, the first two, and so on, before the first with the
+    /// third - each set in every order, its cards in the question's order first: the first outcome visited is the one in
+    /// which every "up to" choice chose nothing. A "you may" offers yes first, a number its least first.
+    /// Nothing of it reaches the game: no player is asked or shown anything, nothing is recorded and no random value is
+    /// drawn from the game's generator. Prefer [`speculate`], which carries a value out of the visit.
+    /// Implemented by the rules host; a detached query cannot resolve anything.
+    fn speculate_resolution(&self, _item: Target, _settled: &dyn Fn(&Speculated<'_>) -> bool, _visit: &mut dyn FnMut(&Speculated<'_>) -> std::ops::ControlFlow<()>) -> Speculation<()> {
+        panic!("speculative resolution requires a rules-host query")
+    }
+
     /// The "defending player" of `attacker`, an attacking creature or one that attacked (CR 508.5, 310.9d): the player it
     /// attacks, or the controller of the planeswalker or the protector of the battle it attacks, as it began attacking
     /// (`Attacker::defending`) - so still once that planeswalker or battle has changed controller or protector, or been
@@ -277,6 +397,32 @@ pub trait Query {
     /// An object's rules information after every continuous effect (CR 613). A phased-out source is read as it last
     /// existed phased in (CR 608.2h, 702.15c); projected current characteristics are separate from source information.
     fn chars(&self, id: ObjectId) -> Chars;
+
+    /// Whether `source`, whose own colors are `colors`, is colorless as a source of damage now (CR 609.7, 702.16e): a static
+    /// ability of a permanent with its abilities says so of it (`CardDef::colorless_damage_sources`, Ghostly Flame). The one
+    /// place that decides it; `damage_source_chars` and `damage_colors` are what readers ask.
+    fn colorless_as_damage_source(&self, source: ObjectId, colors: ColorSet) -> bool;
+
+    /// `source` as a source of damage (CR 120.1, 609.7): its characteristics (`chars`), colorless where a static ability
+    /// makes it a colorless source of damage (Ghostly Flame). Whatever asks about the source of damage asks this -
+    /// protection's prevention (CR 702.16e), "a red source" of a prevention or replacement effect, as a source is chosen and
+    /// as the effect rechecks it (CR 609.7a-b); whatever asks about the object - targeting, blocking, attaching (CR
+    /// 702.16b-d, f), "a red creature or spell" - asks `chars`: the object keeps its colors (Ghostly Flame's rulings).
+    fn damage_source_chars(&self, source: ObjectId) -> Chars {
+        let mut chars = self.chars(source);
+        if self.colorless_as_damage_source(source, chars.colors) {
+            chars.colors = ColorSet::NONE;
+        }
+        chars
+    }
+
+    /// The colors damage `source` dealt has as looked at now, from the source's own colors as it dealt it (`own`, its
+    /// `Event::Damage`'s `DamageKind::own_colors`): none while a static ability makes such a source colorless as a source of
+    /// damage. The rules keep the color; it can't be determined while the effect applies, and is seen again once it ends
+    /// (Ghostly Flame's rulings) - "red sources you controlled dealt damage this turn" (Temple of Power) asks this.
+    fn damage_colors(&self, source: ObjectId, own: ColorSet) -> ColorSet {
+        if self.colorless_as_damage_source(source, own) { ColorSet::NONE } else { own }
+    }
 
     /// Token characteristics at creation, including copy exceptions (CR 614.12, 707.2). Used by token-creation
     /// replacements.
@@ -505,6 +651,21 @@ pub trait Query {
         Target::None
     }
 
+    /// The number the lasting replacement effect whose function is being asked fixed as it was made
+    /// (`EffectKind::Replacement`'s `value`, CR 608.2h): the X of Aladdin's Lamp's "look at the top X cards of your
+    /// library", each of its effects its own. Answered for its `applies` and `apply` and, through `Game`, its `then`; 0
+    /// outside such an effect's functions.
+    fn replacement_value(&self) -> u32 {
+        0
+    }
+
+    /// The player the lasting replacement effect whose function is being asked names (`EffectKind::ReplacementRule`'s
+    /// `player`, CR 608.2h): Lightning, Army of One's "that player", each of its effects its own. `None` outside such an
+    /// effect's functions.
+    fn replacement_player(&self) -> Option<PlayerId> {
+        None
+    }
+
     /// The subject of the event a triggered ability triggered on (`Fired::subject`), for the filter of its targets: "target
     /// planeswalker that player controls", where the player is the one the damage was dealt to (CR 603.3d). `Target::None`
     /// outside a trigger's target filter.
@@ -517,6 +678,13 @@ pub trait Query {
     /// the cycling cost paid (CR 702.29c, 107.3a). `[u32::MAX; 2]` outside a trigger's target filter.
     fn event_data(&self) -> [u32; 2] {
         [u32::MAX; 2]
+    }
+
+    /// The value the delayed triggered ability being asked carries (`Game::delayed_trigger_carrying`, CR 607.2d, 603.7), for
+    /// its trigger event and condition: the card name its creating resolution chose. None for any other ability, and for one
+    /// that carries none. Its effect reads its stack item's (`StackItem::chosen`).
+    fn delayed_chosen(&self) -> Option<ChosenValue> {
+        None
     }
 
     /// The X announced for the spell or activated ability whose target is being chosen or checked (CR 107.3a, 601.2b,
@@ -546,6 +714,18 @@ pub trait Query {
     /// replacement or prevention effect does besides changing the event (CR 614.1a, 615.5), that effect's own. Silhouette's
     /// "if a spell or ability that targets that creature would cause a source to deal damage to that creature".
     fn instructing(&self) -> Option<&StackItem> {
+        None
+    }
+
+    /// The activated ability being activated now (CR 602.2): from the moment it is put on the stack (CR 602.2a) until its
+    /// costs are paid and it is activated (CR 602.2b-c, 601.2h), the mana abilities activated to pay them (CR 605.3a) among
+    /// them. `None` outside an activation, while a spell is cast, and while an ability is on the stack or resolves. A
+    /// triggered ability's event is asked as it happens, so "while you're activating a craft ability" is asked of it: Market
+    /// Gnome's "when this creature is exiled from the battlefield while you're activating a craft ability". A mana ability
+    /// activated on its own, or a special action (CR 116.2), is none: a mana ability's own activation is the span its triggered
+    /// mana abilities look back over (CR 605.1b, 605.3a; the rules engine's mana interval), nested inside this one when it
+    /// pays this one's costs, and it names no ability on the stack.
+    fn activation_under_way(&self) -> Option<ActivationUnderWay> {
         None
     }
 
@@ -819,6 +999,12 @@ pub trait Query {
         self.state().last_known(id).is_some_and(|row| row.attacking)
     }
 
+    /// Whether a creature that has left the battlefield was suspected as it last was there (CR 701.60b, 608.2h), from its
+    /// last-known information: the designation ended with the object, so `is_suspected` no longer says.
+    fn was_suspected(&self, id: ObjectId) -> bool {
+        self.state().last_known(id).is_some_and(|row| row.suspected)
+    }
+
     /// Whether an attacking creature has been blocked (CR 509.1h): it stays blocked when its blockers leave.
     fn is_blocked(&self, id: ObjectId) -> bool {
         self.state().attackers.iter().any(|a| a.id == id && a.blocked)
@@ -838,6 +1024,20 @@ pub trait Query {
         self.obj(id).marks.solved
     }
 
+    /// Whether `id` is a Ring-bearer (CR 701.54b) - its controller's, the only player whose it can be: a permanent on the
+    /// battlefield with the designation. One that has left is not (CR 701.54e, 400.7), nor one phased out (CR 702.26b).
+    /// "Protection from Ring-bearers" (Lord of the Nazgûl) asks this.
+    fn is_ring_bearer(&self, id: ObjectId) -> bool {
+        let o = self.obj(id);
+        o.marks.ring_bearer && o.zone.is(ZoneKind::Battlefield) && o.became.is_none()
+    }
+
+    /// "Your Ring-bearer" (CR 701.54e): the creature on the battlefield under `player`'s control with the Ring-bearer
+    /// designation, if they have one. "If you don't control a Ring-bearer" (Dúnedain Rangers) is its `None`.
+    fn ring_bearer(&self, player: PlayerId) -> Option<ObjectId> {
+        self.state().battlefield().iter().copied().find(|&id| self.obj(id).controller == player && self.is_ring_bearer(id))
+    }
+
     /// Whether a permanent is suspected (CR 701.60b): the designation lasts until it leaves the battlefield.
     fn is_suspected(&self, id: ObjectId) -> bool {
         self.state().effects.iter().any(|e| e.affected == id && e.kind == EffectKind::Suspected)
@@ -854,8 +1054,17 @@ pub trait Query {
     fn can_attach_to(&self, attachment: ObjectId, host: ObjectId) -> bool;
 
     /// Whether a static ability of a permanent says `host` can't be enchanted by the Aura `aura` (CR 303.4: "can't be
-    /// enchanted by other Auras"), as the layers leave that permanent's abilities.
-    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId) -> bool;
+    /// enchanted by other Auras", "can't be enchanted"), as the layers leave that permanent's abilities: as the Aura would
+    /// become attached to it (`attaching`), or as it is attached, which a rule that "doesn't remove Auras already attached"
+    /// does not forbid (`TargetingRuleKind::NoNewAuras`).
+    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId, attaching: bool) -> bool;
+
+    /// The object whose effect gave `asker`'s source the ability `asker` asks as (CR 113.2c, 613.1f, 607.5; `Asker::by`), as
+    /// the layers have it now: the Equipment or Aura whose static ability gives it, or the source of the resolved spell or
+    /// ability that granted it. What a granted ability that names the object giving it reads for that name - each of two
+    /// Sunfire Torches (or Spare Daggers, or Dire Blunderbusses) on one creature gives an attack ability naming itself. None for
+    /// an ability of the source's own text, or one it no longer has.
+    fn ability_giver(&self, asker: &Asker) -> Option<ObjectId>;
 
     /// Whether untapping this permanent is a payable action (CR 118.3, 701.26b): it is live, tapped and on the
     /// battlefield, and no rule prohibits it from becoming untapped (CR 101.2). A stun counter does not make the cost
@@ -903,14 +1112,6 @@ impl From<MoveReason> for ZoneReason {
     }
 }
 
-/// A color or number reselected by a permanent's resolving ability (CR 607.2d): Chromatic Armor's "choose a color",
-/// Shapeshifter's "you may choose a number between 0 and 7". Kept with the choosing ability's link; this does not make the
-/// value copiable.
-#[derive(Clone, Copy, Debug)]
-pub enum ChosenValue {
-    Color(Color),
-    Number(u32),
-}
 
 pub trait Game: Query {
     /// Asks `player` a question. The first time, the effect stops here (`Err(Suspend)`); once answered, the effect
@@ -939,6 +1140,10 @@ pub trait Game: Query {
     /// connives" (Leader, Super-Genius) draws the card, once for each such effect (CR 614.5); the connive itself is the
     /// caller's (`cantrip_mechanics::connive_n`).
     fn would_connive(&mut self, creature: ObjectId, count: u32);
+    /// Applies the replacement effects of `creature` exploring (CR 701.44): "instead you scry 1, then that creature
+    /// explores" (Twists and Turns) scries, once for each such effect (CR 614.5); the explore itself is the caller's
+    /// (`cantrip_mechanics::explore`).
+    fn would_explore(&mut self, creature: ObjectId);
     fn discard(&mut self, card: ObjectId);
     /// Discards cards at once (CR 701.9): one event for what watches "one or more" discards.
     ///
@@ -1101,6 +1306,20 @@ pub trait Game: Query {
     /// Each row is (object, entering controller, tapped, player putting it there); the counters apply to all arrivals.
     /// Different actors share one simultaneous move. Show and Tell and shared search/put recipes use this authority.
     fn put_all_onto_battlefield_by(&mut self, objects: &[(ObjectId, PlayerId, bool, PlayerId)], counters: &[(CounterKind, i32)]) -> Result<Vec<ObjectId>, Suspend>;
+    /// `put_all_onto_battlefield_by` and `return_to_hand` as one instruction, every object moving at once (CR 101.4, 608.2c):
+    /// "put one onto the battlefield tapped and the other into your hand", "you may put one of those cards onto the battlefield
+    /// instead of putting it into your hand". One event, so what watches "one or more" cards leave a zone or enter one sees
+    /// them once (CR 603.2c), each entering permanent's replacements are worked out as `put_all_onto_battlefield_by`'s are
+    /// (CR 614.12), and the cards going to their owners' hands are moved for `reason`, by the instruction that reveals them
+    /// if `revealed` (CR 701.20a, as `move_together_revealed`). The new objects, in order, of what moved. Back for Seconds;
+    /// Troop of Ponies and Bloomvine Regent (`library::search_two_one_onto_battlefield_tapped_other_into_hand`).
+    fn put_onto_battlefield_and_into_hand(
+        &mut self,
+        onto: &[(ObjectId, PlayerId, bool, PlayerId)],
+        into_hand: &[ObjectId],
+        reason: MoveReason,
+        revealed: bool,
+    ) -> Result<Vec<ObjectId>, Suspend>;
     /// `put_onto_battlefield`, the object entering with these counters as well (CR 122.6, 614.1c): persist's and undying's
     /// "return it with a counter on it". They are part of how it enters, so a replacement of counters applies (CR 614.1).
     fn put_onto_battlefield_with_counters(&mut self, object: ObjectId, controller: PlayerId, tapped: bool, counters: &[(CounterKind, i32)]) -> Result<ObjectId, Suspend>;
@@ -1225,6 +1444,9 @@ pub trait Game: Query {
     /// together, so each sees the others enter (CR 603.2c). Each is the values and who controls the token. Face Yourself's
     /// "for each creature target player controls, create a token that's a copy of that creature".
     fn create_token_copies_together(&mut self, copies: &[(Copiable, PlayerId)]) -> Result<Vec<ObjectId>, Suspend>;
+    /// `create_token_copies_together`, each token entering tapped (CR 110.5b, 614.1c), not tapped afterwards: "for each of them,
+    /// create a tapped token that's a copy of it" (Kambal, Profiteering Mayor).
+    fn create_tapped_token_copies_together(&mut self, copies: &[(Copiable, PlayerId)]) -> Result<Vec<ObjectId>, Suspend>;
     /// `create_token_copies_of`, each token tapped when `tapped` ("a token that's a copy of ..., tapped" - myriad's, CR 702.116a):
     /// they all enter together, tapped as they enter, not tapped afterwards.
     fn create_token_copies_tapped(&mut self, values: Copiable, controller: PlayerId, count: u32, tapped: bool) -> Result<Vec<ObjectId>, Suspend>;
@@ -1292,6 +1514,13 @@ pub trait Game: Query {
     fn create_tokens_with_counters(&mut self, def: CardId, controller: PlayerId, count: u32, tapped: bool, counters: &[(CounterKind, i32)], words: Words) -> Result<Vec<ObjectId>, Suspend>;
     /// Creates a delayed triggered ability (CR 603.7), controlled by `controller`, about `subject`.
     fn delayed_trigger(&mut self, when: DelayedWhen, source: ObjectId, controller: PlayerId, ability: AbilityRef, subject: Target);
+    /// `delayed_trigger`, carrying `chosen`, a value the resolving spell or ability chose for the delayed ability to refer to
+    /// (CR 607.2d, 603.7): "Choose a card name. Whenever a creature with the chosen name deals combat damage to a player this
+    /// turn, draw a card" (The Clone Saga). The value is the delayed ability's own (`Delayed::chosen`), not its source's: the
+    /// ability exists apart from its source (CR 113.7a), so it keeps the value whatever the source becomes or chooses later,
+    /// and a copy of the creating ability, making its own choice, makes its own delayed ability with it (CR 707.10). Its
+    /// trigger event and condition read it with `Query::delayed_chosen`, its effect with `StackItem::chosen`.
+    fn delayed_trigger_carrying(&mut self, when: DelayedWhen, source: ObjectId, controller: PlayerId, ability: AbilityRef, subject: Target, chosen: ChosenValue);
     /// `delayed_trigger`, carrying the objects the ability is about to the moment it triggers (`event_objects` of its
     /// stack item): every Warrior a mobilize ability created, which it sacrifices together (CR 603.7c).
     /// `AnyOfObjectsLeaves` watches these exact objects for one battlefield departure (CR 603.7b, 603.10a).
@@ -1450,27 +1679,38 @@ pub trait Game: Query {
     }
     /// "You control target player during that player's next turn" (CR 723.1), made by the resolving spell or ability `item`:
     /// its controller makes every choice and decision `player` would make during the next turn `player` actually takes
-    /// (723.5; a skipped turn is not it, 723.1b), paying with `player`'s resources (723.5a) and seeing what `player` sees of
+    /// (723.5; a skipped turn is not it, 723.1b), or during the next combat phase they take (`ControlWindow::CombatPhase`,
+    /// Secret of Bloodbending), paying with `player`'s resources (723.5a) and seeing what `player` sees of
     /// the game (723.4). The last such effect created on a player is the one that works (723.1a); one on themselves gives
     /// no one else control (723.9). It waits on the player, not on `item`'s source. Mindslaver, Sorin Markov, Worst Fears.
-    fn control_next_turn(&mut self, item: &StackItem, player: PlayerId) {
-        let kind = EffectKind::ControlNextTurn { player, then_extra_turn: false };
+    fn control_next(&mut self, item: &StackItem, player: PlayerId, window: ControlWindow) {
+        let kind = EffectKind::ControlNext { player, window };
         self.add_player_effect(item.controller, item.object, kind, Duration::Indefinite);
     }
-    /// The same, and "After that turn, that player takes an extra turn" (Emrakul, the Promised End): the extra turn comes
-    /// right after the controlled turn, however long that turn waits (its rulings), and is given even when a later effect
-    /// overwrites this one's control (723.1a).
-    fn control_next_turn_then_extra_turn(&mut self, item: &StackItem, player: PlayerId) {
-        let kind = EffectKind::ControlNextTurn { player, then_extra_turn: true };
-        self.add_player_effect(item.controller, item.object, kind, Duration::Indefinite);
-    }
+    /// "You control that player until [this spell] finishes resolving" (CR 723.2, 723.5), made by the resolving spell or
+    /// ability `item`: from now until its resolution is over (CR 608.2n, 608.3; `Duration::UntilResolved`), its controller
+    /// makes every choice and decision `player` makes - those the rest of its instructions call for, a spell `player` casts
+    /// as it resolves included - with `player`'s resources (723.5a), and sees what `player` sees (723.4). The last such
+    /// effect created on a player is the one that works (723.1a). Word of Command.
+    fn control_until_resolved(&mut self, item: &StackItem, player: PlayerId);
+    /// "You control [player] while that spell is resolving" (CR 723.2, 723.5), made by the resolving spell or ability `item`
+    /// about `spell`, a spell on the stack: its controller controls `player` from the moment `spell` begins to resolve until it
+    /// finishes (`ControlWindow::Resolution`). Nothing if `spell` never resolves - it leaves the stack another way, or is
+    /// removed for its every target being illegal (CR 608.2b). Word of Command's "if the chosen card is cast as a spell".
+    fn control_while_spell_resolves(&mut self, item: &StackItem, player: PlayerId, spell: ObjectId);
     /// "[Kind of] spells [player] casts this turn cost ... less / more to cast" (CR 611.2a/c, 601.2f), made by the resolving
     /// spell or ability `item`: the `index`th of the `lasting_cost_changes` of its card (the face that is up, for a permanent's
     /// ability) changes the total cost of every spell `player` casts until the turn ends (CR 514.2), whether or not the source
     /// stays on the battlefield. Armor Wars, Urza, Planeswalker, Ballad of the Black Flag, Spellbinding Soprano and Academy
     /// Loremaster print it. The effect is controlled by `item`'s controller (CR 109.5).
     fn spells_cost_this_turn(&mut self, item: &StackItem, player: PlayerId, index: u8) {
-        let kind = EffectKind::SpellCostChange { card: item.ability.card, index, player };
+        self.spells_cost_this_turn_by(item, player, index, 0);
+    }
+    /// The same, with a number the words fixed as the spell or ability resolved (CR 608.2h): "cost {X} less to cast, where X is
+    /// the amount of life you lost this turn" (Rowan, Scion of War; Will, Scion of Peace). The change reads it as
+    /// `Query::replacement_value`, and it does not change as the turn goes on. 0 is no number, as `spells_cost_this_turn`.
+    fn spells_cost_this_turn_by(&mut self, item: &StackItem, player: PlayerId, index: u8, value: u32) {
+        let kind = EffectKind::SpellCostChange { card: item.ability.card, index, player, value };
         self.add_player_effect(item.controller, item.object, kind, Duration::EndOfTurn);
     }
     /// "The next [kind of] spell [player] casts this turn can be cast without paying its mana cost" (CR 611.2a/c, 118.9, 601.2b),
@@ -1481,6 +1721,24 @@ pub trait Game: Query {
     /// (CR 612.1, 608.2h), which the effect keeps. World War Hulk's chapter I.
     fn next_spell_alternative_this_turn(&mut self, item: &StackItem, player: PlayerId, index: u8) {
         let kind = EffectKind::SpellAlternative { card: item.ability.card, index, player, words: self.words(item.object) };
+        self.add_player_effect(item.controller, item.object, kind, Duration::EndOfTurn);
+    }
+    /// "For one spell this turn, you may spend mana as though it were mana of any [type or color] to pay that spell's mana cost"
+    /// (CR 609.4b, 611.2a), made by the resolving spell or ability `item`: the `index`th of the `mana_cost_spend_rules` of its
+    /// card (the face that is up, for a permanent's ability) lets `item`'s controller, "you" (CR 109.5), pay the mana cost's
+    /// share of one spell's total cost so until the turn ends (CR 514.2), whether or not the source stays on the battlefield;
+    /// additional costs and cost increases are still paid normally. The first spell whose payment needed it uses it up.
+    fn mana_cost_rule_for_one_spell_this_turn(&mut self, item: &StackItem, index: u8) {
+        let kind = EffectKind::ManaCostRuleForOneSpell { card: item.ability.card, index };
+        self.add_player_effect(item.controller, item.object, kind, Duration::EndOfTurn);
+    }
+    /// "Until end of turn, you may cast [cards] from your graveyard ..." (CR 611.2a, 601.3), made by the resolving spell or
+    /// ability `item`: the `index`th of the `lasting_ways` of its card (the face that is up, for a permanent's ability) is a way
+    /// `player` may cast cards by until the turn ends (CR 514.2), whether or not the source stays on the battlefield. The effect
+    /// is controlled by `item`'s controller (CR 109.5), and reads the words of `item`'s text as it resolves (CR 612.1, 608.2h).
+    /// With `once`, it is a way to cast a single card: the first cast by it uses it up (Tarrian's Journal's "a creature spell").
+    fn give_a_way_this_turn(&mut self, item: &StackItem, player: PlayerId, index: u8, once: bool) {
+        let kind = EffectKind::LastingWay { card: item.ability.card, index, player, words: self.words(item.object), once };
         self.add_player_effect(item.controller, item.object, kind, Duration::EndOfTurn);
     }
     /// A rule about an open set of objects (CR 611.2c), made by the resolving spell or ability `item`: the `index`th of the
@@ -1550,6 +1808,16 @@ pub trait Game: Query {
     /// `graveyard` (as the objects they became there): `cantrip_mechanics::manifest_dread` calls it once the process is
     /// complete, even if some or all of it was impossible.
     fn manifested_dread(&mut self, player: PlayerId, graveyard: &[ObjectId]);
+    /// Records that `permanent` explored (CR 701.44a, 701.44b): `cantrip_mechanics::explore` calls it once the process is
+    /// complete, even if some or all of it was impossible, naming the player who controlled the permanent (CR 701.44c: as it
+    /// last did, if it has left the battlefield) and what the reveal showed.
+    fn explored(&mut self, permanent: ObjectId, player: PlayerId, revealed: ExploreReveal);
+    /// Records that `player` discovered `n` (CR 701.57a): `cantrip_mechanics::discover` calls it once the process is complete, even
+    /// when the library ran out first (CR 701.57b).
+    fn discovered(&mut self, player: PlayerId, n: u32);
+    /// Records that `player` bent (CR 701.65b, 701.66b, 702.189b): the earthbend, airbend or firebending in `cantrip_mechanics`
+    /// calls it as the action is done. (A waterbend cost's payment records its own, CR 701.67c.)
+    fn bent(&mut self, player: PlayerId, bending: Bending);
     /// `player` gave a gift to `to` (CR 702.174c): the gift triggered ability of a permanent they control resolved. (A
     /// spell's gift is announced by the core as the spell resolves.)
     fn gave_gift(&mut self, player: PlayerId, to: PlayerId, gift: Gift);
@@ -1560,11 +1828,22 @@ pub trait Game: Query {
     /// Unattaches an Aura or Equipment (CR 701.3d); it stays on the battlefield.
     fn unattach(&mut self, attachment: ObjectId);
     /// Taps a permanent (CR 701.26a): nothing happens to one already tapped, gone (CR 400.7) or phased out (CR 702.26b).
+    /// The controller of the spell or ability resolving taps it (`Event::Tapped::player`); so for `tap_together`.
     fn tap(&mut self, permanent: ObjectId);
     /// Taps several permanents as one instruction (CR 701.26a): each that is not tapped, gone (CR 400.7) or phased out is
     /// tapped, then what watches them sees them become tapped together (CR 603.2c), so a "whenever one or more creatures
     /// become tapped" ability triggers once. For "tap X target creatures", "tap five untapped artifacts".
     fn tap_together(&mut self, permanents: &[ObjectId]);
+    /// `tap_together` for an effect that has players tap permanents they control (CR 701.26a): each permanent's controller taps
+    /// it, not the effect's controller, so "whenever you tap an untapped creature an opponent controls" does not see an opponent
+    /// tap their own (Hylda of the Icy Crown, ruling 2023-09-01). Power Sink's "they tap all lands with mana abilities they
+    /// control", Raiding Party's "each player may tap any number of untapped white creatures they control".
+    fn tap_together_by_controllers(&mut self, permanents: &[ObjectId]);
+    /// `tap_together` for an effect that instructs a named player to tap permanents (CR 701.26a): `by` taps them,
+    /// whoever controls them and whoever controls the effect, so "whenever you tap an untapped creature an opponent controls"
+    /// sees `by` tap (Hylda of the Icy Crown, ruling 2023-09-01). Charismatic Conqueror's "they may tap that permanent",
+    /// where "they" is the opponent who controlled it as it entered, though control may have changed since.
+    fn tap_together_by(&mut self, by: PlayerId, permanents: &[ObjectId]);
     /// Untaps a permanent (CR 701.26b). One with a stun counter on it has one removed instead (CR 122.1d).
     fn untap(&mut self, permanent: ObjectId);
     /// Untaps permanents simultaneously (CR 701.26b, 603.2c). Prohibitions and stun replacements are determined before
@@ -1575,7 +1854,7 @@ pub trait Game: Query {
     /// Monstrosity N (CR 701.37a): if the permanent is not monstrous, it gets N +1/+1 counters and becomes monstrous,
     /// which abilities that watch for it see.
     fn monstrosity(&mut self, permanent: ObjectId, counters: i32);
-    /// A creature becomes saddled until end of turn (CR 702.171b).
+    /// A creature becomes saddled until end of turn (CR 702.171b), seen as `Event::BecameSaddled` each time it happens.
     fn become_saddled(&mut self, permanent: ObjectId);
     /// A permanent becomes solved (CR 719.3a-b): one on the battlefield that is not solved is given the designation, and
     /// what watches for it sees `Event::Solved`. One that has left the battlefield, or is solved already, is unchanged.
@@ -1583,6 +1862,15 @@ pub trait Game: Query {
     /// Suspect a creature (CR 701.60a): a permanent on the battlefield that is not suspected becomes suspected (CR
     /// 701.60d) until it leaves the battlefield, having menace and "This creature can't block" (CR 701.60c).
     fn suspect(&mut self, permanent: ObjectId);
+    /// A permanent is no longer suspected (CR 701.60a): a suspected one loses the designation, and the menace and "This
+    /// creature can't block" it gave (CR 701.60c). One that is not suspected is unchanged.
+    fn unsuspect(&mut self, permanent: ObjectId);
+    /// The Ring tempts `player` (CR 701.54a, 701.54d), once they have their Ring (`cantrip_mechanics::the_ring`, CR 701.54c)
+    /// and have chosen `bearer`, a creature they control, or none when they control none: `bearer` becomes their
+    /// Ring-bearer (CR 701.54b) - whatever was stops being it - which `Event::RingBearerChosen` says even when it was
+    /// already, and then `Event::RingTempted` says the Ring has tempted them. A `bearer` that is not a creature on the
+    /// battlefield under their control is no choice at all.
+    fn the_ring_tempts(&mut self, player: PlayerId, bearer: Option<ObjectId>);
     /// Two creatures fight (CR 701.14a): each deals damage equal to its power to the other, at once; one that fights
     /// itself deals twice its power to itself (CR 701.14c). Nothing happens unless both are creatures on the battlefield
     /// (CR 701.14b).
@@ -1609,8 +1897,18 @@ pub trait Game: Query {
     /// and not targeted, so hexproof and shroud do not matter (the Role rulings, 2023-09-01). If the Aura could not legally
     /// enchant `host` - gone from the battlefield, or protected from it - it is not created (CR 303.4i); an Equipment token
     /// that could not equip it is created unattached (CR 301.5e), and any other token enters unattached (CR 303.4h). Every token a replacement makes of it
-    /// (CR 614.1a) enters so. The tokens created.
-    fn create_token_attached(&mut self, def: CardId, controller: PlayerId, host: ObjectId) -> Result<Vec<ObjectId>, Suspend>;
+    /// (CR 614.1a) enters so. The tokens created. `create_tokens_attached` with one token.
+    fn create_token_attached(&mut self, def: CardId, controller: PlayerId, host: ObjectId) -> Result<Vec<ObjectId>, Suspend> {
+        self.create_tokens_attached(&[(def, controller, host)])
+    }
+    /// Creates tokens, each "attached to" its own host, as one instruction (CR 101.4, 111.1, 303.4): `(def, controller,
+    /// host)` for each, as `create_token_attached` makes one. All enter at once, and what watches tokens entering sees one
+    /// event (CR 603.2c): "for each Rat you control, create a Wicked Role token attached to that Rat" (Twisted Sewer-Witch),
+    /// a Role for each card of a merged permanent returned (Not Dead After All). A replacement changes that one event
+    /// (CR 614.1a): each token it makes is attached as the token asked for that it is one of "those tokens" for would be
+    /// (two Roles on each Rat under Doubling Season), and a token it adds to the event ("those tokens plus a [token]") is
+    /// attached to nothing. The tokens created.
+    fn create_tokens_attached(&mut self, tokens: &[(CardId, PlayerId, ObjectId)]) -> Result<Vec<ObjectId>, Suspend>;
     /// Exiles cards together and remembers them as exiled with `by`, the ability exiling them (`Query::linked`; CR 607.2a,
     /// 610.3). With `until_leaves` they return to where they were exiled from the moment `by`'s object is no longer on the
     /// battlefield (CR 610.3), no stack and nothing
@@ -1630,8 +1928,9 @@ pub trait Game: Query {
     /// `player` looks at face-down cards in exile (CR 406.3), and may from now on.
     fn look_at(&mut self, player: PlayerId, cards: &[ObjectId]);
     /// Puts an object onto the battlefield face down under `controller`'s control (CR 708.3), tapped if `tapped`: what it is
-    /// face down is `how` it was put there (`FaceDown`: manifested, CR 701.40a; cloaked, CR 701.58a), and its controller
-    /// may turn it face up for its mana cost if it is a creature card (CR 701.40b, 701.58b). The permanent, or None if it
+    /// face down is `how` it was put there (`FaceDown`: manifested, CR 701.40a; cloaked, CR 701.58a; neither, CR 708.2a), and
+    /// its controller may turn a manifested or cloaked one face up for its mana cost if it is a creature card (CR 701.40b,
+    /// 701.58b), never a `FaceDown::Bare` one. The permanent, or None if it
     /// did not enter face down: a card that changed zones since it was chosen (CR 400.7), or one a rule or effect kept off
     /// the battlefield or sent elsewhere, which keeps its own characteristics (CR 701.40f, 701.58f).
     fn put_onto_battlefield_face_down(&mut self, object: ObjectId, controller: PlayerId, how: FaceDown, tapped: bool) -> Result<Option<ObjectId>, Suspend>;
@@ -1682,6 +1981,12 @@ pub trait Game: Query {
     /// the chosen player loses the game". Kept as `remember_chosen_object` keeps an object; read with
     /// `GameState::chosen_player`. Nothing if the permanent is no longer on the battlefield.
     fn remember_chosen_player(&mut self, by: Linked, player: PlayerId);
+    /// A creature type `player` chose in secret as `by`, an ability of a permanent, resolved: "secretly choose Human, Merfolk, or
+    /// Goblin" (A Killer Among Us). Kept as `remember_chosen_name` keeps a name, and read with `GameState::secret_subtype`, but
+    /// no other player is shown it - not in their view of the permanent, nor in what they are asked or told - until it is
+    /// revealed as a cost is paid (`Cost::reveal_secret_type`). A later choice by the same ability replaces it. Nothing if the
+    /// permanent is no longer on the battlefield.
+    fn remember_secret_subtype(&mut self, by: Linked, subtype: Subtype, player: PlayerId);
     fn exile(&mut self, object: ObjectId) -> ObjectId {
         let owner = self.obj(object).owner;
         self.move_to(object, Zone::exile(owner))
@@ -1745,6 +2050,13 @@ pub trait Game: Query {
     /// Unlike step/phase emptying, this ignores rules keeping mana as steps and phases end. Returns the lost types,
     /// within the native per-type quantity bound, for an instruction such as Drain Power's "add the mana lost".
     fn empty_mana_pool(&mut self, player: PlayerId) -> ManaPool;
+    /// "[Player] activates a mana ability of [a permanent]" as the effect of `source` resolves (CR 117.2e, 605.3a): the player
+    /// activates one mana ability of one of `of`, choosing which permanent, which ability and its color, mode or amount, as
+    /// any mana ability is activated - its whole cost paid (CR 602.2b), its tapping for mana triggering and replaced (CR
+    /// 106.12). Not declined: the effect says to. The permanent whose ability was activated, or `None` when none of `of` has a
+    /// mana ability that can be activated now (CR 118.3, 602.5, 609.3). Drain Power's and Pygmy Hippo's "activates a mana
+    /// ability of each land they control" ask it once for each land still owed.
+    fn activate_a_mana_ability_of(&mut self, player: PlayerId, source: ObjectId, of: &[ObjectId]) -> Result<Option<ObjectId>, Suspend>;
     /// Adds mana that lasts until the end of combat (CR 106.4, 500.5a): not lost as the steps before it end.
     fn add_mana_until_end_of_combat(&mut self, player: PlayerId, mana: Mana, amount: u32);
     /// Adds mana that lasts until the end of the turn (CR 106.4, 500.5a): not lost as the steps and phases before it end.
@@ -1789,8 +2101,24 @@ pub trait Game: Query {
     /// action isn't possible - the objects are the same, `from` has none of the kind, `to` can't have counters of that kind put on
     /// it (Solemnity, Melira, Sylvok Outcast), or either is no longer where it was (CR 400.7) or has phased out - no counter is
     /// removed from or put onto anything. Says how many came off `from`: none when nothing could be moved. Tester of the
-    /// Tangential, Nesting Grounds, Bioshift, Fate Transfer, Daghatar the Adamant.
+    /// Tangential, Costume Closet, Explorer's Cache, Nesting Grounds, Bioshift, Daghatar the Adamant.
     fn move_counters(&mut self, from: ObjectId, to: ObjectId, kind: CounterKind, amount: i32) -> i32;
+    /// "Move all counters from `from` onto `to`" (CR 122.5): every counter of every kind on `from` removed from it (each kind
+    /// its own removal) and put onto `to` as one instruction - one placement of every kind together, which the replacement
+    /// effects of counters being put apply to once (CR 614.1a) and "whenever one or more counters are put" sees once
+    /// (CR 603.2c). Each kind is judged as `move_counters` judges its one: a kind `to` can't have put on it stays on `from`
+    /// while the rest move, and nothing moves onto the same object or if either is no longer where it was (CR 400.7) or has
+    /// phased out. Says how many came off `from`, every kind together. The Ozolith, Fate Transfer, Nexus Mentality.
+    fn move_all_counters(&mut self, from: ObjectId, to: ObjectId) -> i32;
+    /// Counters moved by one instruction (CR 122.5): each `(from, to, kind, amount)` moves up to `amount` counters of `kind`
+    /// from `from` onto `to`, each judged as `move_counters` judges its one, against the state before any counter moves - a
+    /// move that can't happen leaves its counters where they are while the others go ahead - and moves drawing on one
+    /// object's counters of one kind share what it has, in the order given. What came off goes on as one placement on each
+    /// recipient, its replacement effects applying once however many objects its counters came from (CR 614.1a), all put
+    /// together as one event "whenever one or more counters are put on one or more ..." sees once (CR 603.2c). Says how many
+    /// came off, every move together. One onto several: Forgotten Ancient; several onto one: Aetherborn Marauder, Slippery
+    /// Bogbonder.
+    fn move_counters_together(&mut self, moves: &[(ObjectId, ObjectId, CounterKind, i32)]) -> i32;
     /// Removes up to `amount` counters of one kind from an object (CR 122.1) and says how many came off: none from an
     /// object that has changed zones (CR 400.7). It answers "if you do" and "for each counter removed this way", as Dawn of a
     /// New Age and Coalition Relic ask.
@@ -1800,7 +2128,7 @@ pub trait Game: Query {
     /// `maximum` in all, asked as `RequestKind::RemoveCounters` with `up_to`, and they come off. `source` is the spell or
     /// ability. Nothing is asked of an object with no counters, or one that has changed zones (CR 400.7). Says how many
     /// came off, for "for each counter removed this way" (Hex Parasite). Heartless Act, Hex Parasite, Price of Betrayal.
-    fn remove_counters_up_to(&mut self, player: PlayerId, source: ObjectId, object: ObjectId, maximum: u8) -> Result<u16, Suspend>;
+    fn remove_counters_up_to(&mut self, player: PlayerId, source: ObjectId, object: ObjectId, maximum: u32) -> Result<u32, Suspend>;
     /// "Remove a counter from a [permanent] you control" as the effect resolves (CR 608.2d, 122.1): `player` chooses one counter
     /// of any kind on any of `permanents` (the ones the effect may take it from), asked as `RequestKind::RemoveCounters`, and it
     /// comes off. Whether one did, for "if you do": none when none of them has a counter or has changed zones (CR 400.7).
@@ -1814,27 +2142,64 @@ pub trait Game: Query {
     /// out - whoever controls `source` by then: The One Ring's "you gain protection from everything" is its caster's though
     /// another player has taken the Ring before the trigger resolves (CR 603.7d's reasoning), and a goad stays the goader's
     /// (CR 701.15b).
+    ///
+    /// The changes of layers (CR 613.1) one instruction makes from one source (`one_instruction`, `instruction`; an
+    /// `add_effect` outside one is an instruction of its own) are one continuous effect (CR 611.2a, 613.6): "loses all
+    /// abilities and becomes a green Elk creature with base power and toughness 3/3", "gets +2/+2 and gains flying". They
+    /// take one timestamp (CR 613.7b), and in each layer its parts on an object apply as one: an effect that depends on it
+    /// (CR 613.8a: Arcane Adaptation on what the Elk effect makes a creature) waits for all of it (CR 613.8b). An instruction
+    /// that ends (`end_sentence`) ends the effect: the next sentence's is another, at a later timestamp.
     fn add_effect(&mut self, source: ObjectId, affected: ObjectId, kind: EffectKind, duration: Duration);
     /// An effect about `controller` and not an object (`EffectKind::outlives_affected`), for the player who controls the
     /// resolving ability or spell (CR 109.5: "you") even if its source has since changed hands or left.
     fn add_player_effect(&mut self, controller: PlayerId, source: ObjectId, kind: EffectKind, duration: Duration);
+    /// Whether `player` can't gain control of the permanent `permanent` now (CR 101.2, 613.1b): a static ability says so
+    /// (`CardDef::control_bans`: Guardian Beast's "other players can't gain control of them").
+    fn cant_gain_control(&self, player: PlayerId, permanent: ObjectId) -> bool;
     /// `player` gains control of a permanent (CR 108.4, 613.1b) for `duration`, by `source`'s spell or ability. Whether they
-    /// control it now ("if they do", CR 608.2c): not if it has left the battlefield (CR 400.7) or they have left the game
-    /// (CR 800.4b).
+    /// control it now ("if they do", CR 608.2c): not if it has left the battlefield (CR 400.7), they have left the game
+    /// (CR 800.4b), or they can't gain control of it (`cant_gain_control`, CR 101.2). Several permanents changing hands by
+    /// one action are `gain_control_of_all`, never a loop of these.
     fn gain_control(&mut self, source: ObjectId, permanent: ObjectId, player: PlayerId, duration: Duration) -> bool {
         self.add_effect(source, permanent, EffectKind::Control(player), duration);
         self.obj(permanent).became.is_none() && self.is_on_battlefield(permanent) && self.controller(permanent) == player
     }
+    /// `player` gains control of each of `permanents` for `duration`, by `source`'s spell or ability: one action on a set of
+    /// permanents ("gain control of all artifacts that player controls", "of up to two target creatures", "an opponent gains
+    /// control of them"), so they change hands at once (CR 611.2c, 613.1b) - one simultaneous event (CR 603.2c) whose triggers
+    /// are looked for once, and an ability that triggers on a player losing control of one looks back to the game just
+    /// before all of them (CR 603.10d; Zidane, Tantalus Thief taken with another permanent triggers for both) - never one
+    /// after another, as a loop of `gain_control` calls would make them. One instruction (`one_instruction`): its effects
+    /// are one continuous effect, at one timestamp (CR 613.6, 613.7b). A permanent `gain_control` would pass over is passed
+    /// over. Those of them `player` controls once it is done ("each one they gained control of this way", CR 608.2c), in
+    /// the order given.
+    fn gain_control_of_all(&mut self, source: ObjectId, permanents: &[ObjectId], player: PlayerId, duration: Duration) -> Vec<ObjectId> {
+        let _ = self.one_instruction(&mut |g| {
+            g.settle_once(&mut |g| {
+                for &permanent in permanents {
+                    g.add_effect(source, permanent, EffectKind::Control(player), duration);
+                }
+            });
+            Ok(())
+        });
+        permanents
+            .iter()
+            .copied()
+            .filter(|&permanent| self.obj(permanent).became.is_none() && self.is_on_battlefield(permanent) && self.controller(permanent) == player)
+            .collect()
+    }
     /// The controllers of two permanents exchange control of them (CR 701.12a), with no end. The exchange is all or nothing:
-    /// if either is not on the battlefield, or both are controlled by one player (CR 701.12b), nothing changes hands. Whether
-    /// it happened.
+    /// if either is not on the battlefield, both are controlled by one player (CR 701.12b), or either player can't gain
+    /// control of the other's permanent (`cant_gain_control`, CR 101.2), nothing changes hands. Whether it happened.
     fn exchange_control(&mut self, source: ObjectId, first: ObjectId, second: ObjectId) -> bool {
         let on_battlefield = |g: &Self, id: ObjectId| g.obj(id).became.is_none() && g.is_on_battlefield(id);
         if !on_battlefield(self, first) || !on_battlefield(self, second) {
             return false;
         }
         let (a, b) = (self.controller(first), self.controller(second));
-        if a == b {
+        // "If the entire exchange can't be completed, no part of the exchange occurs" (CR 701.12a): both halves are judged
+        // before either is made.
+        if a == b || self.cant_gain_control(b, first) || self.cant_gain_control(a, second) {
             return false;
         }
         // One exchange (CR 701.12a): nothing is settled between its halves, and the state triggers judge it once it is done,
@@ -1860,14 +2225,20 @@ pub trait Game: Query {
     /// A resolution that changes the game with no event more than once says, between each two such changes, either this or
     /// [`Game::end_sentence`]: which calls are one instruction only the card's text knows, and under `CANTRIP_VERIFY` a
     /// resolution that says neither is refused, so the scenarios find a card that has not said it.
+    ///
+    /// The continuous effects it begins from one source are one effect (`add_effect`, CR 613.6): one timestamp, and one
+    /// application in each layer. Two sentences are two instructions, never one.
     fn one_instruction(&mut self, f: &mut dyn FnMut(&mut dyn Game) -> Result<(), Suspend>) -> Result<(), Suspend>;
     /// An instruction of the card's text ends here - a sentence, or a "then" (CR 608.2c: the instructions are followed in
-    /// order): what it changed with no event is judged by the state triggers now (CR 603.8), before the next one. See
+    /// order): what it changed with no event is judged by the state triggers now (CR 603.8), before the next one, and a
+    /// continuous effect begun after it is another effect than one begun before (`add_effect`, CR 613.6). See
     /// [`Game::one_instruction`] for when a card says it.
     fn end_sentence(&mut self);
     /// Counters a spell (CR 701.5): it leaves the stack for its owner's graveyard, or exile if it was flashed back.
     fn counter(&mut self, spell: ObjectId);
-    /// Counters a spell and puts it in its owner's hand, on top or bottom of their library, or in exile (CR 701.6a).
+    /// Counters a spell with "if that spell is countered this way, put it [`to`] instead of into that player's graveyard": its
+    /// owner's hand, the top or bottom of their library, or exile (CR 701.6a). The "instead" is a replacement of the move to the
+    /// graveyard (CR 614.1a), which the spell's controller orders with the spell's own and the others (CR 616.1).
     fn counter_to(&mut self, spell: ObjectId, to: CounterTo);
     /// A spell on the stack changes controllers (CR 112.2): it resolves for `player`, and "you" in it means them. Its
     /// targets, modes and X stay as they were chosen.
@@ -1876,9 +2247,13 @@ pub trait Game: Query {
     /// that has it so applies as the spell resolves (CR 608.2n), set after the cast - a spell that is countered still goes to
     /// the graveyard, as it does not resolve (CR 701.6a). A spell no longer on the stack is left alone.
     fn exile_spell_instead(&mut self, spell: ObjectId, instead: ExileInstead);
-    /// `chooser` may choose new targets for a spell on the stack (CR 115.7d): each slot is offered every legal target it
-    /// has now, its current one among them; a slot with no other choice is not asked.
-    fn choose_new_targets(&mut self, spell: ObjectId, chooser: PlayerId) -> Result<(), Suspend>;
+    /// "You may choose new targets for target spell or ability" (CR 115.7d-f): `chooser` may choose new targets for the spell
+    /// (a `Target::Object`) or the activated or triggered ability (a `Target::Ability`) on the stack. Each target may be
+    /// kept, even an illegal one, or changed to another legal one; only the completed set is judged (CR 115.7e), and a
+    /// divided total keeps its division (CR 115.7f). A target with no other choice is not asked about; nothing happens to
+    /// what is not on the stack or has no targets. Each new target becomes a target of it. A card's "target spell or
+    /// ability" is its target as it is (`item.target(n)`); a spell it knows only by its object is `Target::Object(spell)`.
+    fn choose_new_targets(&mut self, of: Target, chooser: PlayerId) -> Result<(), Suspend>;
     /// "Change the target of target spell or ability" (CR 115.7a): the spell or ability (a `Target::Object` spell or a
     /// `Target::Ability`) on the stack has each of its targets changed to another legal one, `chooser` choosing; if any has no
     /// other legal target, none changes. A target with one other choice is not asked.
@@ -1920,6 +2295,12 @@ pub trait Game: Query {
     /// the cost and the subject's name go), its verb what the bots read it by. Whether it was paid: "if they do" (CR
     /// 118.12) asks exactly that, not what the paid-for effect did.
     fn may_pay(&mut self, payer: PlayerId, source: ObjectId, subject: ObjectId, cost: crate::card::Cost, question: &'static Question) -> Result<bool, Suspend>;
+    /// `may_pay` whose "exile it" (`Cost::exile_self`) is more than one object: `source` and `with`, every object a merged
+    /// permanent became as it left the battlefield (CR 730.3c: the same action is taken on each). They are exiled together
+    /// as that part is paid, and none of them pays another part of the cost (CR 118.3): collect evidence never exiles one
+    /// of them. Paying is offered only while each of them can be exiled. Lamplight Phoenix's "you may exile it and collect
+    /// evidence 4".
+    fn may_pay_exiling(&mut self, payer: PlayerId, source: ObjectId, with: &[ObjectId], cost: crate::card::Cost, question: &'static Question) -> Result<bool, Suspend>;
     /// Pay the cumulative upkeep cost while its keyword ability resolves (CR 702.24a, 106.6).
     fn may_pay_cumulative_upkeep(&mut self, payer: PlayerId, source: ObjectId, subject: ObjectId, cost: crate::card::Cost, question: &'static Question) -> Result<bool, Suspend>;
     /// "You may pay {X}" (CR 118.12, 608.2d) where the text leaves X to the payer (CR 107.3f): X chosen as it is paid, in one
@@ -1953,6 +2334,15 @@ pub trait Game: Query {
     /// turn's land plays (CR 305.2a). The effect has already asked whether to ("you may play"). The new object, or none if
     /// it could not be played.
     fn play_land_during_resolution(&mut self, card: ObjectId) -> Result<Option<ObjectId>, Suspend>;
+    /// The ways `player` could play `card` as a land now as an effect resolves (CR 305.1, 608.2g): 0 for the card as itself, a
+    /// land card, and `WAY_BACK_FACE` for the land back face of a modal double-faced card (CR 712.12). None unless it is
+    /// `player`'s own turn (CR 305.3) and they have a land play left (CR 305.2); the phase and the stack do not matter.
+    fn land_ways_during_resolution_by(&self, card: ObjectId, player: PlayerId) -> Vec<u8>;
+    /// `player` plays `card` as a land from where it is as an effect resolves (CR 305.1, 608.2g), the way `way` names
+    /// (`land_ways_during_resolution_by`), counted as one of the turn's land plays (CR 305.2a): "the player plays that card"
+    /// (Word of Command), where the effect has a player other than its controller play it. The new object, or none if it
+    /// could not be played.
+    fn play_land_during_resolution_by(&mut self, card: ObjectId, player: PlayerId, way: u8) -> Result<Option<ObjectId>, Suspend>;
     /// The resolving effect's controller casts `card` from where it is (CR 608.2g, 601.2): its targets are chosen and
     /// its costs paid as for any cast, for `instead` rather than its mana cost if given (CR 118.9: madness). Whether
     /// it was cast; a cast the player gives up (CR 733.1) leaves the card where it was.
@@ -1973,9 +2363,24 @@ pub trait Game: Query {
     fn cast_ways_during_resolution(&mut self, card: ObjectId) -> Vec<CastWay>;
     /// `cast_ways_during_resolution` for `player`, who the effect has cast it (`CastTerms::caster`; CR 608.2g).
     fn cast_ways_during_resolution_by(&mut self, card: ObjectId, player: PlayerId) -> Vec<CastWay>;
+    /// The ways `card` could be cast by `terms` now (CR 608.2g): `cast_ways_during_resolution_by` for the caster they name, and for
+    /// a cast the effect requires (`CastTerms::if_able`) only the ways some cost of which the caster could pay (CR 601.2f-h),
+    /// with the mana of their lands alone where the terms say so (`CastTerms::land_mana_only`). Each is one the cast may be
+    /// made by (`CastTerms::way`).
+    fn cast_ways_during_resolution_as(&mut self, card: ObjectId, terms: CastTerms) -> Vec<CastWay>;
+    /// The characteristics `card` cast by `player` its way `way` (`CastWay::way`) would have as the spell on the stack (CR
+    /// 601.3e): the face it would be cast as - face-down values for a way that casts it face down (CR 708.4) - with the
+    /// continuous effects that would apply to it there, its own characteristic-defining abilities included (changeling, CR
+    /// 702.73a; Maskwood Nexus's "creature spells you control"). What "cast an [Ally / creature / artifact] spell from among
+    /// [cards]" reads: Boiling Rock Rioter, and Serpent's Soul-Jar and Idol of Endurance print the same permission.
+    fn chars_as_cast(&mut self, card: ObjectId, way: u8, player: PlayerId) -> Chars;
     /// `player` may play or cast `card` from where it is (CR 601.3, 305.1) under `grant`: a card in exile or a
     /// graveyard, a new object after a move (CR 400.7), so the permission is for this object only.
     fn allow_play(&mut self, card: ObjectId, player: PlayerId, grant: PlayGrant);
+    /// `card`, in exile, becomes a plotted card (CR 702.170a): its owner may cast it without paying its mana cost, as a sorcery, on a
+    /// later turn (CR 702.170d), and `Event::Plotted` says so (a trigger "when this card becomes plotted" watches it). Nothing happens
+    /// to a card that is not in exile.
+    fn become_plotted(&mut self, card: ObjectId);
     /// "Until end of turn, you may play [a card | cards] exiled with [this]" (CR 607.2a, 611.2c): `player` may play or
     /// cast, under `grant`, the cards in exile linked to `by` (`exiled_with`) - those there now and those its linked
     /// ability exiles later, for as long as `grant.expiry` lasts, whatever becomes of `by` (CR 611.2a). With `one` ("a
@@ -2002,6 +2407,13 @@ pub trait Game: Query {
     /// The resolving effect's controller casts `card` transformed, for nothing (CR 712.11a, 118.9): put on the stack
     /// with its back face up, it resolves into a permanent back face up (CR 712.13). Whether it was cast.
     fn cast_transformed_during_resolution(&mut self, card: ObjectId) -> Result<bool, Suspend>;
+    /// Whether the resolving effect's controller could cast `card` face down as a 2/2 creature spell now, from where it is
+    /// (CR 608.2g, 708.4): judged as that face-down spell, a 2/2 with no text, name, subtypes or mana cost (CR 708.2a).
+    fn could_cast_face_down_during_resolution(&mut self, card: ObjectId) -> bool;
+    /// The resolving effect's controller casts `card` face down as a 2/2 creature spell without paying its mana cost (CR
+    /// 708.4, 118.9; Illusionary Mask): turned face down before it is put on the stack, it resolves into a face-down permanent.
+    /// The spell, or none where it was not cast.
+    fn cast_face_down_during_resolution(&mut self, card: ObjectId) -> Result<Option<ObjectId>, Suspend>;
     /// "Damage can't be prevented this turn" (CR 615.12): a rule of the game until the turn ends.
     fn damage_cant_be_prevented(&mut self);
     /// Makes the object about to enter a copy (CR 707.2).

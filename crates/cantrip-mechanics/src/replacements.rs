@@ -9,8 +9,8 @@ fn add_a_finality_counter(_: &dyn Query, _: &Asker, _: ObjectId, proposal: &mut 
 }
 
 /// "That creature enters with a finality counter" (CR 614.1c, 122.6): a replacement effect about a spell, applied as it
-/// enters the battlefield from the stack (`next_creature_counter::spell_enters`); Leonardo, Sewer Samurai and Overflow
-/// Submatrix.
+/// enters the battlefield from the stack (`next_creature_counter::spell_enters`); Leonardo, Sewer Samurai, Overflow
+/// Submatrix and Intrepid Paleontologist.
 pub const SPELL_ENTERS_WITH_FINALITY: GrantedReplacementDef = granted_replacement(
     ReplacementKind::ZoneChange,
     crate::next_creature_counter::spell_enters,
@@ -57,9 +57,9 @@ pub fn double_counters_apply(proposal: &mut Proposal) {
             }
         }
         Proposal::PlayerCounters(c) => {
-            c.poison = c.poison.saturating_mul(2);
-            c.energy = c.energy.saturating_mul(2);
-            c.experience = c.experience.saturating_mul(2);
+            c.poison *= 2;
+            c.energy *= 2;
+            c.experience *= 2;
         }
         _ => {}
     }
@@ -89,10 +89,19 @@ pub fn tokens_under_your_control(_: &dyn Query, asker: &Asker, proposal: &Propos
     matches!(proposal, Proposal::TokenCreation(t) if t.controller == asker.controller && t.count > 0)
 }
 
-/// "... twice that many of those tokens are created instead."
+/// "If one or more artifact tokens would be created under your control" (CR 111.1, 614.1a): whose they would be, and what they
+/// would be as created - a copy exception that makes one an artifact counts (CR 707.9b). The condition of Draconic Visitor and
+/// Worldwalker Helm. `tokens_under_your_control`, narrowed to artifacts.
+pub fn artifact_tokens_under_your_control(q: &dyn Query, asker: &Asker, proposal: &Proposal) -> bool {
+    tokens_under_your_control(q, asker, proposal)
+        && matches!(proposal, Proposal::TokenCreation(t) if q.token_chars(t.token, t.copy).is(CardType::Artifact))
+}
+
+/// "... twice that many of those tokens are created instead." Plain arithmetic: the core hands an effect no more tokens than a
+/// creation makes a player (`MOST_TOKENS_A_PLAYER_CONTROLS`, RX-11).
 fn twice_that_many_tokens(_: &dyn Query, _: &Asker, proposal: &mut Proposal) {
     if let Proposal::TokenCreation(t) = proposal {
-        t.count = t.count.saturating_mul(2);
+        t.count *= 2;
     }
 }
 
@@ -137,7 +146,9 @@ pub const DOUBLE_PLUS_ONE_COUNTERS_ON_YOUR_CREATURES: ReplacementDef = replaceme
 );
 
 /// "If one or more tokens would be created under your control, twice that many of those tokens are created instead."
-/// Elspeth, Storm Slayer and Exalted Sunborn print it.
+/// Elspeth, Storm Slayer and Exalted Sunborn print it; Anointed Procession, Parallel Lives and Doubling Season print it
+/// as "If an effect would create one or more tokens under your control, it creates twice that many of those tokens
+/// instead", the same rule: only effects create tokens (CR 111.1).
 pub const DOUBLE_TOKENS: ReplacementDef =
     replacement(ReplacementKind::TokenCreation, tokens_under_your_control, twice_that_many_tokens, "twice that many tokens are created");
 
@@ -149,9 +160,7 @@ pub fn first_tokens_you_would_create_this_turn_while_attached(q: &dyn Query, me:
     if !matches!(p, Proposal::TokenCreation(t) if t.controller == me.controller) || q.attached_to(me.source).is_none() {
         return false;
     }
-    !q.history()
-        .select(EventQuery::kind(EventMask::ZONE_CHANGE).to(ZoneKind::Battlefield).reason(ZoneReason::Created).this_turn())
-        .any(|r| matches!(r.event, Event::ZoneChange { new, .. } if q.obj(new).owner == me.controller))
+    !crate::history::created_a_token_this_turn(q, me.controller)
 }
 
 /// "... you may instead create that many tokens that are copies of the permanent it is attached to": the same count, each a copy
@@ -292,7 +301,7 @@ pub const CREATURE_EXILED_INSTEAD_OF_DYING: GrantedReplacementDef =
 /// Makes the caller's granted exile replacement (the resolving spell or ability's card's replacement number `index`) about `creature` until
 /// end of turn. It names the object, so it does not follow the creature if it leaves and returns as a new object (CR 400.7).
 pub fn exile_if_it_would_die(g: &mut dyn Game, item: &StackItem, index: u8, creature: ObjectId) {
-    g.add_effect(item.object, creature, EffectKind::Replacement { card: item.ability.card, index, to: Target::None, into: Target::None }, Duration::EndOfTurn);
+    g.add_effect(item.object, creature, EffectKind::Replacement { card: item.ability.card, index, to: Target::None, into: Target::None, value: 0 }, Duration::EndOfTurn);
 }
 
 /// Which permanents `opponents_enter_tapped` taps: a bit set of these.
@@ -363,9 +372,10 @@ fn that_much_life_plus_one(_: &dyn Query, _: &Asker, proposal: &mut Proposal) {
 }
 
 /// "If you would draw a card while your library has no cards in it": one draw (CR 121.1), judged before any card is moved,
-/// with nothing left to draw (CR 121.6a).
-fn you_would_draw_from_nothing(q: &dyn Query, asker: &Asker, proposal: &Proposal) -> bool {
-    matches!(proposal, Proposal::Draw(d) if d.player == asker.controller && q.state().zone(Zone::library(d.player)).is_empty())
+/// with nothing left to draw (CR 121.6a): a library holding only a token has no cards in it (CR 108.2b). The `applies` of Laboratory Maniac's and Jace, Wielder of Mysteries's replacement
+/// (`WIN_INSTEAD_OF_DRAWING_FROM_AN_EMPTY_LIBRARY`) and of Living Conundrum's, which skips the draw instead.
+pub fn you_would_draw_from_nothing(q: &dyn Query, asker: &Asker, proposal: &Proposal) -> bool {
+    matches!(proposal, Proposal::Draw(d) if d.player == asker.controller && q.state().library_top(d.player).is_none())
 }
 
 /// "... instead": the card is not drawn (CR 614.6), what the effect does in its place being its `then`. The `apply` of every
@@ -387,13 +397,7 @@ pub fn you_would_draw_a_card(_: &dyn Query, asker: &Asker, proposal: &Proposal) 
 /// The two resulting draws are each considered by other draw replacements (CR 614.5), but not by this effect again;
 /// a second copy of this effect can therefore turn one draw into four.
 pub const DRAW_TWO_INSTEAD: ReplacementDef =
-    replacement(ReplacementKind::Draw, you_would_draw_a_card, instead_of_drawing, "draws two cards instead").then(draw_two);
-
-/// "... draw two cards instead": two draws, each meeting the replacement effects that have not yet had their opportunity at the
-/// draw this replaced (CR 614.5), so two such effects make four.
-fn draw_two(g: &mut dyn Game, asker: &Asker, _: &Proposal, _: &Proposal) {
-    g.draw(asker.controller, 2);
-}
+    replacement(ReplacementKind::Draw, you_would_draw_a_card, instead_of_drawing, "draws two cards instead").draws(2);
 
 /// "If an opponent would draw a card except the first one they draw in each of their draw steps" (CR 121.6, 614.1a): one
 /// draw, judged as it is about to be made (CR 121.2), by an opponent of the effect's controller, unless it would be the first
@@ -420,19 +424,15 @@ fn you_would_draw_except_first_in_draw_step(q: &dyn Query, asker: &Asker, propos
 /// "If you would draw a card except the first one you draw in each of your draw steps, draw two cards instead." Alhammarret's
 /// Archive and Bard, King of Dale print it (and Teferi's Ageless Insight).
 pub const DRAW_TWO_INSTEAD_EXCEPT_THE_FIRST_IN_YOUR_DRAW_STEP: ReplacementDef =
-    replacement(ReplacementKind::Draw, you_would_draw_except_first_in_draw_step, instead_of_drawing, "draws two cards instead").then(draw_two);
-
-/// "You win the game instead": unless a player can't win or an opponent can't lose (Platinum Angel), when it does nothing
-/// and the draw is still replaced, so nobody loses for it either (CR 104.2b, Laboratory Maniac's ruling).
-fn win_instead(g: &mut dyn Game, asker: &Asker, _: &Proposal, _: &Proposal) {
-    g.win_game(asker.controller);
-}
+    replacement(ReplacementKind::Draw, you_would_draw_except_first_in_draw_step, instead_of_drawing, "draws two cards instead").draws(2);
 
 /// "If you would draw a card while your library has no cards in it, you win the game instead" (CR 614.1a, 121.6). Each draw
-/// of an instruction to draw several is asked about on its own. Laboratory Maniac and Jace, Wielder of Mysteries print it.
+/// of an instruction to draw several is asked about on its own. The win (`ReplacementDef::wins`) does nothing where a player
+/// can't win or an opponent can't lose (Platinum Angel), and the draw is still replaced, so nobody loses for it either (CR
+/// 104.2b, Laboratory Maniac's ruling). Laboratory Maniac and Jace, Wielder of Mysteries print it.
 pub const WIN_INSTEAD_OF_DRAWING_FROM_AN_EMPTY_LIBRARY: ReplacementDef =
     replacement(ReplacementKind::Draw, you_would_draw_from_nothing, instead_of_drawing, "wins the game instead of drawing from an empty library")
-        .then(win_instead);
+        .wins();
 
 /// "If you would gain life, you gain twice that much life instead." Each applies once to each gain, so two make four
 /// times as much (Boon Reflection's ruling); a life total set higher is a gain of the difference (CR 119.5), doubled.
@@ -579,7 +579,8 @@ pub fn plus<const N: u32>(_: &dyn Query, _: &Asker, proposal: &mut Proposal) {
 /// dealt is twice as much, still dealt by the same source to the same recipient (the rulings), once it has been divided or
 /// assigned among its recipients. Two such effects make it four times as much (CR 614.5), and the player or controller of the
 /// permanent it is dealt to orders it with other replacement and prevention effects (CR 616.1). Furnace of Rath, Gisela, Blade
-/// of Goldnight, Trance Kuja, Collective Inferno, Mjölnir, Hammer of Thor and Neriv, Heart of the Storm print it.
+/// of Goldnight, Trance Kuja, Collective Inferno, Mjölnir, Hammer of Thor, Neriv, Heart of the Storm and Lightning, Army of One
+/// print it.
 pub fn double_that_damage(_: &dyn Query, _: &Asker, proposal: &mut Proposal) {
     if let Proposal::Damage(d) = proposal {
         d.amount = d.amount * 2;

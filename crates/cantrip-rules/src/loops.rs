@@ -536,7 +536,7 @@ fn write_position<H: Hasher>(s: &GameState, canon: &Canon, h: &mut H, hashed: bo
         i.tapped_since = 0;
         let key = i.instance;
         (key.acquired.by, if key.acquired.by == AcquiredBy::Own { 0 } else { canon.rank(key.acquired.stamp) },
-            key.acquired.part, canon.id(key.origin), key.ordinal, key.static_grant).hash(h);
+            key.acquired.part, canon.id(key.origin), canon.id(key.granter), key.ordinal, key.static_grant).hash(h);
         i.instance = AbilityAcquisition::OWN;
         i.hash(h);
     }
@@ -677,7 +677,7 @@ mod tests {
     /// CR 104.4b: a question with one legal answer is no choice; one with more is.
     #[test]
     fn only_a_question_with_one_legal_answer_is_forced() {
-        let choose = |candidates: Vec<Target>, optional: bool| RequestKind::ChooseTarget { replacing: None,
+        let choose = |candidates: Vec<Target>, optional: bool| RequestKind::ChooseTarget { replacing: None, ability: None,
             source: ObjectId(0),
             purpose: Purpose::Targets,
             candidates,
@@ -693,7 +693,7 @@ mod tests {
         assert!(!forced(&choose(vec![Target::Object(ObjectId(1))], true)), "choosing none is another answer");
         assert!(!forced(&choose(vec![Target::Object(ObjectId(1)), Target::Object(ObjectId(2))], false)));
         // "One or two targets" with two candidates: choosing one of them is another answer (CR 601.2c).
-        let one_or_two = RequestKind::ChooseTarget { replacing: None,
+        let one_or_two = RequestKind::ChooseTarget { replacing: None, ability: None,
             source: ObjectId(0),
             purpose: Purpose::Targets,
             candidates: vec![Target::Object(ObjectId(1)), Target::Object(ObjectId(2))],

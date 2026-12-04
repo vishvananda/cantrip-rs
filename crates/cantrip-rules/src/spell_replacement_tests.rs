@@ -6,7 +6,8 @@
 //! finality counter on it" and Kess, Dissident Mage's "if a spell cast this way would be put into your graveyard, exile it
 //! instead" are the shapes. A top-of-library rule's rider (`PlayRule::LibraryTopSpells`'s second field) is the same effect:
 //! Mikey & Don, Party Planners' "if you cast a creature spell this way, that creature enters with an additional +1/+1
-//! counter on it".
+//! counter on it". A permission to cast cards in exile has the same rider (`ExileCast::spell_replacement`): Intrepid
+//! Paleontologist's "if you cast a spell this way, that creature enters with a finality counter on it".
 
 use crate::{Cx, Game, Setup, ops, resolve};
 use cantrip_api::*;
@@ -107,6 +108,34 @@ static KESS: CardDef = CardDef {
     ..CardDef::BLANK
 };
 
+fn exiled_creature(q: &dyn Query, asker: &Asker, card: ObjectId, player: PlayerId) -> bool {
+    player == asker.controller && q.chars(card).is(CardType::Creature)
+}
+
+/// "You may cast creature spells from exile. If you cast a spell this way, that creature enters with a finality counter on
+/// it" (Intrepid Paleontologist's shape, a permanent's permission to cast cards in exile).
+static PALEONTOLOGIST: CardDef = CardDef {
+    name: "Rider Test Paleontologist",
+    cost: mana("{1}"),
+    types: TypeSet::of(&[CardType::Creature]),
+    power: Some(2),
+    toughness: Some(2),
+    exile_casts: &[ExileCast {
+        text: "Cast a creature spell from exile.",
+        from: ZoneKind::Exile,
+        allows: exiled_creature,
+        additional: Cost::NONE,
+        any_type: false,
+        any_color: false,
+        lands: false,
+        life_for_mana_value: false,
+        instead: None,
+        spell_replacement: Some(0),
+    }],
+    granted_replacements: &[granted_replacement(ReplacementKind::ZoneChange, spell_enters, add_a_finality_counter, "enters with a finality counter")],
+    ..CardDef::BLANK
+};
+
 fn creature_spell(q: &dyn Query, _: &Asker, card: ObjectId) -> bool {
     q.chars(card).is(CardType::Creature)
 }
@@ -153,7 +182,7 @@ fn cx(game: &mut Game) -> Cx<'_> {
 
 /// Your main phase with priority and an empty stack.
 fn game() -> Game {
-    let table: &'static CardTable = Box::leak(Box::new(CardTable::new([&FILLER, &SQUIRREL, &NOTHING, &PLAIN, &LEONARDO, &KESS, &MIKEY, &HORDE])));
+    let table: &'static CardTable = Box::leak(Box::new(CardTable::new([&FILLER, &SQUIRREL, &NOTHING, &PLAIN, &LEONARDO, &KESS, &MIKEY, &HORDE, &PALEONTOLOGIST, &OSTEO, &OSTEO_COSTED, &TOMB])));
     let deck = || vec![table.id_of(&FILLER); 20];
     let mut g = Game::new(table, &Setup { decks: vec![deck(), deck()], ..Default::default() });
     while !g.state.agenda.is_empty() {
@@ -294,6 +323,24 @@ fn the_rider_applies_after_the_giver_has_left() {
     assert!(g.state.obj(leonardo).became.is_some_and(|gone| g.state.obj(gone).zone.is(ZoneKind::Graveyard)), "the giver left first");
     let permanent = g.state.obj(spell).became.expect("it resolved");
     assert_eq!(finality(&g, permanent), 1);
+}
+
+/// A permission to cast cards in exile with the rider (Intrepid Paleontologist's ruling): the creature cast from exile by
+/// it enters with the counter though the permanent has left the battlefield before the spell resolves.
+#[test]
+fn an_exile_permissions_rider_applies_after_the_giver_has_left() {
+    let mut g = game();
+    let giver = put(&mut g, &PALEONTOLOGIST, Zone::BATTLEFIELD);
+    let card = put(&mut g, &SQUIRREL, Zone::exile(YOU));
+    add(&mut g, Mana::G, 1);
+    let spell = cast(&mut g, card, true);
+    assert_eq!(riders(&g), 1, "the effect is made as the spell is cast");
+    between(&mut g, |cx| ops::move_to(cx, giver, Zone::graveyard(YOU)));
+    resolve_all(&mut g);
+    let permanent = g.state.obj(spell).became.expect("it resolved");
+    assert!(g.state.obj(permanent).zone.is(ZoneKind::Battlefield));
+    assert_eq!(finality(&g, permanent), 1);
+    assert_eq!(riders(&g), 0, "the effect ended with the spell");
 }
 
 /// The effect names the card whose way it is: the giver becoming a copy of a card with no such effect after the cast
@@ -478,4 +525,288 @@ fn a_creature_cast_from_the_hand_beside_the_rule_enters_without_it() {
     resolve_all(&mut g);
     let permanent = g.state.obj(spell).became.expect("it resolved");
     assert_eq!(plus_ones(&g, permanent), 0);
+}
+
+/// "Until end of turn, you may cast creature spells from your graveyard. If you cast a spell this way, that creature enters
+/// with a finality counter on it" (Osteomancer Adept's shape): a way a resolved ability gave, its source a sorcery long gone.
+static OSTEO: CardDef = CardDef {
+    name: "Rider Test Osteo",
+    types: TypeSet::of(&[CardType::Sorcery]),
+    lasting_ways: &[GrantedWay { text: "Cast a creature spell from your graveyard.", cost: creature_card, permission: true, spell_replacement: Some(0), ..GrantedWay::CAST }],
+    granted_replacements: &[granted_replacement(ReplacementKind::ZoneChange, spell_enters, add_a_finality_counter, "enters with a finality counter")],
+    ..CardDef::BLANK
+};
+
+/// The effect `player` has from `giver`, a resolved ability's: "until end of turn, you may cast creature spells from your graveyard".
+fn give_a_way(g: &mut Game, giver: ObjectId, player: PlayerId) {
+    give_a_way_once(g, giver, player, false);
+}
+
+/// The same, a way to cast one card where `once`.
+fn give_a_way_once(g: &mut Game, giver: ObjectId, player: PlayerId, once: bool) {
+    let kind = EffectKind::LastingWay { card: g.cards.id_of(&OSTEO), index: 0, player, words: Words::NONE, once };
+    between(g, |cx| cantrip_api::Game::add_player_effect(cx, player, giver, kind, Duration::EndOfTurn));
+}
+
+fn offered(g: &mut Game, card: ObjectId) -> Vec<Option<ObjectId>> {
+    let r = next(g);
+    let RequestKind::Priority { options } = &r.kind else { panic!("expected priority, got {:?}", r.kind) };
+    options.iter().filter(|o| o.kind == ActionKind::CastSpell && o.source == Some(card)).map(|o| o.granted_by.map(|g| g.object)).collect()
+}
+
+/// CR 611.2a, 601.3: a way a resolved ability gave is offered for the cards it names from their zone, though its source is
+/// in a graveyard, not for a card in another zone or without mana to pay for it, and the spell cast by it carries the
+/// way's rider (CR 614.1c): the creature enters with a finality counter on it though nothing is on the battlefield to give it.
+#[test]
+fn a_way_a_resolved_ability_gave_casts_cards_and_carries_its_rider() {
+    let mut g = game();
+    let giver = put(&mut g, &OSTEO, Zone::graveyard(YOU));
+    let card = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    let in_hand = put(&mut g, &SQUIRREL, Zone::hand(YOU));
+    add(&mut g, Mana::G, 1);
+    assert_eq!(offered(&mut g, card), Vec::<Option<ObjectId>>::new(), "no way until it is given");
+    give_a_way(&mut g, giver, YOU);
+    assert_eq!(offered(&mut g, card), [Some(giver)]);
+    assert_eq!(offered(&mut g, in_hand), [None], "a card in the hand is cast as it always was");
+    let spell = cast(&mut g, card, true);
+    assert_eq!(riders(&g), 1, "the effect is made as the spell is cast");
+    resolve_all(&mut g);
+    let permanent = g.state.obj(spell).became.expect("it resolved");
+    assert!(g.state.obj(permanent).zone.is(ZoneKind::Battlefield));
+    assert_eq!(finality(&g, permanent), 1);
+}
+
+/// The way is the player's, not the source's (CR 611.2a): another player is not offered it, and it ends with the turn (CR 514.2).
+#[test]
+fn a_lasting_way_is_its_players_and_ends_with_the_turn() {
+    let mut g = game();
+    let giver = put(&mut g, &OSTEO, Zone::graveyard(YOU));
+    let card = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    add(&mut g, Mana::G, 1);
+    give_a_way(&mut g, giver, PlayerId(1));
+    assert_eq!(offered(&mut g, card), Vec::<Option<ObjectId>>::new(), "given to the other player, it is not offered to you");
+    let effect = g.state.effects.iter().find(|e| matches!(e.kind, EffectKind::LastingWay { .. })).expect("the effect");
+    assert_eq!(effect.duration, Duration::EndOfTurn);
+    assert!(effect.kind.outlives_affected(), "it outlives its source");
+}
+
+/// CR 611.2a: a way made for one card is used up by the first cast by it - the second creature card is offered nothing -
+/// and each effect of the source makes one cast: two activations give two, offered as the one way, one at a time.
+#[test]
+fn a_way_for_one_card_is_used_up_by_its_cast_and_each_effect_gives_one() {
+    let mut g = game();
+    let giver = put(&mut g, &OSTEO, Zone::graveyard(YOU));
+    let first = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    let second = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    let third = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    add(&mut g, Mana::G, 3);
+    give_a_way_once(&mut g, giver, YOU, true);
+    give_a_way_once(&mut g, giver, YOU, true);
+    assert_eq!(offered(&mut g, first), [Some(giver)], "two effects are offered as one way");
+    cast(&mut g, first, true);
+    resolve_all(&mut g);
+    assert_eq!(offered(&mut g, second), [Some(giver)], "the second activation's permission stands");
+    cast(&mut g, second, true);
+    resolve_all(&mut g);
+    assert_eq!(offered(&mut g, third), Vec::<Option<ObjectId>>::new(), "both are used up");
+    assert!(g.state.effects.iter().all(|e| !matches!(e.kind, EffectKind::LastingWay { .. })));
+}
+
+/// CR 611.2a: two sources' ways for one player are two ways, each offered.
+#[test]
+fn ways_two_sources_gave_one_player_are_each_offered() {
+    let mut g = game();
+    let a = put(&mut g, &OSTEO, Zone::graveyard(YOU));
+    let b = put(&mut g, &OSTEO, Zone::graveyard(YOU));
+    let card = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    add(&mut g, Mana::G, 1);
+    give_a_way(&mut g, a, YOU);
+    give_a_way(&mut g, b, YOU);
+    let mut by = offered(&mut g, card);
+    by.sort();
+    assert_eq!(by, [Some(a), Some(b)]);
+}
+
+/// CR 611.2a: one source can have given the way to two players (a permanent whose controller changed between activations):
+/// the cast is made by the effect that gave it to the caster - its rider and its cost read as theirs - and uses up only that
+/// one, so the other player's stands.
+#[test]
+fn a_way_one_source_gave_two_players_is_each_players_own() {
+    let mut g = game();
+    let giver = put(&mut g, &OSTEO, Zone::graveyard(YOU));
+    let first = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    let second = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    add(&mut g, Mana::G, 2);
+    give_a_way_once(&mut g, giver, PlayerId(1), true);
+    give_a_way_once(&mut g, giver, YOU, true);
+    assert_eq!(offered(&mut g, first), [Some(giver)]);
+    let spell = cast(&mut g, first, true);
+    resolve_all(&mut g);
+    let permanent = g.state.obj(spell).became.expect("it resolved");
+    assert_eq!(finality(&g, permanent), 1);
+    let left: Vec<PlayerId> = g.state.effects.iter().filter_map(|e| match e.kind {
+        EffectKind::LastingWay { player, .. } => Some(player),
+        _ => None,
+    }).collect();
+    assert_eq!(left, [PlayerId(1)], "the other player's way stands");
+    assert_eq!(offered(&mut g, second), Vec::<Option<ObjectId>>::new(), "yours is used up");
+}
+
+/// A way that lasts the turn is not used up by a cast.
+#[test]
+fn a_way_for_the_turn_is_not_used_up_by_a_cast() {
+    let mut g = game();
+    let giver = put(&mut g, &OSTEO, Zone::graveyard(YOU));
+    let first = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    let second = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    add(&mut g, Mana::G, 2);
+    give_a_way(&mut g, giver, YOU);
+    cast(&mut g, first, true);
+    resolve_all(&mut g);
+    assert_eq!(offered(&mut g, second), [Some(giver)]);
+}
+
+/// "Until end of turn, you may cast creature spells from your graveyard by exiling a card from your graveyard or paying 2 life
+/// in addition to paying their other costs" (Osteomancer Adept's forage, as a choice of costs): way 0 offers both, way 1 only
+/// the exile.
+static OSTEO_COSTED: CardDef = CardDef {
+    name: "Rider Test Osteo Costed",
+    types: TypeSet::of(&[CardType::Sorcery]),
+    lasting_ways: &[
+        GrantedWay {
+            text: "Cast a creature spell from your graveyard by exiling a card or paying 2 life.",
+            cost: creature_card,
+            permission: true,
+            additional_choice: &[EXILE_A_CARD, PAY_TWO_LIFE],
+            ..GrantedWay::CAST
+        },
+        GrantedWay { text: "Cast a creature spell from your graveyard by exiling a card.", cost: creature_card, permission: true, additional_choice: &[EXILE_A_CARD], ..GrantedWay::CAST },
+    ],
+    ..CardDef::BLANK
+};
+
+const EXILE_A_CARD: ExtraCost = ExtraCost { text: "Exile a card from your graveyard", cost: Cost { exile_from_graveyard: 1, ..Cost::NONE } };
+const PAY_TWO_LIFE: ExtraCost = ExtraCost { text: "Pay 2 life", cost: life(2) };
+
+fn give_costed_way(g: &mut Game, giver: ObjectId, index: u8) {
+    let kind = EffectKind::LastingWay { card: g.cards.id_of(&OSTEO_COSTED), index, player: YOU, words: Words::NONE, once: false };
+    between(g, |cx| cantrip_api::Game::add_player_effect(cx, YOU, giver, kind, Duration::EndOfTurn));
+}
+
+/// Casts `card` by its granted way, answering the question of which cost is paid with `choice`; whether it was asked is returned.
+fn cast_choosing(g: &mut Game, card: ObjectId, choice: u8) -> bool {
+    let r = next(g);
+    let RequestKind::Priority { options } = &r.kind else { panic!("expected priority, got {:?}", r.kind) };
+    let option = options.iter().find(|o| o.kind == ActionKind::CastSpell && o.source == Some(card) && o.granted_by.is_some()).expect("the cast is offered").clone();
+    g.answer(r.id, r.player, Answer::Act(Action::of(&option))).expect("a legal answer");
+    let mut asked = false;
+    loop {
+        let r = next(g);
+        match &r.kind {
+            RequestKind::ChooseModes { additional_cost: true, eligible, modes, .. } => {
+                asked = true;
+                assert_eq!(modes.len(), 2);
+                assert_eq!(eligible, &[0, 1]);
+                g.answer(r.id, r.player, Answer::Modes(vec![choice])).expect("a way");
+            }
+            RequestKind::ChooseCards { cards, .. } => {
+                let one = cards[..1].to_vec();
+                g.answer(r.id, r.player, Answer::Cards(one)).expect("a card");
+            }
+            RequestKind::PayCosts { options, .. } => {
+                let pay = options.iter().find(|o| matches!(o.kind, ActionKind::ConfirmCasting | ActionKind::AssignMana)).expect("the pool pays").clone();
+                g.answer(r.id, r.player, Answer::Act(Action::of(&pay))).expect("a legal answer");
+            }
+            _ => break,
+        }
+    }
+    asked
+}
+
+/// CR 601.2b, 118.8: what a way adds, where it is one of several ways of paying, is chosen as the spell is announced from the
+/// ones that can be paid, and only that is paid - exiling a card exiles it and costs no life, paying life exiles nothing.
+#[test]
+fn a_way_that_names_a_choice_of_additional_costs_asks_for_one_and_pays_only_it() {
+    for (choice, exiled, life) in [(0u8, 1usize, 20i32), (1, 0, 18)] {
+        let mut g = game();
+        let giver = put(&mut g, &OSTEO_COSTED, Zone::exile(YOU));
+        let card = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+        put(&mut g, &FILLER, Zone::graveyard(YOU));
+        add(&mut g, Mana::G, 1);
+        give_costed_way(&mut g, giver, 0);
+        assert!(cast_choosing(&mut g, card, choice), "both can be paid: asked which");
+        assert_eq!(g.state.zone(Zone::exile(YOU)).len(), 1 + exiled, "choice {choice}");
+        assert_eq!(g.state.zone(Zone::graveyard(YOU)).len(), 1 - exiled, "choice {choice}");
+        assert_eq!(g.state.player(YOU).life, life, "choice {choice}");
+        let spell = g.state.stack.last().expect("the spell is on the stack").object;
+        resolve_all(&mut g);
+        assert!(g.state.obj(g.state.obj(spell).became.expect("it resolved")).zone.is(ZoneKind::Battlefield));
+    }
+}
+
+/// A way whose every way of paying can't be is not offered (CR 601.2b, 118.3), one with a way that can is: with the creature
+/// card alone in the graveyard (the spell is not a card there to exile) there is nothing to exile; the way that also offers
+/// life is offered, and asks nothing as it has one way left.
+#[test]
+fn a_way_with_no_payable_additional_cost_is_not_offered() {
+    let mut g = game();
+    let giver = put(&mut g, &OSTEO_COSTED, Zone::exile(YOU));
+    let card = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    add(&mut g, Mana::G, 1);
+    give_costed_way(&mut g, giver, 1);
+    assert_eq!(offered(&mut g, card), Vec::<Option<ObjectId>>::new(), "nothing to exile");
+    let mut g = game();
+    let giver = put(&mut g, &OSTEO_COSTED, Zone::exile(YOU));
+    let card = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    add(&mut g, Mana::G, 1);
+    give_costed_way(&mut g, giver, 0);
+    assert_eq!(offered(&mut g, card), [Some(giver)], "life can be paid");
+}
+
+/// "You may cast creature spells from your graveyard. If you cast a spell this way, it is a Vampire in addition to its other
+/// types" (The Tomb of Aclazotz's shape): the way's `spell_effects`, a lasting way's, its source a sorcery long gone.
+static TOMB: CardDef = CardDef {
+    name: "Rider Test Tomb",
+    types: TypeSet::of(&[CardType::Sorcery]),
+    lasting_ways: &[GrantedWay {
+        text: "Cast a creature spell from your graveyard.",
+        cost: creature_card,
+        permission: true,
+        spell_effects: &[EffectKind::AddSubtype(Subtype::Vampire)],
+        ..GrantedWay::CAST
+    }],
+    ..CardDef::BLANK
+};
+
+fn is_a_vampire(g: &Game, object: ObjectId) -> bool {
+    cantrip_api::Query::chars(g, object).subtypes.has(Subtype::Vampire)
+}
+
+/// CR 205.1b, 611.2a, 400.7a: the creature cast by the way is a Vampire in addition to its other types on the stack and as the
+/// permanent it becomes, with the way's source gone; one cast another way, or cast after it, is not.
+#[test]
+fn a_creature_cast_by_a_way_with_spell_effects_is_a_vampire_on_the_stack_and_on_the_battlefield() {
+    let mut g = game();
+    let giver = put(&mut g, &TOMB, Zone::graveyard(YOU));
+    let card = put(&mut g, &SQUIRREL, Zone::graveyard(YOU));
+    add(&mut g, Mana::G, 1);
+    let kind = EffectKind::LastingWay { card: g.cards.id_of(&TOMB), index: 0, player: YOU, words: Words::NONE, once: true };
+    between(&mut g, |cx| cantrip_api::Game::add_player_effect(cx, YOU, giver, kind, Duration::EndOfTurn));
+    let spell = cast(&mut g, card, true);
+    assert!(is_a_vampire(&g, spell), "a Vampire on the stack");
+    resolve_all(&mut g);
+    let permanent = g.state.obj(spell).became.expect("it resolved");
+    assert!(g.state.obj(permanent).zone.is(ZoneKind::Battlefield));
+    assert!(is_a_vampire(&g, permanent), "a Vampire on the battlefield");
+    assert!(cantrip_api::Query::chars(&g, permanent).is(CardType::Creature));
+}
+
+/// A creature cast from the hand beside the way is no Vampire: the effect is about the spell cast by the way alone.
+#[test]
+fn a_creature_cast_another_way_is_not_a_vampire() {
+    let mut g = game();
+    let card = put(&mut g, &SQUIRREL, Zone::hand(YOU));
+    add(&mut g, Mana::G, 1);
+    let spell = cast(&mut g, card, false);
+    assert!(!is_a_vampire(&g, spell));
 }

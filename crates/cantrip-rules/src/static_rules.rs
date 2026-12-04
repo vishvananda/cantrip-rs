@@ -5,7 +5,7 @@
 use cantrip_api::*;
 use cantrip_state::{BlockCost, ManaPart};
 
-use crate::{Cx, actions::WithWords};
+use crate::{Cx, R, actions::WithWords};
 
 /// The permanents with a static ability of this kind, with the player who controls each, once for each definition it has
 /// one in: a merged permanent has its other components' (CR 702.140e, `CardTable::texts`).
@@ -64,40 +64,123 @@ pub fn exhaust_as_though_unactivated(cx: &Cx, player: PlayerId) -> bool {
 }
 
 /// The players whose unspent mana of some types a static ability keeps in their pool as steps and phases end (CR 500.5,
-/// `CardDef::mana_kept`): each with those types, indexed by `Mana`. Empty while no permanent with its abilities has one
-/// (CR 613.1f).
+/// `CardDef::mana_kept`), or a resolved effect does for as long as it lasts (`EffectKind::ManaKept`): each with those types,
+/// indexed by `Mana`. Empty while no permanent with its abilities has one and no such effect lasts (CR 613.1f).
 pub fn mana_kept(cx: &Cx) -> Vec<(PlayerId, [bool; 6])> {
-    let mut kept: Vec<(PlayerId, [bool; 6])> = Vec::new();
+    let mut keeps: Vec<(PlayerId, Mana)> = Vec::new();
     for (id, controller, def, by) in sources(cx, |d| !d.mana_kept.is_empty()) {
         let asker = Asker { instance: None, source: id, controller, by, spell: false };
         for player in cx.s().seats() {
-            for mana in Mana::ALL {
-                if def.mana_kept.iter().any(|rule| rule(cx, &asker, player, mana)) {
-                    match kept.iter_mut().find(|(p, _)| *p == player) {
-                        Some((_, k)) => k[mana as usize] = true,
-                        None => {
-                            let mut k = [false; 6];
-                            k[mana as usize] = true;
-                            kept.push((player, k));
-                        }
-                    }
-                }
+            keeps.extend(Mana::ALL.into_iter().filter(|&mana| def.mana_kept.iter().any(|rule| rule(cx, &asker, player, mana))).map(|mana| (player, mana)));
+        }
+    }
+    keeps.extend(cx.s().effects.iter().filter_map(|e| match e.kind {
+        EffectKind::ManaKept(mana) => Some((e.controller, mana)),
+        _ => None,
+    }));
+    let mut kept: Vec<(PlayerId, [bool; 6])> = Vec::new();
+    for (player, mana) in keeps {
+        match kept.iter_mut().find(|(p, _)| *p == player) {
+            Some((_, k)) => k[mana as usize] = true,
+            None => {
+                let mut k = [false; 6];
+                k[mana as usize] = true;
+                kept.push((player, k));
             }
         }
     }
     kept
 }
 
+/// The static abilities that turn the unspent mana a player would lose into mana of one type instead (CR 106.4, 614.1a,
+/// `CardDef::mana_lost_becomes`): each player with each type one of them names for that player's mana, and the first
+/// permanent that names it. Two that name one type do the same, so it is listed once. Empty while no permanent with its
+/// abilities has one (CR 613.1f).
+pub fn mana_lost_becomes(cx: &Cx) -> Vec<(PlayerId, Mana, ObjectId)> {
+    let mut becomes: Vec<(PlayerId, Mana, ObjectId)> = Vec::new();
+    for (id, controller, def, by) in sources(cx, |d| !d.mana_lost_becomes.is_empty()) {
+        let asker = Asker { instance: None, source: id, controller, by, spell: false };
+        for player in cx.s().seats() {
+            for mana in def.mana_lost_becomes.iter().filter_map(|rule| rule(cx, &asker, player)) {
+                if !becomes.iter().any(|&(p, m, _)| p == player && m == mana) {
+                    becomes.push((player, mana, id));
+                }
+            }
+        }
+    }
+    becomes
+}
+
+/// The one type `player`'s mana would become where `becomes` (`mana_lost_becomes`) names only one for them, None where it
+/// names none or more than one (`choose_mana_lost_becomes` asks then).
+pub(crate) fn only_mana_lost_becomes(becomes: &[(PlayerId, Mana, ObjectId)], player: PlayerId) -> Option<Mana> {
+    let mut theirs = becomes.iter().filter(|&&(p, _, _)| p == player);
+    match (theirs.next(), theirs.next()) {
+        (Some(&(_, mana, _)), None) => Some(mana),
+        _ => None,
+    }
+}
+
+/// Whether `player` has more than one type their lost mana would become (`mana_lost_becomes`): a choice of which effect
+/// applies (CR 616.1).
+pub(crate) fn mana_lost_becomes_choice(becomes: &[(PlayerId, Mana, ObjectId)], player: PlayerId) -> bool {
+    becomes.iter().filter(|&&(p, _, _)| p == player).nth(1).is_some()
+}
+
+/// What an effect turning unspent mana into mana of `mana` says it does, offered beside its source.
+fn becomes_hint(mana: Mana) -> &'static str {
+    match mana {
+        Mana::W => "That mana becomes white instead",
+        Mana::U => "That mana becomes blue instead",
+        Mana::B => "That mana becomes black instead",
+        Mana::R => "That mana becomes red instead",
+        Mana::G => "That mana becomes green instead",
+        Mana::C => "That mana becomes colorless instead",
+    }
+}
+
+/// The type the unspent mana `player` would lose becomes (`mana_lost_becomes`), None where nothing turns it: with more than
+/// one effect that would, the player chooses which applies (CR 616.1), and once it has the mana is no longer lost, so the
+/// others have nothing to replace (CR 616.1f). The caller asks only where some of the player's mana would be lost
+/// (`GameState::would_lose_mana`). A question that has no answer yet stops the run (`Cx::ask_core`).
+pub(crate) fn choose_mana_lost_becomes(cx: &mut Cx, player: PlayerId, becomes: &[(PlayerId, Mana, ObjectId)]) -> R<Option<Mana>> {
+    let theirs: Vec<(Mana, ObjectId)> = becomes.iter().filter(|&&(p, _, _)| p == player).map(|&(_, m, id)| (m, id)).collect();
+    if theirs.len() < 2 {
+        return Ok(theirs.first().map(|&(m, _)| m));
+    }
+    let ask = RequestKind::ChooseReplacement {
+        subject: None,
+        life: None,
+        sources: theirs.iter().map(|&(_, id)| id).collect(),
+        hints: theirs.iter().map(|&(m, _)| becomes_hint(m).into()).collect(),
+        damage: None,
+        turn: false,
+        counters: Vec::new(),
+        draw: false,
+        mana: true,
+    };
+    // The answer is checked against the offer (`validate`): it is one of them.
+    let chosen = match cx.ask_core(player, ask, false)? {
+        Answer::Index(i) => theirs.get(i as usize).copied(),
+        _ => None,
+    };
+    Ok(Some(chosen.unwrap_or(theirs[0]).0))
+}
+
 /// The parts of the ordinary mana in `player`'s pool told apart for its payer (CR 106.3): mana its payer chooses to spend
 /// or keep (CR 601.2h, 118.3a). Each is a source with the delayed ability that rides its mana, 0 for none (`ManaPart`). A
-/// source's mana is told apart where an ability of a permanent on the battlefield says so (`CardDef::mana_told_apart`);
+/// source's mana is told apart where an ability of a permanent on the battlefield says so (`CardDef::mana_told_apart`), or
+/// one of `paying`, the spell or the source of the ability being paid for (`ObjectId::NONE` for none), wherever it is: "for
+/// each mana from a Cave spent to cast it" (Bat Colony) and "if mana from a Treasure was spent to cast this spell" (Devour
+/// Intellect, Spoils of the Hunt, Hired Hexblade) ask it of the spell's own payment, which its payer makes by choosing the
+/// mana to spend (CR 601.2h);
 /// mana a "when that mana is spent" delayed ability rides (`ManaFrom::rider`, CR 603.7a) is told apart by the rules
 /// themselves, wherever its source has gone, from every other mana - its own source's other mana and every other rider's,
 /// the same source's included: whether it is spent decides whether that ability triggers, and two riders are two abilities,
 /// each with its own words (CR 603.7, 612). Asked only while the pool holds more than one part, since one part's mana is
 /// all alike: a pool of one land's mana searches nothing. Restricted mana is told apart by its restriction alone (CR
 /// 106.6); none in content is told apart by source too.
-pub fn mana_told_apart(q: &dyn Query, cards: &'static CardTable, player: PlayerId) -> Vec<ManaPart> {
+pub fn mana_told_apart(q: &dyn Query, cards: &'static CardTable, player: PlayerId, paying: ObjectId) -> Vec<ManaPart> {
     let s = q.state();
     let mut parts: Vec<ManaPart> = Vec::new();
     for e in s.mana_from_of(player) {
@@ -110,9 +193,12 @@ pub fn mana_told_apart(q: &dyn Query, cards: &'static CardTable, player: PlayerI
         return Vec::new();
     }
     let riding = parts.iter().any(|&(_, rider)| rider != 0);
+    // The object paid for, where the battlefield's walk does not already ask it: a spell asks as a spell (`Asker::spell`).
+    let paid_for = (paying != ObjectId::NONE && !s.obj(paying).zone.is(ZoneKind::Battlefield)).then_some(paying);
     let rules: Vec<(ObjectId, PlayerId, &'static CardDef, Option<Linked>)> = s
         .battlefield()
         .iter()
+        .chain(paid_for.iter())
         .flat_map(|&id| {
             let obj = s.obj(id);
             // A permanent that has lost all its abilities has none of these rules (CR 613.1f); a merged permanent has its
@@ -128,7 +214,7 @@ pub fn mana_told_apart(q: &dyn Query, cards: &'static CardTable, player: PlayerI
         return Vec::new();
     }
     parts.retain(|&(source, rider)| {
-        rider != 0 || rules.iter().any(|&(id, controller, def, by)| def.mana_told_apart.iter().any(|rule| rule(q, &Asker { instance: None, source: id, controller, by, spell: false }, source)))
+        rider != 0 || rules.iter().any(|&(id, controller, def, by)| def.mana_told_apart.iter().any(|rule| rule(q, &Asker { instance: None, source: id, controller, by, spell: Some(id) == paid_for && s.obj(id).zone.is(ZoneKind::Stack) }, source)))
     });
     parts
 }
@@ -400,6 +486,21 @@ pub fn cant_gain_life(q: &dyn Query, cards: &'static CardTable, player: PlayerId
     })
 }
 
+/// Whether `player` can't gain control of the permanent `permanent` now (CR 101.2: the "can't" wins over an effect that
+/// gives control, CR 613.1b): a static ability of a permanent with its abilities says so (`CardDef::control_bans`: Guardian
+/// Beast's "other players can't gain control of them"), judged on the game as it is, before the change. A source whose
+/// controller has left the game protects nothing: that player's control effects end and what they still control leaves
+/// (CR 800.4a), "you" being no one in the game.
+///
+/// What a refused change does is layer 2's (`ops::control_settled`): the change doesn't happen, and the permanent stays
+/// with the player who controls it; the control-changing effect that would have made it - a static ability, or a resolved
+/// effect, which began - is not ended, and applies as soon as nothing forbids it. That a resolved effect begins and waits,
+/// rather than never beginning, is the reading the owner is asked about (Guardian Beast, #3075): the rules do not say.
+/// Asked only as a permanent's controller would change, so the battlefield is searched then.
+pub fn cant_gain_control(q: &dyn Query, cards: &'static CardTable, permanent: ObjectId, player: PlayerId) -> bool {
+    any_static(q, cards, |d| d.control_bans, |rule, asker| q.state().in_game(asker.controller) && rule(q, asker, permanent, player))
+}
+
 /// Whether `player` can't lose life (CR 119.8): a static ability of a permanent with its abilities, or of an emblem, says so
 /// (`CardDef::cant_lose_life`: Platinum Emperion's "your life total can't change"). Asked only when a player would lose or
 /// pay life.
@@ -595,32 +696,68 @@ pub(crate) fn attack_sacrifices(cx: &Cx, eligible: &[ObjectId], targets: &[Targe
     out
 }
 
-/// Whether `player` may spend mana as though it were of any color to pay a cost for `source` (CR 609.4b): to activate an
-/// ability of it, to cast it (a spell on the stack), or anything else (`purpose`).
-pub fn spend_any_color_for(cx: &Cx, player: PlayerId, source: ObjectId, purpose: SpendingFor) -> bool {
-    lets_spend_any_color(cx, &any_color_spenders(cx), &Spending { player, source: Some(source), purpose })
+/// What `player` may spend as though it were mana of another kind to pay a cost for `source` (CR 609.4b): mana of any color,
+/// or of any type, to activate an ability of it, to cast it (a spell on the stack), or anything else (`purpose`).
+pub fn spend_any_mana_for(cx: &Cx, player: PlayerId, source: ObjectId, purpose: SpendingFor) -> AnyMana {
+    lets_spend_any_mana(cx, &any_mana_spenders(cx), &Spending { player, source: Some(source), purpose })
 }
 
-/// Whether `player` may spend mana as though it were of any color for every payment, whatever it is for (CR 609.4b:
-/// Mycosynth Lattice), of the `spenders` (from `any_color_spenders`): what the advice of what can be paid reads once
+/// What `player` may spend as though it were mana of another kind for every payment, whatever it is for (CR 609.4b:
+/// Mycosynth Lattice), of the `spenders` (from `any_mana_spenders`): what the advice of what can be paid reads once
 /// (`Available`).
-pub fn spend_any_color_always(cx: &Cx, spenders: &[(ObjectId, PlayerId, &'static CardDef, Option<Linked>)], player: PlayerId) -> bool {
-    lets_spend_any_color(cx, spenders, &Spending { player, source: None, purpose: SpendingFor::Other })
+pub fn spend_any_mana_always(cx: &Cx, spenders: &[(ObjectId, PlayerId, &'static CardDef, Option<Linked>)], player: PlayerId) -> AnyMana {
+    lets_spend_any_mana(cx, spenders, &Spending { player, source: None, purpose: SpendingFor::Other })
 }
 
-/// The permanents whose static abilities may let a player spend mana as though it were mana of any color (CR 609.4b): found
-/// from the battlefield, and empty (so unallocated) in nearly every game. Asked once, then `lets_spend_any_color` per payment.
-pub fn any_color_spenders(cx: &Cx) -> Vec<(ObjectId, PlayerId, &'static CardDef, Option<Linked>)> {
-    sources(cx, |d| !d.spend_any_color.is_empty()).collect()
+/// The permanents whose static abilities may let a player spend mana as though it were mana of another kind (CR 609.4b): found
+/// from the battlefield, and empty (so unallocated) in nearly every game. Asked once, then `lets_spend_any_mana` per payment,
+/// and `spend_as_though` where it is not empty.
+pub fn any_mana_spenders(cx: &Cx) -> Vec<(ObjectId, PlayerId, &'static CardDef, Option<Linked>)> {
+    sources(cx, |d| !d.spend_any_mana.is_empty() || !d.spend_as_though.is_empty()).collect()
 }
 
-/// Whether one of the `spenders` (from `any_color_spenders`) lets the payment `spending` be made with mana spent as though it
-/// were mana of any color (CR 609.4b). `q` is what the rule reads the payment's source through: a view of the face a card
-/// would be cast as, where its castability is judged as a face other than the card itself (CR 712.11c, 709.3a, 715.4).
-pub fn lets_spend_any_color(q: &dyn Query, spenders: &[(ObjectId, PlayerId, &'static CardDef, Option<Linked>)], spending: &Spending) -> bool {
+/// For each type of mana (as `Mana` orders them), the other types the `spenders` (from `any_mana_spenders`) let `player`
+/// spend a unit of it as though it were, for every payment (CR 609.4b, `CardDef::spend_as_though`: Sunglasses of Urza's white
+/// as though red), a bit for each `Mana`. One that satisfies another applies with it (CR 609.4a): white as though red, and
+/// red as though green, let white be spent as though green. All zero where no such rule applies - and never asked then.
+pub fn spend_as_though(q: &dyn Query, spenders: &[(ObjectId, PlayerId, &'static CardDef, Option<Linked>)], player: PlayerId) -> [u8; 6] {
+    let mut extra = [0u8; 6];
+    for &(id, controller, def, by) in spenders {
+        let asker = Asker { instance: None, source: id, controller, by, spell: false };
+        for rule in def.spend_as_though {
+            for mana in Mana::ALL {
+                for other in Mana::ALL.into_iter().filter(|&t| t != mana) {
+                    if rule(q, &asker, player, mana, other) {
+                        extra[mana as usize] |= 1 << other as u8;
+                    }
+                }
+            }
+        }
+    }
+    // Spent as though it were a type that may in turn be spent as though it were another (CR 609.4a).
+    loop {
+        let before = extra;
+        for m in 0..6 {
+            for t in (0..6).filter(|&t| before[m] & (1 << t) != 0) {
+                extra[m] |= before[t] & !(1 << m);
+            }
+        }
+        if extra == before {
+            return extra;
+        }
+    }
+}
+
+/// What the `spenders` (from `any_mana_spenders`) let the payment `spending` be made with, as though the mana spent were of
+/// another kind (CR 609.4b): the widest any rule gives - mana of any type over any color over none. `q` is what the rule
+/// reads the payment's source through: a view of the face a card would be cast as, where its castability is judged as a
+/// face other than the card itself (CR 712.11c, 709.3a, 715.4).
+pub fn lets_spend_any_mana(q: &dyn Query, spenders: &[(ObjectId, PlayerId, &'static CardDef, Option<Linked>)], spending: &Spending) -> AnyMana {
     spenders
         .iter()
-        .any(|&(id, controller, def, by)| def.spend_any_color.iter().any(|rule| rule(q, &Asker { instance: None, source: id, controller, by, spell: false }, spending)))
+        .flat_map(|&(id, controller, def, by)| def.spend_any_mana.iter().map(move |rule| rule(q, &Asker { instance: None, source: id, controller, by, spell: false }, spending)))
+        .max()
+        .unwrap_or(AnyMana::No)
 }
 
 /// Whether `player` may activate the abilities of `creature` as though it had haste (CR 302.6): a static ability of a
@@ -712,13 +849,13 @@ pub fn grants_flash(q: &dyn Query, granters: &[(ObjectId, PlayerId, &'static Car
 }
 
 /// The permanents on the battlefield with a static ability that lets a player pay another cost rather than an activated
-/// ability's mana cost (`CardDef::ability_alternatives`, CR 118.9, 602.2b), with their controllers: empty, so unallocated,
+/// ability's activation cost (`CardDef::ability_alternatives`, CR 118.9, 602.2b), with their controllers: empty, so unallocated,
 /// in nearly every game.
 pub fn activation_alternative_sources(cx: &Cx) -> Vec<(ObjectId, PlayerId, &'static CardDef, Option<Linked>)> {
     sources(cx, |d| !d.ability_alternatives.is_empty()).collect()
 }
 
-/// Each cost one of `alternative_sources` lets `player` pay rather than the mana cost of this ability of `permanent`
+/// Each cost one of `alternative_sources` lets `player` pay rather than the activation cost of this ability of `permanent`
 /// (CR 118.9, 602.2b), with the `Grant` that names it (the permanent and `AbilityRef::ability_alternative`): each a way of
 /// activating it of its own.
 pub fn activation_alternatives(
@@ -793,8 +930,8 @@ pub fn activation_forbidders(cx: &Cx) -> Vec<ObjectId> {
         .collect()
 }
 
-/// Whether one of the `forbidders` (from `activation_forbidders`) stops `source`'s ability `def` being activated (CR 602.5).
-pub fn activation_barred(cx: &Cx, forbidders: &[ObjectId], source: ObjectId, def: &ActivatedDef) -> bool {
+/// Whether one of the `forbidders` (from `activation_forbidders`) stops `activator` activating `source`'s ability `def` (CR 602.5).
+pub fn activation_barred(cx: &Cx, forbidders: &[ObjectId], activator: PlayerId, source: ObjectId, def: &ActivatedDef) -> bool {
     // A special action is no activated ability (CR 116.2, 602.1): what forbids activating abilities (CR 602.5) - an effect on
     // the object, a static ability's rule - forbids none of them. Turning a face-down creature face up, foretelling,
     // suspending, plotting and unlocking a door stay allowed; what stops the cast suspend needs is judged as a cast is.
@@ -812,13 +949,41 @@ pub fn activation_barred(cx: &Cx, forbidders: &[ObjectId], source: ObjectId, def
     if cx.s().effects.iter().any(barred) {
         return true;
     }
+
     forbidders.iter().any(|&id| {
         let obj = cx.s().obj(id);
         cx.cards().texts_linked(cx.s(), id).any(|(c, by)| {
             let asker = Asker { instance: None, source: id, controller: obj.controller, by, spell: false };
-            cx.card(c).activation_rules.iter().any(|rule| !rule(cx, &asker, source, def))
+            cx.card(c).activation_rules.iter().any(|rule| !rule(cx, &asker, activator, source, def))
         })
     })
+}
+
+/// Whether `source` is a land `player` controls on the battlefield (CR 205.2a, 108.4): what a mana ability must be of while
+/// `player` plays a card with the mana of their lands alone (`EffectKind::LandManaOnly`).
+#[cold]
+#[inline(never)]
+pub(crate) fn land_of(cx: &Cx, source: ObjectId, player: PlayerId) -> bool {
+    let obj = cx.s().obj(source);
+    obj.zone.is(ZoneKind::Battlefield) && obj.controller == player && cx.chars(source).is(CardType::Land)
+}
+
+/// Whether `player` is playing a card with the mana of their lands alone (`EffectKind::LandManaOnly`, Word of Command): the
+/// mana abilities they have of their own (CR 605.1a, 611.2a) are no land's, and may not be activated meanwhile.
+#[inline]
+pub fn land_mana_only(cx: &Cx, player: PlayerId) -> bool {
+    // Only a resolution makes such a play: `actions::cast_during_resolution` makes the effect and ends it within its frame, so
+    // while any other frame runs there is none to look for - the priority offers' advice among it. Asked outside a run (a
+    // question waiting: the resolution's own), it is looked for.
+    let in_frame = cx.s().agenda.get(cx.frame).map(|f| f.kind);
+    !matches!(in_frame, Some(k) if !matches!(k, cantrip_state::FrameKind::Resolve { .. })) && land_mana_only_effect(cx, player)
+}
+
+/// Whether an effect has `player` play a card with the mana of their lands alone (`land_mana_only`), looked for only where one
+/// could be: out of line, as nearly every frame never looks.
+#[inline(never)]
+fn land_mana_only_effect(cx: &Cx, player: PlayerId) -> bool {
+    cx.s().effects.iter().any(|e| matches!(e.kind, EffectKind::LandManaOnly { player: p, .. } if p == player))
 }
 
 /// The permanents on the battlefield with a static ability that restricts attacking and their abilities (CR 508.1c, 613.1f;
@@ -872,32 +1037,6 @@ pub fn goaders(q: &dyn Query, cards: &CardTable, creature: ObjectId) -> Vec<Play
     goaders_among(q, &goad_sources(q, cards), creature)
 }
 
-/// The creatures among `creatures` that a static ability forbids to attack alone (CR 508.1c; `CardDef::attack_alone_rules`),
-/// each asked of a rule of the permanent that says so with that permanent's `Asker`. Pet Sehlat.
-pub fn attacks_alone_barred(q: &dyn Query, cards: &CardTable, creatures: &[ObjectId]) -> Vec<ObjectId> {
-    let restrictors: Vec<(Asker, &'static CardDef)> = q
-        .state()
-        .battlefield()
-        .iter()
-        .flat_map(|&id| {
-            let obj = q.state().obj(id);
-            cards
-                .texts_linked(q.state(), id)
-                .filter(move |(card, _)| cards.attack_alone_rules[card.0 as usize] && !q.lost_all_abilities(id))
-                .map(move |(card, by)| (Asker { instance: None, source: id, controller: obj.controller, by, spell: false }, cards.get(card)))
-        })
-        .collect();
-    creatures
-        .iter()
-        .copied()
-        .filter(|&creature| {
-            restrictors
-                .iter()
-                .any(|(asker, def)| def.attack_alone_rules.iter().any(|rule| !rule(q, asker, creature, Target::None)))
-        })
-        .collect()
-}
-
 /// Whether every restriction of `restrictors` lets `creature` attack `at` (CR 508.1c).
 fn restrictors_allow(q: &dyn Query, restrictors: &[(Asker, &'static CardDef)], creature: ObjectId, at: Target) -> bool {
     restrictors.iter().all(|(asker, def)| def.attack_rules.iter().all(|rule| rule(q, asker, creature, at)))
@@ -932,8 +1071,11 @@ pub fn lasting_rules_barring_attacks(q: &dyn Query, cards: &CardTable, creatures
     for e in &q.state().effects {
         let (player, planeswalkers) = match e.kind {
             EffectKind::CantAttackPlayer { player, planeswalkers } => (player, planeswalkers),
-            EffectKind::LastingRule { card, index, about: Target::Player(player) }
-                if cards.get(card).lasting_rules.get(index as usize).is_some_and(|r| r.rule == LastingRuleKind::CantAttackYou) => (player, false),
+            EffectKind::LastingRule { card, index, about: Target::Player(player) } => match cards.get(card).lasting_rules.get(index as usize).map(|r| r.rule) {
+                Some(LastingRuleKind::CantAttackYou) => (player, false),
+                Some(LastingRuleKind::CantAttackYouOrPlaneswalkers) => (player, true),
+                _ => continue,
+            },
             _ => continue,
         };
         for &creature in creatures {
@@ -1016,8 +1158,8 @@ pub fn block_requirements(cx: &Cx, allowed: &[(ObjectId, ObjectId)]) -> Vec<Requ
 /// Asked only when the rules need the answer: losing or winning, damage, or counters about to be put.
 fn any_static<R: Copy + 'static>(q: &dyn Query, cards: &CardTable, rules: fn(&CardDef) -> &'static [R], test: impl Fn(R, &Asker) -> bool) -> bool {
     let s = q.state();
-    // As in `actions::given`, commanders have no functioning abilities here (CR 113.6); emblems have no types.
-    let emblems = s.zone(Zone::COMMAND).iter().filter(|&&id| cards.get(cards.current(s.obj(id))).types == TypeSet::NONE);
+    // As in `actions::given`, commanders have no functioning abilities here (CR 113.6): the emblems alone.
+    let emblems = s.zone(Zone::COMMAND).iter().filter(|&&id| cards.is_emblem(s.obj(id)));
     s.battlefield().iter().chain(emblems).any(|&id| {
         let obj = s.obj(id);
         cards.texts_linked(s, id).any(|(card, by)| {
@@ -1083,6 +1225,23 @@ pub fn cant_win(q: &dyn Query, cards: &'static CardTable, player: PlayerId) -> b
 /// (`CardDef::infect_damage_to`).
 pub fn damage_as_though_infect(q: &dyn Query, cards: &'static CardTable, player: PlayerId) -> bool {
     any_static(q, cards, |d| d.infect_damage_to, |rule, asker| rule(q, asker, player))
+}
+
+/// Whether `source`, whose own colors are `colors`, is colorless as a source of damage now (CR 609.7, 702.16e,
+/// `CardDef::colorless_damage_sources`): Ghostly Flame's "Black and/or red permanents and spells are colorless sources of
+/// damage", of a permanent with its abilities (CR 613.1f). The rule is told where the source is, or last was: a permanent
+/// phased out is one as it last existed phased in (CR 702.26b, 608.2h), and an object that has left keeps the zone it left
+/// (CR 113.7a). A colorless source has nothing to lose, so nothing is looked for; otherwise the battlefield is, only when
+/// something asks about a source of damage's color.
+pub fn colorless_as_damage_source(q: &dyn Query, cards: &CardTable, source: ObjectId, colors: ColorSet) -> bool {
+    if colors.is_empty() {
+        return false;
+    }
+    let zone = match q.state().obj(source).zone.kind() {
+        ZoneKind::PhasedOut => ZoneKind::Battlefield,
+        zone => zone,
+    };
+    any_static(q, cards, |d| d.colorless_damage_sources, |rule, asker| rule(q, asker, colors, zone))
 }
 
 /// Whether `object`, controlled by `controller` (as it enters, the player it enters under), can't have `kind` counters put on
@@ -1186,6 +1345,13 @@ pub fn cant_become_untapped(q: &dyn Query, cards: &CardTable, id: ObjectId) -> b
 /// turned up, by them or by an effect - so it stops every way, and lifts the moment the ban does.
 pub fn cant_be_turned_face_up(q: &dyn Query, cards: &'static CardTable, id: ObjectId) -> bool {
     any_static(q, cards, |d| d.face_up_bans, |rule, asker| rule(q, asker, id))
+}
+
+/// Whether the permanent `id` can't become suspected (CR 701.60, 101.2): a static ability of a permanent or of an emblem
+/// says so (`CardDef::suspect_bans`: Airtight Alibi's enchanted creature). No ability of `id`'s, so it holds whatever
+/// abilities `id` has lost (CR 613.1f). Asked where a permanent would be suspected (`ops::suspect`).
+pub fn cant_become_suspected(q: &dyn Query, cards: &'static CardTable, id: ObjectId) -> bool {
+    any_static(q, cards, |d| d.suspect_bans, |rule, asker| rule(q, asker, id))
 }
 
 /// Whether the permanent `id` can't be sacrificed (CR 101.2, 701.21a), for any reason and by anyone: it has "this permanent

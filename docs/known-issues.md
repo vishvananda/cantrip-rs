@@ -48,6 +48,7 @@ own judgement is pri-3: the engine is right, and the bot only plays less well.
 
 | ID | Issue | Priority | Status |
 | --- | --- | --- | --- |
+| [KI-179](#ki-179-a-speculative-resolution-follows-at-most-262144-runs-and-answers-and-burning-of-xinye-can-pass-it) | A speculative resolution follows at most 262,144 runs and answers, and Burning of Xinye can pass it | Pri-1 | Open: owed by Burning of Xinye's implementation |
 | [KI-98](#ki-98-a-station-permanent-lists-its-reached-striations-keyword-again-as-granted) | A station permanent lists its reached striation's keyword again, as granted | Pri-2 | Open |
 | [KI-101](#ki-101-a-player-out-of-a-game-that-goes-on-sees-it-a-step-late) | A player out of a game that goes on sees it a step late | Pri-2 | Open |
 | [KI-108](#ki-108-what-can-be-cast-is-over-offered-where-a-mana-abilitys-yield-is-unknown-or-its-cost-is-shared) | What can be cast is over-offered where a mana ability's yield is unknown or its cost is shared | Pri-2 | Open |
@@ -56,6 +57,7 @@ own judgement is pri-3: the engine is right, and the bot only plays less well.
 | [KI-148](#ki-148-a-waiting-when-event-delayed-trigger-is-shown-beside-its-controllers-life-not-on-the-object-it-watches) | A waiting "when [event]" delayed trigger is shown beside its controller's life, not on the object it watches | Pri-2 | Open |
 | [KI-149](#ki-149-no-test-reads-a-noncreature-permanents-printed-power-and-toughness-off-the-wire) | No test reads a noncreature permanent's printed power and toughness off the wire | Pri-2 | Open |
 | [KI-158](#ki-158-the-client-shows-no-melded-faces-text-for-a-meld-card-outside-the-battlefield) | The client shows no melded face's text for a meld card outside the battlefield | Pri-2 | Open |
+| [KI-177](#ki-177-the-simple-auto-player-stops-mid-payment-with-gaeas-cradle-and-mox-emerald) | The simple auto player stops mid-payment with Gaea's Cradle and Mox Emerald | Pri-3 | Open |
 | [KI-3](#ki-3-engine-paths-no-scenario-runs) | Engine paths no scenario runs | Pri-3 | Fix queued |
 | [KI-35](#ki-35-the-tactical-bot-counts-no-summoning-sick-creature-as-a-mana-source-under-shang-chi) | The tactical bot counts no summoning-sick creature as a mana source under Shang-Chi | Pri-3 | Open |
 | [KI-49](#ki-49-the-tactical-bot-does-not-know-infect-or-poison) | The tactical bot does not know infect or poison | Pri-3 | Open |
@@ -80,7 +82,7 @@ own judgement is pri-3: the engine is right, and the bot only plays less well.
 | [KI-138](#ki-138-a-cast-menu-rows-cost-reads-the-card-where-it-is-not-the-spell-it-would-be) | A cast menu row's cost reads the card where it is, not the spell it would be | Pri-2 | Open |
 | [KI-139](#ki-139-the-language-model-clients-dack-fayden-prompt-runs-words-together) | The language-model client's Dack Fayden prompt runs words together | Pri-2 | Open |
 | [KI-140](#ki-140-every-pending-effect-tooltip-says-it-ends-with-the-turn-if-no-spell-is-cast) | Every pending-effect tooltip says it ends with the turn if no spell is cast | Pri-2 | Open |
-| [KI-141](#ki-141-a-creature-type-chosen-past-the-encoders-128-tokens-makes-no-training-sample) | A creature type chosen past the encoder's 128 tokens makes no training sample | Pri-3 | Open |
+| [KI-141](#ki-141-an-option-chosen-past-the-encoders-128-tokens-makes-no-training-sample) | An option chosen past the encoder's 128 tokens makes no training sample | Pri-3 | Open |
 | [KI-142](#ki-142-the-ai-encoder-cannot-tell-apart-options-that-differ-only-by-their-grant-or-a-companion-from-exiling-to-pay) | The AI encoder cannot tell apart options that differ only by their grant, or a companion from exiling to pay | Pri-3 | Open |
 | [KI-143](#ki-143-a-scenario-check-right-after-an-activation-can-read-the-pool-before-its-payment-finishes) | A scenario check right after an activation can read the pool before its payment finishes | Pri-2 | Open |
 | [KI-144](#ki-144-mathemagics-with-an-x-of-32-or-more-draws-at-most-4294967295-cards) | Mathemagics with an X of 32 or more draws at most 4,294,967,295 cards | Pri-3 | Won't fix: beyond practical scale |
@@ -97,8 +99,216 @@ own judgement is pri-3: the engine is right, and the bot only plays less well.
 | [KI-167](#ki-167-jotun-grunts-graveyard-choice-is-captioned-as-choosing-an-opponent) | Jötun Grunt's graveyard choice is captioned as choosing an opponent | Pri-2 | Open |
 | [KI-168](#ki-168-card-mutate-hangs-on-a-mutant-that-loops-forever) | card-mutate hangs on a mutant that loops forever | Pri-3 | Open |
 | [KI-169](#ki-169-raging-rivers-piles-and-labels-dont-show-which-resolution-they-belong-to) | Raging River's piles and labels don't show which resolution they belong to | Pri-2 | Open |
+| [KI-170](#ki-170-a-top-of-library-permission-tries-an-x-only-up-to-a-mana-value-of-64) | A top-of-library permission tries an X only up to a mana value of 64 | Pri-3 | Won't fix: beyond practical scale |
+| [KI-171](#ki-171-a-resolution-cost-that-exiles-a-merged-permanent-is-labelled-with-the-source-alone) | A resolution cost that exiles a merged permanent is labelled with the source alone | Pri-2 | Open |
+| [KI-172](#ki-172-a-resolutions-unless-pays-question-for-a-tap-cost-reads-pay-0) | A resolution's "unless pays" question for a tap cost reads "pay {0}?" | Pri-2 | Open |
+| [KI-173](#ki-173-a-scenarios-casttap--key-is-ignored-for-an-additional-tap-cost) | A scenario's `Cast(Tap: ...)` key is ignored for an additional tap cost | Pri-2 | Open |
+| [KI-174](#ki-174-vizier-of-the-menageries-any-type-rule-has-no-scenario-that-tells-it-from-any-color) | Vizier of the Menagerie's any-type rule has no scenario that tells it from any-color | Pri-2 | Open |
+| [KI-175](#ki-175-the-x-announcement-never-says-when-x-is-paid-in-life) | The X announcement never says when X is paid in life | Pri-2 | Open |
+| [KI-178](#ki-178-a-hideaway-cards-play-question-says-it-uses-a-land-play-when-the-card-may-instead-be-cast) | A hideaway card's "Play?" question says it uses a land play when the card may instead be cast | Pri-2 | Open |
+| [KI-180](#ki-180-a-creation-makes-a-player-no-more-tokens-than-bring-them-to-512-tokens) | A creation makes a player no more tokens than bring them to 512 tokens | Pri-3 | Allowed exception (RX-11) |
 
 ## Issues
+
+### KI-180: A creation makes a player no more tokens than bring them to 512 tokens
+
+| Priority | Status | Area | Found |
+| --- | --- | --- | --- |
+| Pri-3 | Allowed exception (RX-11) | engine (`crates/cantrip-rules/src/ops.rs`, `MOST_TOKENS_A_PLAYER_CONTROLS`, `token_room`, `create_tokens_entering`; `replace::token_batch`, `replace::normalize`) | 2026-11-29, #3435 (review of Anointed Procession, #3431) |
+
+**Notes.** This is a deviation the repository owner allowed on 2026-11-29: `docs/rules-exceptions.md`, RX-11, says what
+the rules say, what the engine does and why. It is not "beyond practical scale": the limit is low enough that a game can
+reach it, by design. It is listed here for the figures it was decided on and the tests that hold it.
+
+Doublers of token doublers grow without any bound a machine can hold: Extravagant Replication copying Doubling Season
+each upkeep takes the Doubling Seasons 1, 3, 11, 2,059, and the fourth upkeep asks for 2^2059 tokens (Anointed
+Procession, Parallel Lives, Exalted Sunborn with a token-copy effect reach the same); before #3435 the count saturated at
+`u32::MAX` and the engine ran out of memory making the list of them. Now a creation makes a player tokens only while they
+control fewer than 512 tokens, phased-out ones among them (`token_room`): the first of theirs that enter, in the order
+asked for and then the ones effects added, and none at the limit; the game goes on. Each player's room is their own, a
+token that is not created takes none, nontoken permanents are not counted, and a token taken by a control-changing effect
+is kept (the limit is on creating). A token count is held at 512 as each replacement effect applies (`replace::normalize`,
+and a `PlusCount::ForTheGroup`), and a count a card asks for is made a list no longer than that (`tokens_asked`), so
+"twice that many" and "three times that many" stay plain arithmetic.
+
+The engine's figures behind the owner's decision ("Make the cap account not just for engine perf but rendering perf. It
+should be pretty low, like 255 or 512 tokens."): a creation's cost grows with the square of the tokens it makes - 1,000
+plain tokens in one creation take 0.07 s, 5,000 take 1.7 s and 10,000 take 6.8 s (checked profile, 2026-11-29; the
+release build is barely faster, 0.05 s, 1.3 s and 5.3 s, since each token's entry costs in proportion to the permanents
+already there: one token on a battlefield of 10,000 takes 2.5 ms, on an empty one 20 us). A player's priority options over
+10,000 tokens take 1.5 ms. An object is never reused once it leaves (CR 400.7) and the game keeps what each creation did
+(some 16 KB a token, measured on copies of Doubling Season). What the client can draw was the owner's further reason for a
+low figure. 512 and "per player" were the coordinator's choices within the decision (512, not 255, so that a player's
+counts past 255 - where a narrow type would wrap - stay reachable in play and in the scenarios that test them); each is
+one constant or one function to change.
+
+**Tests.** `token_capacity_tests` (cantrip-rules): eight doublers make 256, seven 384 of three, nine 512 and ten 512 of
+1,024, forty never wrap, a tripler after thirty-one never overflows; a creation of 256 is whole; real creations one and
+two short of the limit and at it, with a replacement and
+without; the tokens asked for before the ones an effect adds; an opponent unaffected by a player at the limit; several
+players' tokens in one creation; phased-out tokens counted; nontoken permanents not counted; a token taken past the limit
+kept; a token that is not created (a copy of an instant) taking no room. In a real game,
+[`scenarios/krenko-mob-boss-makes-no-tokens-past-the-512-token-limit-and-the-opponent-still-makes-them.cantrip`](../scenarios/krenko-mob-boss-makes-no-tokens-past-the-512-token-limit-and-the-opponent-still-makes-them.cantrip):
+Krenko under Doubling Season is made 270 of 486 Goblins, reaching 512, then none, while the opponent's Krenko still makes
+its Goblin. The scenarios that show counts past 255 (Altar of the Wretched's craft, Everflowing Chalice's 300 kicks, Guide
+of Souls' energy, Rabid Attack's targets, Ulamog's annihilator) make 323 tokens, under the limit.
+
+### KI-178: A hideaway card's "Play?" question says it uses a land play when the card may instead be cast
+
+| Priority | Status | Area | Found |
+| --- | --- | --- | --- |
+| Pri-2 | Open | client | 2026-11-27, review of the hideaway modal double-faced card fix (#3316) |
+
+**Notes.** When the card a hideaway permanent exiled has a land face it may be played as and a face it may be cast as (a
+modal double-faced card such as Valakut Awakening // Valakut Stoneforge, with a land play left), "you may play the exiled
+card" asks one question, verb `PlayLandDuringResolution` (`cantrip_mechanics::hideaway_play::PLAY_EXILED_LAND`), and then
+which way. The web client captions that verb with its own words (`MainPage.Prompts.cs`, `case "PlayLandDuringResolution"`):
+"It uses one of your land plays this turn", which is untrue of casting the front face (CR 305.2a counts only a land
+played). The engine's own caption, "As a land, it uses your land play this turn", is right. The rules are right: the
+choice that follows offers both ways. A fix captions the verb conditionally (or by the engine's hint) when the card may
+also be cast.
+
+**Scenarios.**
+- [`scenarios/windbrisk-heights-casts-a-hidden-modal-double-faced-cards-front-face.cantrip`](../scenarios/windbrisk-heights-casts-a-hidden-modal-double-faced-cards-front-face.cantrip) -
+  the question that shows it; no `Client.` key checks the caption.
+### KI-179: A speculative resolution follows at most 262,144 runs and answers, and Burning of Xinye can pass it
+
+| Priority | Status | Area | Found |
+| --- | --- | --- | --- |
+| Pri-1 | Open: owed by Burning of Xinye's implementation | engine (`crates/cantrip-rules/src/speculate.rs`) | 2026-11-15, building Equinox's speculative resolution; reach measured 2026-11-28 |
+
+**Notes.** What a stack object would do if it resolved now (`Query::speculate_resolution`, CR 608.2) is found by playing
+its resolution on a hidden copy once for each legal answer and each chance outcome. Each run of the resolution, and each
+answer it is given (an answer plays the run again from its start), counts one; past 262,144 the outcomes visited stand and
+the speculation is `Unjudged`, and with `CANTRIP_VERIFY` it panics naming the object, so a scenario reaching it fails.
+Equinox does not counter an `Unjudged` spell: it has not found that every way of resolving destroys a land you control.
+
+The visitor's break (Equinox's, at the first way that destroys none of your lands) and its `settled` cut (a way that has
+destroyed one already) end most searches at once, so what reaches the bound is a resolution whose questions come before it
+destroys your land and every answer of which destroys it. Two printed spells do, both legal in Commander:
+
+- **Cleansing** ("For each land, destroy that land unless any player pays 1 life"): each player chooses the lands they pay
+  for, and nothing is destroyed until the end, so every combination of choices is an outcome (both players at 3 life with
+  13 lands is some 110,000; at 4 life with 17 lands some six million). Equinox's own file answers Cleansing by a rule
+  instead, reading off a single outcome with no life paid how many of your lands it would really destroy (the owner's
+  decisions of 2026-11-27 and 2026-11-28, `crates/cantrip-cards/src/cards/equinox.rs`; scenarios
+  `equinox-counters-cleansing-on-seventeen-lands-*` and `equinox-lets-cleansing-on-seventeen-lands-*`).
+- **Burning of Xinye** ("You destroy four lands you control, then target opponent destroys four lands they control"), not
+  implemented: for Equinox's controller as the target opponent, the caster's choice of four lands (each order of each set,
+  since the probe cannot know the order is unread) comes before their own, so the work is about three times the product of
+  the two choices' orders. A test-only copy of its text measured (checked profile): caster 5 lands and opponent 6 is 43,200
+  outcomes in 1.5 s, judged; 6 lands each is `Unjudged` after 87,120 outcomes in 4.5 s, and Equinox wrongly lets it resolve
+  (it destroys four of that player's lands whatever is chosen, so the rulings have it countered). Six lands each is an
+  ordinary game.
+
+A rules deviation reachable in play, so not beyond practical scale. The owner decided (jschibel, 2026-11-28) that Burning of
+Xinye is answered as Cleansing is: a by-name special case in Equinox's file that skips the speculation, its rule worked
+out and proven against the probe at small sizes. It can't be written or tested before the card exists, so it is owed by
+Burning of Xinye's implementation: `docs/card-notes/burning_of_xinye.md`, which `new-card.py` prints for that card, says
+so and sketches the rule. The bound itself stays as it is.
+
+**Scenarios.** None yet: Burning of Xinye is not implemented.
+
+### KI-177: The simple auto player stops mid-payment with Gaea's Cradle and Mox Emerald
+
+| Priority | Status | Area | Found |
+| --- | --- | --- | --- |
+| Pri-3 | Open | harness | 2026-11-23, the browser's local game (`?local`) |
+
+**Notes.** `?local&deck=3-green-red&opponent=1-black-red&seed=5&auto` (the page playing its own seat with the simple
+`AutoPlayer`, not `bot=tactical`): on turn one the seat plays Gaea's Cradle, casts Mox Emerald and taps it while paying for
+a spell, and then answers nothing more. The page shows no question, and the game waits on the seat for good. With
+`&bot=tactical` the same deal plays to its end, as do other deals with the simple player, so the engine and the table
+are not what stops. Not yet tried on a server's table, which would say whether the loopback transport has any part in it.
+The local game's browser test plays a deal the simple player finishes.
+
+**Scenarios.** None: this is a test player's gap, not a position of the rules.
+
+### KI-176: A creature that can convoke or pay a waterbend shows two identical "tap to pay {1}" rows
+
+- **Severity:** pri-2 (display and harness; the rules are right).
+- **What happens:** paying a spell that has convoke and a waterbend cost (Hama, the Bloodbender casting a convoke card), each creature is offered twice: once for convoke and once for the waterbend, while waterbend mana is left. Both rows read "Tap X to pay {1}", so the player can't tell them apart.
+- **Harness gap:** the script's `Convoke:` key always takes the first option for a named permanent, so no scenario proves the second choice (tap the creature for the waterbend instead, CR 701.67b, 702.51c).
+- **Fix:** caption the two rows differently in the host prompt, and let the payment key name which one.
+- **Scenarios:** `hama-the-bloodbender-waterbends-for-a-convoke-spell-tapping-noncreature-artifacts` (the convoke path only).
+
+### KI-175: The X announcement never says when X is paid in life
+
+| Priority | Status | Area | Found |
+| --- | --- | --- | --- |
+| Pri-2 | Open | client | 2026-11-21, review of PR #3243 |
+
+**Notes.** `PayCostsPrompt.x_paid_in_life` exists on the wire but `crates/cantrip-host/src/prompt.rs` never sets it, so it
+is always false and the X announcement for an X paid in life (Krumar Initiate, Toxic Deluge, Fire Covenant) reads as if X
+were mana. The engine pays the right cost; the caption should say the X is life.
+
+### KI-174: Vizier of the Menagerie's any-type rule has no scenario that tells it from any-color
+
+| Priority | Status | Area | Found |
+| --- | --- | --- | --- |
+| Pri-2 | Open | coverage | 2026-11-21, review of PR #3242 |
+
+**Notes.** Vizier of the Menagerie lets its controller spend mana as though it were mana of any *type* to cast creature
+spells (CR 609.4b), which pays a {C} symbol; "any color" would not. Its file answers `AnyMana::Type`, but changing it to
+`AnyMana::Color` passes both of its scenarios, because no card in content has {C} in a creature's mana cost. The engine
+side is covered by the Rust test `a_static_rule_for_mana_of_any_type_pays_a_creature_spells_colorless_symbol`. When a {C}
+creature (Thought-Knot Seer, Matter Reshaper) is added, it gets a Vizier scenario and this closes.
+
+### KI-173: A scenario's `Cast(Tap: ...)` key is ignored for an additional tap cost
+
+| Priority | Status | Area | Found |
+| --- | --- | --- | --- |
+| Pri-2 | Open | harness | 2026-11-19, review of PR #3205 |
+
+**Notes.** For an additional cost such as Guardian of the Great Door's "tap four untapped artifacts, creatures, and/or lands
+you control", the scenario runner ignores the `Tap:` key of a `Cast(...)` line: the engine taps what it chooses, and a
+refusal naming a `Tap:` set passes whatever the set is. Scenarios that name the tapped permanents with `Choose(...)` prove
+the choice; those that use `Cast(Tap: ...)` for such a cost (Fear of Exposure's may) prove less than they say. The engine
+is right; the harness should either honour the key or reject it.
+
+### KI-172: A resolution's "unless pays" question for a tap cost reads "pay {0}?"
+
+| Priority | Status | Area | Found |
+| --- | --- | --- | --- |
+| Pri-2 | Open | client | 2026-11-18, review of PR #3193 |
+
+**Notes.** `effects::sacrifice_this_unless_pay` asks "pay {cost}?", and the client's `CostText` renders a cost with no mana
+part (such as Hecatomb's "tap an untapped Swamp you control") as "{0}", so the question reads "pay {0}?". The engine
+pays the right cost; the caption should name the tap. Public Thoroughfare asks its own question for this reason. Related:
+KI-116.
+
+**Scenarios.**
+- none checks the caption; Hecatomb's scenarios cover the engine side.
+
+### KI-171: A resolution cost that exiles a merged permanent is labelled with the source alone
+
+| Priority | Status | Area | Found |
+| --- | --- | --- | --- |
+| Pri-2 | Open | client | 2026-11-18, review of PR #3184 |
+
+**Notes.** Lamplight Phoenix's "you may exile it and collect evidence 4" exiles every card a merged permanent became (CR 730.3c,
+`Game::may_pay_exiling`), but the cost step is still captioned "Exile <source name>", naming only the card the ability belongs
+to. The engine is right; the caption should name every card the exile takes.
+
+**Scenarios.**
+- [`scenarios/lamplight-phoenix-mutated-with-cubwarden-exiles-and-returns-both-cards.cantrip`](../scenarios/lamplight-phoenix-mutated-with-cubwarden-exiles-and-returns-both-cards.cantrip)
+  - the engine side; the caption is not checked.
+
+### KI-170: A top-of-library permission tries an X only up to a mana value of 64
+
+| Priority | Status | Area | Found |
+| --- | --- | --- | --- |
+| Pri-3 | Won't fix: beyond practical scale | engine (`crates/cantrip-rules/src/actions.rs`, `allowed_with_some_x`, `MOST_MANA_VALUE_TRIED`) | 2026-11-18, review of PR #3155 (Glarb, Calamity's Augur) |
+
+**Notes.** A `PlayRule::LibraryTopSpells` filter that reads mana value lets an {X} card on top be begun to be cast where some
+X would give it what the filter asks (Glarb's ruling, CR 601.3a by analogy). The X values tried stop once the mana value
+reaches 64. Past that, a card whose only qualifying X makes its mana value greater than 64 is not offered. The cast of a
+spell that is offered is still judged exactly, with its X announced (CR 601.6). Play cannot reach it: the filter's own text
+would have to ask for a mana value above 64, and no printed card can do that. The only printed top-of-library permission
+keyed on mana value is Glarb's "mana value 4 or greater", which an X of a few already meets. Numbers in rules text are not
+words a text-changing effect can change (CR 612.2).
+
+**Scenarios.** None: no game played by hand reaches it.
 
 ### KI-169: Raging River's piles and labels don't show which resolution they belong to
 
@@ -171,8 +381,8 @@ by hand on a clock, is out of reach.
 | --- | --- | --- | --- |
 | Pri-3 | Won't fix: beyond practical scale | engine (`crates/cantrip-rules/src/actions.rs`, `most_x`) | 2026-11-14, review of PR #3021 (Balduvian Hydra) |
 
-**Notes.** Where nothing else bounds it, an X paid in mana (a spell's, an activation's, a morph or disguise cost's), a
-multikicker's count and a "{1} less for each" sacrifice count are announced up to `i32::MAX` less the rest of the cost's
+**Notes.** Where nothing else bounds it, an X paid in mana (a spell's, an activation's, a morph or disguise cost's, or
+one chosen as it is paid while a spell or ability resolves, "you may pay {X}"), a multikicker's count and a "{1} less for each" sacrifice count are announced up to `i32::MAX` less the rest of the cost's
 mana value, divided by the mana each X adds: 2,147,483,646 for Fireball, half that for an {X}{X}. A larger X is not
 offered. The bound keeps the total within the announcement's signed controls on the wire and leaves a `ManaCost`'s 32 bits
 as much room again for whatever raises the cost later, so the arithmetic on it stays plain. Play cannot reach it: an X
@@ -512,6 +722,10 @@ in the world, and a seat's search could read them:
   So are the runs of the lower frames, and the answers `ask_again` replays may not fit the new cards.
 - What the opponent has looked at in its library (Ponder) is not kept as a constraint. The seat does not know it either,
   but the opponent's play in the world assumes a library it never looked at.
+- A creature type the opponent chose in secret (`Kept::SecretSubtype`, A Killer Among Us) stays the real one, so the seat's
+  search plays against the choice it was never shown. Dealing it again needs the types that were offered kept with it (one
+  of Human, Merfolk or Goblin, not any type), as `forget_companion_to_reveal` deals a hidden companion. Every host view hides
+  it; only the search reads it.
 - `loop_watch` keeps the hashes of the real positions, so a world catches only loops that begin after the fork.
 - Dead rows the seat never saw keep their real timestamps. On live objects, a timestamp whose move an event
   recorded is kept, and an unrecorded one becomes 0.
@@ -548,8 +762,8 @@ whatever the report says - and find why the hand-back carries "placeholder" (the
 **Notes.** The text a card file gives a triggered ability (what the client shows on the stack and in prompts) differs
 from the card's Oracle text for 159 abilities: an old self-reference instead of "this creature", one Oracle sentence
 split into two abilities ("When X enters or dies"), modal bullets flattened into a line, reminder text, and granted or
-delayed abilities' texts. Look-back now reads "from anywhere" and "leaves a graveyard" from that text (CR 603.6c,
-603.10a); `crates/cantrip-cards/tests/zone_words_match_oracle.rs` holds those words to the Oracle text, so the rules
+delayed abilities' texts. Look-back now reads "from anywhere", "leaves a graveyard" and losing control (or an opponent
+gaining control "from you") from that text (CR 603.6c, 603.10a, 603.10d); `crates/cantrip-cards/tests/zone_words_match_oracle.rs` holds those words to the Oracle text, so the rules
 are safe. Whether a waiting delayed ability or granted effect refers to its own source (CR 609.7a) is read from its text
 too, and `crates/cantrip-cards/tests/waiting_texts_match_oracle.rs` already holds every delayed ability's and granted
 replacement and prevention effect's text to a passage of its card's Oracle text. A fix makes every other ability's text a
@@ -657,7 +871,7 @@ color" apart from how much of it the ability adds, or the outcomes listed per co
 | Pri-2 | Open | engine (display) | 2026-10-24, review of Oath of Nissa |
 
 **Notes.** Whether an "unless pays" cost is offered as payable is right: `pay_during_resolution` asks
-`spend_any_color_for(.., SpendingFor::Other)` and `pool_pays` converts the cost to any color after its Phyrexian and {2/C}
+`spend_any_mana_for(.., SpendingFor::Other)` and `pool_pays` converts the cost to any color after its Phyrexian and {2/C}
 symbols are announced (CR 609.4b, 118.12). But the prompt's `remaining` hint, the mana still owed that the client and bots
 read, is built with `paid_with_any_color`, which leaves Phyrexian symbols alone, so under Mycosynth Lattice a {B/P} is still
 listed as needing black. A fix converts the Phyrexian symbols' colored halves too when any color may pay them.
@@ -792,22 +1006,33 @@ control-of-a-player lines. A fix gives each line its own tooltip text (or none),
 **Scenarios.** None yet: a browser check of the tooltip would show it; the host test
 `an_additional_land_play_is_shown_to_both_seats_and_gone_after_the_turn` covers the line only.
 
-### KI-141: A creature type chosen past the encoder's 128 tokens makes no training sample
+### KI-141: An option chosen past the encoder's 128 tokens makes no training sample
 
 | Priority | Status | Area | Found |
 | --- | --- | --- | --- |
 | Pri-3 | Open | harness | 2026-10-19, the recorder's whole-corpus test (`crates/cantrip-ai/tests/record.rs`, ignored) |
 
-**Notes.** A "choose a creature type" question (Arcane Adaptation, Conspiracy, Artificial Evolution and the like) offers
-every creature type, some 300 options. `cantrip_obs::encode` holds a position in at most 128 tokens and cuts options
-past what fits; when the type chosen is one of those cut, the network cannot be shown the answer, and the recorder
-(`cantrip_ai::record`) skips that decision with "chosen option cut by the cap". The whole corpus has 58 such answers;
-the test lists the kind in `EXPECTED`. Generation 0's decks ask no such question. The network will equally be unable to
-pick a cut type when it plays. A fix splits a long list of names into steps (a first letter, then the name) in
-`cantrip_obs::factor`, or ranks the types by the creatures in the game before cutting.
+**Notes.** The engine is right; only what the network sees is short. `cantrip_obs::encode` holds a position in at most
+128 tokens and cuts a step's options past what fits (after the game, the players and a token for each place's objects);
+when the option chosen is one of those cut, the network cannot be shown the answer, and the recorder
+(`cantrip_ai::record`) skips that step with "chosen option cut by the cap". Five kinds reach it, all listed in the
+test's `EXPECTED`. A "choose a creature type" question (Arcane Adaptation, Conspiracy, Artificial Evolution and the
+like) offers every creature type, some 300 options: 166 answers of the whole corpus's 28,895 scenarios. A choice of
+cards among hundreds (Ulamog, the Defiler's annihilator sacrificing past 255 permanents), a discard to hand size from a
+hand of hundreds, an "any number of targets" slot among hundreds of candidates (Rabid Attack) and a craft's materials
+among hundreds (Altar of the Wretched) each offer a card a step: each pick that falls past the first options of its
+step. Generation 0's decks ask no such question. In play nothing breaks: the
+network rates only the options it is shown, so its walk picks among those (a cut option gets no policy weight), and the
+search keeps every legal option of the step, the cut ones with no prior; the answer is legal either way, only the
+choice is narrower. A fix splits a long list into steps (a first letter, then the name) in `cantrip_obs::factor`, or
+ranks the options by the game before cutting.
 
 **Scenarios.** the corpus's creature-type choices whose type falls past the cut, which the recorder's ignored
-whole-corpus run counts (`cargo test --profile cards -p cantrip-ai --test record -- --ignored`).
+whole-corpus run counts (`cargo test --profile checked -p cantrip-ai --test record -- --ignored`), and
+`ulamog-the-defiler-annihilates-past-255-counters-and-permanents`,
+`discard-to-hand-size-discards-every-card-past-255-over-the-maximum`,
+`rabid-attack-targets-past-255-of-any-number-of-creatures` and `altar-of-the-wretched-crafts-with-past-255-creatures`,
+which `scenarios_that_once_failed_record` checks.
 
 ### KI-142: The AI encoder cannot tell apart options that differ only by their grant, or a companion from exiling to pay
 

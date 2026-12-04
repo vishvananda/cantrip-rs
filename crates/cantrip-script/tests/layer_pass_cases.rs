@@ -428,6 +428,10 @@ const INERT: &[(&str, &str)] = &[
         "its effect gives the abilities of the creature cards exiled with it (`Obj::exiled`), a link no synthetic state makes; it reads them through the view and writes abilities only",
     ),
     (
+        "Territory Forge",
+        "its effect gives the activated abilities of the artifact or land card exiled with it, and the mana ability a basic land's subtype implies (CR 305.6), a link no synthetic state makes; it reads them through the view and writes abilities only",
+    ),
+    (
         "Locus of Enlightenment",
         "its effect gives the activated abilities of the cards used to craft it, a link no synthetic state makes; it writes abilities only",
     ),
@@ -456,12 +460,20 @@ const INERT: &[(&str, &str)] = &[
         "its effect adds its controller's speed to the power, and the synthetic players have none (speed starts when a player's engine starts); its scenarios show the +X/+0 at speed 1 and 2 for its controller and for the opponent when Samut is theirs",
     ),
     (
+        "Outcaster Greenblade",
+        "its effect counts the Deserts its controller controls, and the synthetic boards hold none; its scenarios show +1/+1 for a Desert it controls, and none for an opponent's Desert or a land that is no Desert",
+    ),
+    (
         "Tempest Djinn",
         "its effect counts the basic Islands its controller controls, and the synthetic boards hold none; its scenario shows +1/+0 for each basic Island, and none for an opponent's Island or a nonbasic one",
     ),
     (
         "Marvin, Murderous Mimic",
         "its effect copies the activated abilities of the other creatures its controller controls, and the synthetic boards hold no creature with an activated ability; its scenarios show the abilities of its controller's creatures (a granted one too), none of an opponent's, and none from a creature with its own name",
+    ),
+    (
+        "Koh, the Face Stealer",
+        "its effect grants the activated and triggered abilities of the last card chosen among those exiled with it, a chosen-object record and exile links no synthetic state holds; its scenarios show the tap ability and tapped trigger of the chosen card, a granted linked pair kept apart from Koh's own, the replacement by a later choice, and the loss when the card leaves exile",
     ),
 ];
 

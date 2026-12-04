@@ -48,8 +48,120 @@ static UNTAPPER: CardDef = CardDef {
 /// "This land enters tapped." and riot (CR 702.136a).
 static RIOT_TAPLAND: CardDef = CardDef { name: "Entry Order Riot Tapland", riot: true, ..TAPLAND };
 
+/// A creature with no cost to pay and nothing of its own about how it enters.
+static BEAR: CardDef = CardDef {
+    name: "Entry Order Bear",
+    types: TypeSet::of(&[CardType::Creature]),
+    power: Some(2),
+    toughness: Some(2),
+    ..CardDef::BLANK
+};
+
+/// "... has riot" (CR 702.136a, layer 6): one more instance.
+fn has_riot(_: &dyn LayerQuery, _: ObjectId, c: &mut Chars) {
+    c.riot += 1;
+}
+
+fn creature_spell(q: &dyn Query, _: &Asker, t: Target) -> bool {
+    matches!(t, Target::Object(id) if q.state().stack.iter().any(|i| i.kind == StackKind::Spell && i.object == id) && q.chars(id).is(CardType::Creature))
+}
+
+/// "Target creature spell gains riot": what a resolved effect gives a creature spell, as Domri, Chaos Bringer's "If that
+/// mana is spent on a creature spell, it gains riot" does - "This creature has riot", granted from its `delayed` list.
+fn gains_riot(g: &mut dyn cantrip_api::Game, item: &StackItem) -> Result<(), Suspend> {
+    if let Some(spell) = g.state().target(item, 0).object()
+        && g.target_legal(item, 0)
+    {
+        let ability = AbilityRef::delayed(g.state().obj(item.object).card, 0);
+        g.add_effect(item.object, spell, EffectKind::AddAbility(ability), Duration::EndOfTurn);
+    }
+    Ok(())
+}
+
+static RIOT_GIVER: CardDef = CardDef {
+    name: "Entry Order Riot Giver",
+    types: TypeSet::of(&[CardType::Instant]),
+    spell: spell(&[target(creature_spell)], gains_riot),
+    delayed: &[granted_static(Layer::Ability, has_riot, "This creature has riot.")],
+    ..CardDef::BLANK
+};
+
+/// "Copy target creature spell" (CR 707.10, Spider-Verse's kind): the copy becomes a token as it resolves (CR 608.3f).
+fn copy_it(g: &mut dyn cantrip_api::Game, item: &StackItem) -> Result<(), Suspend> {
+    if let Some(spell) = g.state().target(item, 0).object()
+        && g.target_legal(item, 0)
+    {
+        g.copy_spell(spell, item.controller, false)?;
+    }
+    Ok(())
+}
+
+static COPIER: CardDef = CardDef {
+    name: "Entry Order Copier",
+    types: TypeSet::of(&[CardType::Instant]),
+    spell: spell(&[target(creature_spell)], copy_it),
+    ..CardDef::BLANK
+};
+
+/// "Target creature spell becomes an artifact in addition to its other types."
+fn becomes_an_artifact(g: &mut dyn cantrip_api::Game, item: &StackItem) -> Result<(), Suspend> {
+    if let Some(spell) = g.state().target(item, 0).object()
+        && g.target_legal(item, 0)
+    {
+        g.add_effect(item.object, spell, EffectKind::AddTypes(TypeSet::of(&[CardType::Artifact])), Duration::Indefinite);
+    }
+    Ok(())
+}
+
+static ARTIFICER: CardDef = CardDef {
+    name: "Entry Order Artificer",
+    types: TypeSet::of(&[CardType::Instant]),
+    spell: spell(&[target(creature_spell)], becomes_an_artifact),
+    ..CardDef::BLANK
+};
+
+/// "Whenever an artifact enters, ..." (CR 603.6a): judged on the permanent as it arrives.
+fn an_artifact_enters(q: &dyn Query, _: ObjectId, event: &Event) -> Option<Fired> {
+    match event {
+        Event::ZoneChange { new, to, .. } if to.is(ZoneKind::Battlefield) && q.chars(*new).is(CardType::Artifact) => Fired::PLAIN,
+        _ => None,
+    }
+}
+
+fn gain_one(g: &mut dyn cantrip_api::Game, item: &StackItem) -> Result<(), Suspend> {
+    g.gain_life(item.controller, 1);
+    Ok(())
+}
+
+/// "Whenever an artifact enters, you gain 1 life."
+static ARTIFACT_WATCHER: CardDef = CardDef {
+    name: "Entry Order Artifact Watcher",
+    types: TypeSet::of(&[CardType::Enchantment]),
+    abilities: &[triggered(cantrip_api::when(EventMask::ZONE_CHANGE, an_artifact_enters), gain_one, "Whenever an artifact enters, you gain 1 life.")],
+    ..CardDef::BLANK
+};
+
+/// "Put target creature spell onto the battlefield under your control" - what Desertion does with the spell it counters
+/// (CR 400.7: a new object, not the permanent that spell becomes as it resolves).
+fn take_it(g: &mut dyn cantrip_api::Game, item: &StackItem) -> Result<(), Suspend> {
+    if let Some(spell) = g.state().target(item, 0).object()
+        && g.target_legal(item, 0)
+    {
+        g.put_onto_battlefield(spell, item.controller, false)?;
+    }
+    Ok(())
+}
+
+static TAKER: CardDef = CardDef {
+    name: "Entry Order Taker",
+    types: TypeSet::of(&[CardType::Instant]),
+    spell: spell(&[target(creature_spell)], take_it),
+    ..CardDef::BLANK
+};
+
 fn game() -> Game {
-    let table: &'static CardTable = Box::leak(Box::new(CardTable::new([&FILLER, &TAPLAND, &UNTAPPER, &RIOT_TAPLAND])));
+    let table: &'static CardTable =
+        Box::leak(Box::new(CardTable::new([&FILLER, &TAPLAND, &UNTAPPER, &RIOT_TAPLAND, &BEAR, &RIOT_GIVER, &COPIER, &ARTIFICER, &ARTIFACT_WATCHER, &TAKER])));
     let deck = || vec![table.id_of(&FILLER); 20];
     let mut g = Game::new(table, &Setup { decks: vec![deck(), deck()], ..Default::default() });
     while !g.state.agenda.is_empty() {
@@ -166,7 +278,7 @@ fn riot_is_ordered_with_its_own_replacement_and_either_may_apply_first() {
                 RequestKind::ChooseReplacement { sources, hints, .. } => {
                     assert_eq!(sources, &vec![land, land], "both are the land's own");
                     let riot = hints.iter().position(|h| h.starts_with("riot")).expect("riot is offered");
-                    assert!(hints.contains(&"This land enters tapped."), "its own is offered");
+                    assert!(hints.iter().any(|hint| hint == "This land enters tapped."), "its own is offered");
                     asked.push("order");
                     let pick = if riot_first { riot } else { 1 - riot };
                     g.answer(r.id, r.player, Answer::Index(pick as u8)).expect("a legal answer");
@@ -183,6 +295,210 @@ fn riot_is_ordered_with_its_own_replacement_and_either_may_apply_first() {
         assert!(g.state.obj(new).tapped, "its own applied too");
         assert_eq!(g.state.obj(new).counters(CounterKind::PlusOne), 1, "riot's counter");
     }
+}
+
+/// Casts `card` from your hand, on `target` or else on whatever it may target, and confirms paying its cost of nothing: the
+/// spell.
+fn cast_free(g: &mut Game, card: ObjectId, target: Option<ObjectId>) -> ObjectId {
+    g.run();
+    let r = g.pending().cloned().expect("a question");
+    let option = match &r.kind {
+        RequestKind::Priority { options } => options.iter().find(|o| o.kind == ActionKind::CastSpell && o.source == Some(card)).cloned(),
+        _ => None,
+    }
+    .expect("its cast is offered");
+    let targets = target.map_or_else(|| option.target_candidates.clone(), |t| vec![Target::Object(t)]);
+    g.answer(r.id, r.player, Answer::Act(Action { targets, ..Action::of(&option) })).expect("a legal answer");
+    loop {
+        g.run();
+        let r = g.pending().cloned().expect("a question");
+        let RequestKind::PayCosts { options, .. } = &r.kind else { break };
+        let pay = options.iter().find(|o| matches!(o.kind, ActionKind::ConfirmCasting | ActionKind::AssignMana)).expect("it costs nothing").clone();
+        g.answer(r.id, r.player, Answer::Act(Action::of(&pay))).expect("a legal answer");
+    }
+    let spell = g.state.obj(card).became.expect("it was cast");
+    assert!(g.state.stack.iter().any(|i| i.object == spell), "it is a spell on the stack");
+    spell
+}
+
+/// Passes priority until `spell` has become a permanent, answering each other question with `answer` (and failing on one it
+/// does not answer): how many it answered.
+fn resolve_until(g: &mut Game, spell: ObjectId, answer: impl Fn(&Request) -> Option<Answer>) -> usize {
+    let mut asked = 0;
+    for _ in 0..40 {
+        g.run();
+        if g.state.obj(spell).became.is_some() {
+            return asked;
+        }
+        let r = g.pending().cloned().expect("a question");
+        let reply = match &r.kind {
+            RequestKind::Priority { .. } => Answer::Pass,
+            other => {
+                asked += 1;
+                answer(&r).unwrap_or_else(|| panic!("unexpected question {other:?}"))
+            }
+        };
+        g.answer(r.id, r.player, reply).expect("a legal answer");
+    }
+    panic!("it never resolved");
+}
+
+/// A creature spell that gained riot on the stack, from a resolved effect (Domri, Chaos Bringer's "it gains riot"), is a
+/// permanent with riot (CR 400.7a), judged so as it enters (CR 614.12: "continuous effects that already exist and would
+/// apply to the permanent"): riot applies, and its controller chooses its counter or haste (CR 702.136a) - with nothing
+/// else about that has or grants riot. Chosen haste, it has haste there; the effect carried, it has riot. The Bear is cast,
+/// and the Riot Giver on it, holding priority; the Giver resolves, then the Bear.
+#[test]
+fn a_creature_spell_that_gained_riot_on_the_stack_enters_with_riots_choice() {
+    let mut g = game();
+    let bear = put(&mut g, &BEAR, YOU, Zone::hand(YOU));
+    let giver = put(&mut g, &RIOT_GIVER, YOU, Zone::hand(YOU));
+    let spell = cast_free(&mut g, bear, None);
+    cast_free(&mut g, giver, None);
+    let asked = resolve_until(&mut g, spell, |r| match &r.kind {
+        RequestKind::ChooseModes { source, .. } => {
+            assert_eq!((*source, r.player), (spell, YOU), "riot's choice, the Bear's controller's");
+            Some(Answer::Modes(vec![intrinsic::RIOT_HASTE]))
+        }
+        _ => None,
+    });
+    assert_eq!(asked, 1, "riot's choice is asked once");
+    let new = g.state.obj(spell).became.expect("the Bear entered");
+    assert!(g.state.obj(new).zone.is(ZoneKind::Battlefield));
+    assert_eq!(g.state.obj(new).counters(CounterKind::PlusOne), 0, "haste was chosen");
+    let c = crate::Cx { g: &mut g, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
+    let chars = c.chars(new);
+    assert!(chars.has(Keyword::Haste), "it gained haste by riot");
+    assert_eq!(chars.riot, 1, "the effect carried: it has riot");
+}
+
+/// A copy of a permanent spell becomes a token as it resolves (CR 608.3f, 707.10f), "the permanent that spell becomes": what
+/// resolved effects did to the copy on the stack goes on applying to the token (CR 400.7a) and it is judged with that as it
+/// enters (CR 614.12), as a card's spell is. The Bear is cast and copied, and the copy - not the Bear - gains riot (a copy
+/// of a spell copies no effect on the original, CR 707.2): the token asks riot's choice once, and has riot and the haste
+/// chosen, the riot effect carried to it once; the Bear, after, asks nothing.
+#[test]
+fn the_token_a_copy_of_a_creature_spell_becomes_enters_with_the_riot_the_copy_gained() {
+    let mut g = game();
+    let bear = put(&mut g, &BEAR, YOU, Zone::hand(YOU));
+    let copier = put(&mut g, &COPIER, YOU, Zone::hand(YOU));
+    let giver = put(&mut g, &RIOT_GIVER, YOU, Zone::hand(YOU));
+    let spell = cast_free(&mut g, bear, None);
+    cast_free(&mut g, copier, Some(spell));
+    // Passed until the Copier has resolved and you have priority with the copy on the stack.
+    let copy = (0..20)
+        .find_map(|_| {
+            g.run();
+            let r = g.pending().cloned().expect("a question");
+            let copy = g.state.stack.iter().map(|i| i.object).find(|&o| g.state.obj(o).card_copy);
+            if let (Some(copy), RequestKind::Priority { .. }, YOU) = (copy, &r.kind, r.player) {
+                return Some(copy);
+            }
+            g.answer(r.id, r.player, Answer::Pass).expect("a legal answer");
+            None
+        })
+        .expect("the Bear is copied");
+    cast_free(&mut g, giver, Some(copy));
+    let asked_for = std::cell::Cell::new(None);
+    let asked = resolve_until(&mut g, copy, |r| match &r.kind {
+        RequestKind::ChooseModes { source, .. } => {
+            assert_eq!(r.player, YOU, "riot's choice, the copy's controller's");
+            asked_for.set(Some(*source));
+            Some(Answer::Modes(vec![intrinsic::RIOT_HASTE]))
+        }
+        _ => None,
+    });
+    assert_eq!(asked, 1, "riot's choice is asked once, as the copy resolves");
+    let token = g.state.obj(copy).became.expect("the copy became a token");
+    assert_eq!(asked_for.get(), Some(token), "asked for the token it becomes");
+    assert!(g.state.obj(token).token && g.state.obj(token).zone.is(ZoneKind::Battlefield));
+    assert_eq!(g.state.obj(token).counters(CounterKind::PlusOne), 0, "haste was chosen");
+    let gains_riot = |e: &cantrip_state::ContinuousEffect| matches!(e.kind, EffectKind::AddAbility(a) if a.card == g.cards.id_of(&RIOT_GIVER));
+    assert_eq!(g.state.effects.iter().filter(|e| e.affected == token && gains_riot(e)).count(), 1, "the riot effect is carried once");
+    assert!(!g.state.effects.iter().any(|e| e.affected == copy && gains_riot(e)), "and is the copy's no more");
+    {
+        let c = crate::Cx { g: &mut g, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
+        let chars = c.chars(token);
+        assert!(chars.has(Keyword::Haste), "it gained haste by riot");
+        assert_eq!(chars.riot, 1, "it has the riot the copy gained");
+    }
+    assert_eq!(resolve_until(&mut g, spell, |_| None), 0, "the Bear gained nothing, and asks nothing");
+}
+
+/// What a resolved effect made of a permanent spell on the stack is the permanent's from the instant it is one (CR 400.7a):
+/// the event of its entering is seen with it (CR 603.6a). A Bear spell made an artifact on the stack enters an artifact
+/// creature, and another permanent's "Whenever an artifact enters, you gain 1 life" triggers for it.
+#[test]
+fn another_permanents_enters_trigger_sees_what_the_spell_became_on_the_stack() {
+    let mut g = game();
+    put(&mut g, &ARTIFACT_WATCHER, YOU, Zone::BATTLEFIELD);
+    let bear = put(&mut g, &BEAR, YOU, Zone::hand(YOU));
+    let artificer = put(&mut g, &ARTIFICER, YOU, Zone::hand(YOU));
+    let spell = cast_free(&mut g, bear, None);
+    cast_free(&mut g, artificer, Some(spell));
+    let life = g.state.player(YOU).life;
+    assert_eq!(resolve_until(&mut g, spell, |_| None), 0);
+    // Passed until the trigger, if any, has resolved.
+    for _ in 0..20 {
+        g.run();
+        let r = g.pending().cloned().expect("a question");
+        if g.state.stack.is_empty() && g.state.triggers.is_empty() && r.player == YOU {
+            break;
+        }
+        g.answer(r.id, r.player, Answer::Pass).expect("a legal answer");
+    }
+    let new = g.state.obj(spell).became.expect("the Bear entered");
+    let c = crate::Cx { g: &mut g, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
+    assert!(c.chars(new).is(CardType::Artifact), "an artifact creature");
+    assert_eq!(c.s().player(YOU).life, life + 1, "the watcher saw an artifact enter");
+}
+
+/// Only the permanent a spell becomes as it resolves keeps what resolved effects did to the spell (CR 400.7a, 608.3): a spell
+/// another effect puts onto the battlefield from the stack is a new object with none of it (CR 400.7; Desertion's ruling,
+/// "it was put onto the battlefield by the effect of Desertion instead"). Your Bear spell gains riot and becomes an artifact
+/// on the stack; their Taker puts it onto the battlefield under their control: it enters a plain Bear, asking no riot
+/// choice, with no riot and no artifact type, and your "Whenever an artifact enters" does not trigger.
+#[test]
+fn a_spell_an_effect_puts_onto_the_battlefield_keeps_nothing_resolved_effects_did_to_it() {
+    let mut g = game();
+    put(&mut g, &ARTIFACT_WATCHER, YOU, Zone::BATTLEFIELD);
+    let bear = put(&mut g, &BEAR, YOU, Zone::hand(YOU));
+    let giver = put(&mut g, &RIOT_GIVER, YOU, Zone::hand(YOU));
+    let artificer = put(&mut g, &ARTIFICER, YOU, Zone::hand(YOU));
+    let taker = put(&mut g, &TAKER, THEM, Zone::hand(THEM));
+    let spell = cast_free(&mut g, bear, None);
+    cast_free(&mut g, giver, Some(spell));
+    cast_free(&mut g, artificer, Some(spell));
+    // Passed until the Giver and the Artificer have resolved and they have priority over the Bear.
+    for _ in 0..20 {
+        g.run();
+        let r = g.pending().cloned().expect("a question");
+        if g.state.stack.len() == 1 && r.player == THEM && matches!(r.kind, RequestKind::Priority { .. }) {
+            break;
+        }
+        g.answer(r.id, r.player, Answer::Pass).expect("a legal answer");
+    }
+    assert_eq!(g.state.stack.len(), 1, "the Bear alone is left on the stack");
+    cast_free(&mut g, taker, Some(spell));
+    let life = g.state.player(YOU).life;
+    for _ in 0..20 {
+        g.run();
+        let r = g.pending().cloned().expect("a question");
+        if g.state.stack.is_empty() && g.state.triggers.is_empty() && r.player == YOU {
+            break;
+        }
+        let RequestKind::Priority { .. } = r.kind else { panic!("unexpected question {:?}", r.kind) };
+        g.answer(r.id, r.player, Answer::Pass).expect("a legal answer");
+    }
+    let new = g.state.obj(spell).became.expect("the Bear was put onto the battlefield");
+    assert!(g.state.obj(new).zone.is(ZoneKind::Battlefield));
+    assert_eq!(g.state.obj(new).controller, THEM);
+    assert_eq!(g.state.obj(new).counters(CounterKind::PlusOne), 0);
+    assert!(!g.state.effects.iter().any(|e| e.affected == new), "no effect of the spell's is on it");
+    let c = crate::Cx { g: &mut g, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
+    let chars = c.chars(new);
+    assert!(!chars.is(CardType::Artifact) && chars.riot == 0 && !chars.has(Keyword::Haste), "judged and arrived as its card");
+    assert_eq!(c.s().player(YOU).life, life, "no artifact entered");
 }
 
 /// "As this creature enters, an opponent of your choice gains control of it" written as `CardDef::enters`: a replacement that

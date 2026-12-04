@@ -135,6 +135,7 @@ public sealed class Decisions
             PriorityPromptMessage priority => Priority(client, priority),
             PayCostsPromptMessage pay => Pay(client, pay),
             UnlessPaysPromptMessage unless => Unless(client, unless),
+            ActivateManaAbilityPromptMessage activate => ActivateMana(activate),
             DeclareAttackersPromptMessage attackers => Attack(client, attackers),
             DeclareBlockersPromptMessage blockers => Block(client, blockers),
             AssignCombatDamagePromptMessage damage => Damage(client, damage),
@@ -197,7 +198,7 @@ public sealed class Decisions
         }
 
         List<ActionOptionMessage> offered =
-            [.. prompt.Options.Where(option => Takeable(option) && !_abandoned.Contains(option.Source))];
+            [.. prompt.Options.Where(option => Takeable(option) && !_abandoned.Contains(option.Source) && !TakenBack.Refused(client, option))];
 
         if (offered.Count == 0)
         {
@@ -239,6 +240,7 @@ public sealed class Decisions
 
         ActionOptionMessage option = offered[pick];
         _tappedAfterMana = AutoPlay.ReturnsTappedAfterMana(option);
+        TakenBack.Taking(client, option);
 
         // The X this spell will be cast for, chosen here where the server has said how large it could be, and paid up
         // to over the prompts that follow.
@@ -268,7 +270,9 @@ public sealed class Decisions
     /// had not been asked for would spend the turn on nothing — mana is made while paying a cost, where every prompt
     /// that needs it offers the same abilities. And an action the server says cannot be paid for is not offered,
     /// because announcing it, failing to pay and giving it up (CR 733.1) puts the seat back exactly where it was with
-    /// the same action on the menu — a loop a model would pay for once per lap.
+    /// the same action on the menu — a loop a model would pay for once per lap. The server offers only what it cannot
+    /// rule out paying for, which is no guarantee that it can be paid: one taken back all the same is left off the menu
+    /// until something is told (<see cref="TakenBack"/>).
     /// </para>
     /// </summary>
     private static bool Takeable(ActionOptionMessage option) => option.Kind switch
@@ -596,6 +600,22 @@ public sealed class Decisions
     }
 
     /// <summary>
+    /// A mana ability a resolving effect has this seat activate (CR 117.2e): it must be activated, and the mana goes where
+    /// the effect sends it (Drain Power's, to its caster), so not worth a model's question. The one that costs this seat
+    /// least - no life, no damage - and makes the least mana.
+    /// </summary>
+    private static AnswerPayload ActivateMana(ActivateManaAbilityPromptMessage prompt)
+    {
+        ActionOptionMessage? cheapest = prompt.Options
+            .OrderBy(option => option.LifeCost + option.DamageToController)
+            .ThenBy(option => option.Produces.Count + option.ProducesOfAnyOneColor)
+            .FirstOrDefault();
+        return cheapest is null
+            ? prompt.Default()
+            : new ActivateManaAbilityPromptMessage { Player = prompt.Player, Source = prompt.Source, Options = [cheapest] }.Default();
+    }
+
+    /// <summary>
     /// Whether to pay an optional cost that stops something happening (CR 118.12), such as Mana Leak's {3}.
     /// <para>
     /// Decided once per spell asking, not once per prompt: paying takes several answers, and a question asked again
@@ -626,6 +646,20 @@ public sealed class Decisions
                     Heading = $"{source}: {question}{(detail.Length > 0 ? $" ({detail}.)" : string.Empty)}{no} "
                         + $"X is the number of {prompt.XCounter} counters you remove from {source}, which has {most}. How many do you remove?",
                     Choices = ["Don't pay.", .. Enumerable.Range(0, most + 1).Select(x => $"Remove X = {x}.")],
+                });
+                _paying = picked > 0;
+                _xWanted = Math.Max(0, picked - 1);
+            }
+            else if (prompt.ChoosingX && prompt.XCollectsEvidence)
+            {
+                // "You may collect evidence X" (CR 701.59a): X is the total mana value of the cards exiled from your graveyard,
+                // up to what its cards other than the source add up to - not mana.
+                int most = client.Zone(ZoneKindView.Graveyard, client.Seat).Where(card => card.Handle != prompt.Source).Sum(card => Math.Max(0, card.ManaValue));
+                int picked = One(new Question
+                {
+                    Heading = $"{source}: {question}{(detail.Length > 0 ? $" ({detail}.)" : string.Empty)}{no} "
+                        + $"X is yours to choose: collecting evidence X exiles cards with total mana value X or more from your graveyard, whose cards add up to {most}. How much X do you collect?",
+                    Choices = ["Don't collect evidence.", .. Enumerable.Range(0, most + 1).Select(x => $"Collect evidence X = {x}.")],
                 });
                 _paying = picked > 0;
                 _xWanted = Math.Max(0, picked - 1);
@@ -1129,12 +1163,23 @@ public sealed class Decisions
                 + string.Join(", ", prompt.Candidates.Select((target, i) => $"{GameText.Aimed(client, target)} {prompt.ManaValues.ElementAtOrDefault(i)}")) + "."
             : string.Empty;
 
-        List<TargetMessage> chosen = Aim(
-            client,
-            prompt.Candidates,
-            prompt.Count,
-            least: prompt.Optional ? 0 : prompt.Minimum > 0 ? prompt.Minimum : prompt.Count,
-            what: $"{GameText.Named(client, prompt.Ability)} {what}" + (prompt.Text.Length > 0 ? $": {Slot(client, prompt)}." : ".") + total);
+        // New targets for a spell or an ability on the stack (CR 115.7d): the one asked about, by its own tag - an ability apart
+        // from another of its source's beside it, and from a source that has left (CR 113.7a) - and choosing nothing keeps the
+        // target it has. For a copy being made (CR 707.10c) the slot's own words say the targets are the copy's.
+        List<TargetMessage> chosen = prompt.KeepOriginal
+            ? Aim(
+                client,
+                prompt.Candidates,
+                prompt.Count,
+                least: 0,
+                what: $"New targets for {GameText.Named(client, prompt.Ability)}: {Slot(client, prompt)}",
+                none: "Keep its current target.")
+            : Aim(
+                client,
+                prompt.Candidates,
+                prompt.Count,
+                least: prompt.Optional ? 0 : prompt.Minimum > 0 ? prompt.Minimum : prompt.Count,
+                what: $"{GameText.Named(client, prompt.Ability)} {what}" + (prompt.Text.Length > 0 ? $": {Slot(client, prompt)}." : ".") + total);
 
         if (prompt.MaximumTotalManaValue is { } most)
         {
@@ -1313,10 +1358,23 @@ public sealed class Decisions
 
         List<int> left = [.. prompt.Eligible];
         List<int> chosen = [];
+        // Pawprints (CR 700.2i): what the modes chosen so far leave of the most, and only the modes that still fit it.
+        int budget = prompt.Most;
 
         for (int slot = 0; slot < prompt.Most && left.Count > 0; slot++)
         {
-            List<string> choices = [.. left.Select(mode => prompt.Modes[mode])];
+            if (prompt.Pawprints.Count > 0)
+            {
+                left.RemoveAll(mode => prompt.Weight(mode) > budget);
+                if (left.Count == 0)
+                {
+                    break;
+                }
+            }
+
+            List<string> choices = [.. left.Select(mode => prompt.Pawprints.Count > 0 && !prompt.Modes[mode].StartsWith("{P}", StringComparison.Ordinal)
+                ? $"{string.Concat(Enumerable.Repeat("{P}", prompt.Weight(mode)))} {prompt.Modes[mode]}"
+                : prompt.Modes[mode])];
             bool mayStop = slot >= prompt.Count;
 
             if (mayStop)
@@ -1343,6 +1401,7 @@ public sealed class Decisions
             }
 
             chosen.Add(left[pick]);
+            budget -= prompt.Weight(left[pick]);
 
             if (!prompt.MayRepeat)
             {
@@ -1679,8 +1738,12 @@ public sealed class Decisions
 
         int pick = One(new Question
         {
+            // A verb the rules word is what the player chosen does ("chooses its targets", CR 601.7a; "makes the choice", CR 800.4g);
+            // a card's names an action ("Draw").
             Heading = $"{GameText.Named(client, prompt.Source)}: choose a player"
-                + (prompt.Verb.Length > 0
+                + (prompt.Verb.Length > 0 && char.IsLower(prompt.Verb[0])
+                    ? $", who {prompt.Verb}"
+                    : prompt.Verb.Length > 0
                     ? $" to {prompt.Verb.ToLowerInvariant()}"
                         + (prompt.Amount > 0 ? " " + prompt.Amount.ToString(CultureInfo.InvariantCulture) : string.Empty)
                     : string.Empty)
@@ -2027,7 +2090,8 @@ public sealed class Decisions
     /// <para>
     /// One question per target rather than one over every combination, and declining is offered only once as many as
     /// are required have been chosen — so "up to one target" (CR 601.2c) can be aimed at nothing and "two target
-    /// creatures" cannot.
+    /// creatures" cannot. <paramref name="none"/> is what choosing nothing does, where it is not aiming at nothing: keeping the
+    /// current target, when new targets are chosen (CR 115.7d).
     /// </para>
     /// </summary>
     private List<TargetMessage> Aim(
@@ -2035,7 +2099,8 @@ public sealed class Decisions
         IReadOnlyList<TargetMessage> candidates,
         int count,
         int least,
-        string what)
+        string what,
+        string none = "Aim it at nothing.")
     {
         List<TargetMessage> chosen = [];
 
@@ -2053,7 +2118,7 @@ public sealed class Decisions
 
             if (mayStop)
             {
-                choices.Add(chosen.Count == 0 ? "Aim it at nothing." : "That is enough targets.");
+                choices.Add(chosen.Count == 0 ? none : "That is enough targets.");
             }
 
             int pick = One(new Question

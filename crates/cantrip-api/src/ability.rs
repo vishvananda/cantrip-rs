@@ -17,7 +17,7 @@ use cantrip_state::*;
 use crate::card::*;
 use crate::event::EventMask;
 use crate::game::{Game, Suspend};
-use crate::replace::{GrantedApplies, GrantedApply, GrantedDamage, GrantedReplacementDef, GrantedThen, ReplacementApplies, ReplacementApply, ReplacementDamage, ReplacementDef, ReplacementKind, ReplacementThen};
+use crate::replace::{GrantedApplies, GrantedApply, GrantedDamage, GrantedReplacementDef, GrantedThen, ReplacementApplies, ReplacementApply, ReplacementDamage, ReplacementDef, ReplacementKind, ReplacementPlus, ReplacementThen};
 
 /// The tap symbol, {T} (CR 107.5).
 pub const TAP: Cost = Cost { tap: true, ..Cost::NONE };
@@ -56,6 +56,12 @@ pub const fn sacrifice(n: u32, filter: ObjectFilter) -> Cost {
     Cost::sacrifice(n, filter)
 }
 
+/// "Sacrifice N [permanents] with different names" and the like (CR 701.21, 601.2h): the group chosen must pass `rule`, a part of a
+/// selection (`select::DIFFERENT_NAMES`), as well as each pass the filter.
+pub const fn sacrifice_together(n: u32, filter: ObjectFilter, rule: &'static Part) -> Cost {
+    Cost::sacrifice_together(n, filter, rule)
+}
+
 /// "Return N [permanents] you control to their owner's hand".
 pub const fn return_to_hand(n: u32, filter: ObjectFilter) -> Cost {
     Cost::return_to_hand(n, filter)
@@ -84,6 +90,12 @@ pub const fn tap_untapped(n: u32, filter: ObjectFilter) -> Cost {
 /// permanents that pass the filter tapped (`VariableCost::TapX`). The ability's effect reads X as `StackItem::x`.
 pub const fn tap_x_untapped(filter: ObjectFilter) -> Cost {
     Cost { variable: Some(VariableCost::TapX(filter)), ..Cost::NONE }
+}
+
+/// An activated ability's cost taking objects whose measure is X (`VariableCost::Measured`): X announced as the ability is
+/// activated (CR 107.3a), and the ability's X (`StackItem::x`) for its effect and targets to read.
+pub const fn measured(take: CostTake, measure: CostMeasure, filter: ObjectFilter) -> Cost {
+    Cost { variable: Some(VariableCost::Measured(MeasuredCost { take, filter, measure })), ..Cost::NONE }
 }
 
 /// "Discard N cards" (CR 701.9): any cards of the hand.
@@ -282,7 +294,7 @@ pub const fn ability(cost: Cost, effect: Effect, text: &'static str) -> AbilityD
 
 /// A mana ability (CR 605.1a): pay `cost`, and what `adds` says is added at once, never on the stack (CR 605.3).
 pub const fn mana_ability(cost: Cost, adds: Adds, text: &'static str) -> AbilityDef {
-    assert!(!matches!(cost.variable, Some(VariableCost::TapX(_))), "a mana ability's tap X cost is not supported yet");
+    assert!(!matches!(cost.variable, Some(VariableCost::TapX(_) | VariableCost::Measured(_))), "a mana ability's tap X or measured cost is not supported yet");
     if matches!(adds.capability, Some(ManaCapability::FiniteBundles(..))) {
         assert!(adds.effect.is_none() && adds.any == 0 && !adds.any_color, "bundle choices cannot combine with a separate mana effect or color choice");
     }
@@ -457,6 +469,9 @@ pub enum ManaCapability {
     /// Exactly the source's current nonnegative power mana, independently in these colors.
     /// Power is read through layers at resolution (Vivi Ornitier, CR 208.2, 608.2h).
     CurrentPowerCombination(ColorSet),
+    /// Exactly the source's current nonnegative power mana, all of the one color the activation names (CR 106.5): "Add X
+    /// mana of any one color, where X is this creature's power." Power is read through layers as it resolves (CR 208.2).
+    CurrentPowerOneColor,
     /// A finite choice of complete mana bundles, chosen during resolution.
     FiniteBundles(&'static [ManaPool], u8),
 }
@@ -509,8 +524,9 @@ impl Adds {
         Adds { any_color: true, ..self }
     }
 
-    /// For whoever asks before it is activated, it may add `n` mana of any color, chosen by its own effect: Orcish
-    /// Lumberjack's "three mana in any combination of {R} and/or {G}".
+    /// For whoever asks before it is activated, it may add `n` mana in any combination of colors, chosen by its own
+    /// effect: Orcish Lumberjack's "three mana in any combination of {R} and/or {G}" ({R}{G}{G} as well as {R}{R}{R}).
+    /// "N mana of any one color" is `add_any_color`.
     pub const fn yields_any(self, n: u8) -> Adds {
         Adds { any: n, ..self }
     }
@@ -605,7 +621,7 @@ pub fn add_listed(g: &mut dyn Game, controller: PlayerId, def: &ActivatedDef, ch
 const fn activated(a: AbilityDef, method: &str) -> ActivatedDef {
     match a {
         AbilityDef::Activated(d) => d,
-        AbilityDef::Triggered(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => panic!("{}", method),
+        AbilityDef::Triggered(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => panic!("{}", method),
     }
 }
 
@@ -625,7 +641,7 @@ impl AbilityDef {
         match self {
             AbilityDef::Activated(d) => AbilityDef::Activated(ActivatedDef { targets, ..d }),
             AbilityDef::Triggered(t) => AbilityDef::Triggered(TriggeredDef { targets, ..t }),
-            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => panic!("a static ability has no targets"),
+            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => panic!("a static ability has no targets"),
         }
     }
 
@@ -636,7 +652,7 @@ impl AbilityDef {
         match self {
             AbilityDef::Activated(d) => AbilityDef::Activated(ActivatedDef { produces_mana: true, ..d }),
             AbilityDef::Triggered(t) => AbilityDef::Triggered(TriggeredDef { produces_mana: true, ..t }),
-            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => panic!("only an activated or triggered ability produces mana"),
+            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => panic!("only an activated or triggered ability produces mana"),
         }
     }
 
@@ -714,7 +730,7 @@ impl AbilityDef {
         match self {
             AbilityDef::Activated(d) => AbilityDef::Activated(ActivatedDef { condition: Some(condition), ..d }),
             AbilityDef::Triggered(t) => AbilityDef::Triggered(TriggeredDef { condition: Some(condition), ..t }),
-            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => panic!("a static ability has no condition"),
+            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => panic!("a static ability has no condition"),
         }
     }
 
@@ -732,16 +748,17 @@ impl AbilityDef {
     pub const fn only_if(self, only_if: Condition) -> AbilityDef {
         match self {
             AbilityDef::Triggered(t) => AbilityDef::Triggered(TriggeredDef { only_if: Some(only_if), ..t }),
-            AbilityDef::Activated(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => panic!("only a triggered ability triggers only if"),
+            AbilityDef::Activated(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => panic!("only a triggered ability triggers only if"),
         }
     }
 
-    /// "{3}, {T}, Sacrifice an artifact or discard a nonland card" (CR 601.2b, 602.2b): the ways of paying the part of its cost
-    /// that names a choice (`ActivatedDef::cost_choice`), beside the `cost` already given.
+    /// "{3}, {T}, Sacrifice an artifact or discard a nonland card", "Pay {3} or discard a card" (CR 601.2b, 602.2b): the ways
+    /// of paying the part of its cost that names a choice (`ActivatedDef::cost_choice`), beside the `cost` already given. A
+    /// way may be mana (`cost("{3}")`).
     pub const fn pay_one_of(self, ways: &'static [ExtraCost]) -> AbilityDef {
         match self {
             AbilityDef::Activated(d) => AbilityDef::Activated(ActivatedDef { cost_choice: ways, ..d }),
-            AbilityDef::Triggered(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => panic!("only an activated ability has a cost"),
+            AbilityDef::Triggered(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => panic!("only an activated ability has a cost"),
         }
     }
 
@@ -751,7 +768,7 @@ impl AbilityDef {
             AbilityDef::Activated(_) if modal.max == ModalDef::COUNTED => panic!("an activated ability has no count for \"that many\" modes"),
             AbilityDef::Activated(d) => AbilityDef::Activated(ActivatedDef { modal: Some(modal), ..d }),
             AbilityDef::Triggered(t) => AbilityDef::Triggered(TriggeredDef { modal: Some(modal), ..t }),
-            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => panic!("a static ability has no modes"),
+            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => panic!("a static ability has no modes"),
         }
     }
 
@@ -837,7 +854,7 @@ impl AbilityDef {
 const fn triggered_def(a: AbilityDef, method: &str) -> TriggeredDef {
     match a {
         AbilityDef::Triggered(t) => t,
-        AbilityDef::Activated(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => panic!("{}", method),
+        AbilityDef::Activated(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => panic!("{}", method),
     }
 }
 
@@ -861,7 +878,9 @@ impl AbilityDef {
         AbilityDef::Triggered(TriggeredDef { batch_by_data: true, ..triggered_def(self, "only a triggered ability triggers per batch") })
     }
 
-    /// A triggered mana ability (CR 605.1b), with what it adds to the player who tapped the permanent (`TriggeredMana`).
+    /// A triggered mana ability (CR 605.1b), with what it adds to the player who tapped the permanent (`TriggeredMana`). Its event
+    /// is one a mana ability's activation or resolution causes - a tap, or a sacrifice paying its cost; where the event arises from
+    /// anything else it is an ordinary triggered ability.
     pub const fn mana_ability(self, adds: TriggeredMana) -> AbilityDef {
         AbilityDef::Triggered(TriggeredDef {
             mana_ability: true,
@@ -925,7 +944,7 @@ impl AbilityDef {
             AbilityDef::Activated(d) => AbilityDef::Activated(ActivatedDef { divide: Some(divide), ..d }),
             AbilityDef::Triggered(t) => AbilityDef::Triggered(TriggeredDef { divide: Some(divide), ..t }),
             AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_)
-            | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => panic!("a static ability has no targets to divide among"),
+            | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => panic!("a static ability has no targets to divide among"),
         }
     }
 
@@ -943,11 +962,6 @@ impl AbilityDef {
     pub const fn flanking(self) -> AbilityDef {
         AbilityDef::Triggered(TriggeredDef { flanking: true, ..triggered_def(self, "only a triggered ability is a flanking ability") })
     }
-
-    /// Its trigger event is a sacrifice (CR 701.21a), not the zone change it causes: "whenever you sacrifice a land".
-    pub const fn on_sacrifice(self) -> AbilityDef {
-        AbilityDef::Triggered(TriggeredDef { on_sacrifice: true, ..triggered_def(self, "only a triggered ability triggers on a sacrifice") })
-    }
 }
 
 // --- Spells, targets, modes ---------------------------------------------------------------------------------------
@@ -959,17 +973,17 @@ pub const fn spell(targets: &'static [TargetSpec], effect: Effect) -> Option<Spe
 
 /// One target that passes the filter (CR 115.1).
 pub const fn target(filter: TargetFilter) -> TargetSpec {
-    TargetSpec { min: 1, max: 1, filter, label: "", if_kicked: None, if_promised: None, together: None, opponent_chooses: false }
+    TargetSpec { min: 1, max: 1, filter, label: "", if_paid: None, if_promised: None, together: None, opponent_chooses: false }
 }
 
 /// "Up to one target" (CR 115.1d).
 pub const fn up_to_one(filter: TargetFilter) -> TargetSpec {
-    TargetSpec { min: 0, max: 1, filter, label: "", if_kicked: None, if_promised: None, together: None, opponent_chooses: false }
+    TargetSpec { min: 0, max: 1, filter, label: "", if_paid: None, if_promised: None, together: None, opponent_chooses: false }
 }
 
 /// "Up to N targets" (CR 115.1d).
 pub const fn up_to(n: u32, filter: TargetFilter) -> TargetSpec {
-    TargetSpec { min: 0, max: n, filter, label: "", if_kicked: None, if_promised: None, together: None, opponent_chooses: false }
+    TargetSpec { min: 0, max: n, filter, label: "", if_paid: None, if_promised: None, together: None, opponent_chooses: false }
 }
 
 impl TargetSpec {
@@ -988,10 +1002,12 @@ impl TargetSpec {
         TargetSpec { min: TargetSpec::COUNTED, max: TargetSpec::COUNTED, ..self }
     }
 
-    /// "If this spell was kicked, instead choose between `min` and `max` of these targets" (CR 702.33a, 601.2c): The
-    /// Eagles Are Coming!'s and Divine Resilience's "instead choose any number of target creatures" is `if_kicked(0, n)`.
-    pub const fn if_kicked(self, min: u32, max: u32) -> TargetSpec {
-        TargetSpec { if_kicked: Some((min, max)), ..self }
+    /// "If this spell was kicked (or bargained), instead choose between `min` and `max` of these targets" (CR 702.33a,
+    /// 702.166a, 601.2c): the slot as the spell's optional additional cost, announced before its targets (CR 601.2b), makes
+    /// it. The Eagles Are Coming!'s and Divine Resilience's "instead choose any number of target creatures" is
+    /// `if_paid(0, n)`; Brave the Wilds's "if this spell was bargained, target land you control" is `between(0, 0).if_paid(1, 1)`.
+    pub const fn if_paid(self, min: u32, max: u32) -> TargetSpec {
+        TargetSpec { if_paid: Some((min, max)), ..self }
     }
 
     /// "If the gift was promised, instead choose between `min` and `max` of these targets" (CR 702.174a, 601.2c): Dewdrop
@@ -1019,7 +1035,7 @@ impl TargetSpec {
 
 /// One mode of a modal spell or ability (CR 700.2).
 pub const fn mode(effect: Effect, text: &'static str) -> ModeDef {
-    ModeDef { text, targets: &[], effect, cost: ManaCost::ZERO }
+    ModeDef { text, targets: &[], effect, cost: ManaCost::ZERO, pawprints: 0 }
 }
 
 impl ModeDef {
@@ -1032,11 +1048,16 @@ impl ModeDef {
     pub const fn cost(self, cost: ManaCost) -> ModeDef {
         ModeDef { cost, ..self }
     }
+
+    /// Listed with `n` pawprint symbols ({P}) rather than a bullet point (CR 107.18, 700.2i).
+    pub const fn pawprints(self, n: u8) -> ModeDef {
+        ModeDef { pawprints: n, ..self }
+    }
 }
 
 /// "Choose one —" (CR 700.2): the modes, in printed order.
 pub const fn modes(modes: &'static [ModeDef]) -> ModalDef {
-    ModalDef { modes, min: 1, max: 1, escalate: None, repeat: false, allowed: None, when_paid: None, up_to_if: None, shared: None }
+    ModalDef { modes, min: 1, max: 1, escalate: None, repeat: false, allowed: None, when_paid: None, up_to_if: None, shared: None, pawprints: 0 }
 }
 
 impl ModalDef {
@@ -1075,6 +1096,13 @@ impl ModalDef {
     /// "You may choose the same mode more than once" (CR 700.2d).
     pub const fn repeat(self) -> ModalDef {
         ModalDef { repeat: true, ..self }
+    }
+
+    /// "Choose up to `budget` {P} worth of modes. You may choose the same mode more than once." (CR 700.2i, 700.2d): any
+    /// number of modes, the same one again too, whose pawprints (`ModeDef::pawprints`) come to `budget` at most. None at
+    /// all is a choice (CR 700.2i: "any number of modes"); a mode can't be chosen more often than `budget`.
+    pub const fn pawprints(self, budget: u8) -> ModalDef {
+        ModalDef { pawprints: budget, min: 0, max: budget, repeat: true, ..self }
     }
 
     /// Whether a mode may be chosen now, beyond its targets.
@@ -1188,6 +1216,25 @@ pub const fn granted_play_rule(rule: PlayRule, text: &'static str) -> AbilityDef
     AbilityDef::PlayRule(PlayRuleDef { rule, text })
 }
 
+/// A rule that makes triggered abilities trigger an additional time (CR 603.2d) as an ability an object is given, to be given by a
+/// static ability from the card's `delayed` list (`AbilityDef::TriggersAgain`, `statics::has_delayed_ability`): while the object has it
+/// on the battlefield, the rule is asked as a printed `CardDef::additional_triggers` entry is, with the object as the source and
+/// its controller as "you". The Masamune's "Equipped creature has 'If a creature dying causes a triggered ability of this creature
+/// or an emblem you own to trigger, that ability triggers an additional time'" gives it.
+pub const fn granted_additional_trigger(rule: AdditionalTrigger, text: &'static str) -> AbilityDef {
+    AbilityDef::TriggersAgain(TriggersAgainDef { rule, text })
+}
+
+/// A way of casting cards (CR 601.3, 604.1) as an ability an object is given (CR 613.1f, layer 6), to be given from the card's
+/// `delayed` list (`AbilityDef::GrantedWay`) by a static ability (`statics::has_delayed_ability`) or with
+/// `EffectKind::AddAbility`: while a permanent has it, the way is given as one a card prints in `granted_ways` is, named by its
+/// `AbilityRef::delayed`. A later "loses all abilities" takes it, and one older leaves it (CR 613.7). Exploration Broodship's
+/// 8+ striation (CR 721.2b): "Once during each of your turns, you may cast a permanent spell from your graveyard by sacrificing
+/// a land in addition to paying its other costs."
+pub const fn granted_way(way: GrantedWay) -> AbilityDef {
+    AbilityDef::GrantedWay(way)
+}
+
 /// A regeneration prohibition granted as a static ability (CR 613.1f,
 /// 701.19c), as Bone Shaman grants. The holder is the rule's source; later
 /// ability loss removes it, and later grants are independent new abilities.
@@ -1256,6 +1303,12 @@ pub const fn replacement(kind: ReplacementKind, applies: ReplacementApplies, app
     ReplacementDef { hint, kind, applies, apply, ..ReplacementDef::BLANK }
 }
 
+/// A replacement effect of a static ability that adds tokens to a token creation it `applies` to and leaves the tokens asked
+/// for as they are (CR 614.1a): "those tokens plus a Clue token are created instead" (`ReplacementDef::plus`).
+pub const fn plus_tokens(applies: ReplacementApplies, plus: ReplacementPlus, hint: &'static str) -> ReplacementDef {
+    ReplacementDef { hint, kind: ReplacementKind::TokenCreation, applies, plus: Some(plus), ..ReplacementDef::BLANK }
+}
+
 /// One mana replacement choosing among source-dependent output types while retaining the amount.
 /// The callback returns no types if the replacement doesn't apply and cannot inspect the amount, so
 /// mana capability analysis can use the same rule without missing an amount-dependent condition.
@@ -1280,6 +1333,26 @@ impl ReplacementDef {
     /// What the effect does to the game as it applies, besides reshaping the event.
     pub const fn then(self, then: ReplacementThen) -> ReplacementDef {
         ReplacementDef { then: Some(then), ..self }
+    }
+
+    /// "... draw `count` cards instead" (CR 121.6, 614.1a): the effect's controller draws them in place of the draw it
+    /// replaces (`ReplacementDef::draws`).
+    pub const fn draws(self, count: u32) -> ReplacementDef {
+        assert!(matches!(self.kind, ReplacementKind::Draw), "only a draw replacement draws cards instead");
+        ReplacementDef { draws: count, ..self }
+    }
+
+    /// "... proliferate `times` times instead" (CR 701.34a, 614.1a): the effect's controller proliferates that many times in
+    /// place of the proliferate it replaces (`ReplacementDef::proliferates`).
+    pub const fn proliferates(self, times: u32) -> ReplacementDef {
+        assert!(matches!(self.kind, ReplacementKind::Proliferate), "only a proliferate replacement proliferates instead");
+        ReplacementDef { proliferates: times, ..self }
+    }
+
+    /// "... you win the game instead" (CR 104.2b, 614.1a): the effect's controller wins the game in place of the event it
+    /// replaces, if they can (`ReplacementDef::wins`).
+    pub const fn wins(self) -> ReplacementDef {
+        ReplacementDef { wins: true, ..self }
     }
 
     /// What the modified event does once the event itself has happened (CR 614.6): "instead puts that land onto the
@@ -1309,10 +1382,16 @@ impl ReplacementDef {
 
 /// A replacement effect a resolving spell or ability makes for a while (CR 611.2), about the object it was made for.
 pub const fn granted_replacement(kind: ReplacementKind, applies: GrantedApplies, apply: GrantedApply, hint: &'static str) -> GrantedReplacementDef {
-    GrantedReplacementDef { hint, kind, applies, apply, then: None, damage: None, optional: None, once: false, text: "" }
+    GrantedReplacementDef { hint, show_captured_value: false, kind, applies, apply, then: None, damage: None, optional: None, once: false, becomes: false, text: "" }
 }
 
 impl GrantedReplacementDef {
+    /// Shows the number each of its effects fixed as it was made (`EffectKind::Replacement`'s `value`) beside its hint when a
+    /// player orders several (CR 616.1), so two effects of one source are told apart. Only for a number every player knows.
+    pub const fn show_captured_value(self) -> GrantedReplacementDef {
+        GrantedReplacementDef { show_captured_value: true, ..self }
+    }
+
     /// The effect controller chooses whether to apply it (CR 614.1a).
     pub const fn optional(self, question: &'static Question) -> GrantedReplacementDef {
         GrantedReplacementDef { optional: Some(question), ..self }
@@ -1334,6 +1413,12 @@ impl GrantedReplacementDef {
         GrantedReplacementDef { once: true, ..self }
     }
 
+    /// "The creature that spell becomes as it resolves" (CR 608.3, 400.7): an effect made about a permanent spell goes on
+    /// applying to the permanent it becomes (`GrantedReplacementDef::becomes`).
+    pub const fn of_the_permanent_it_becomes(self) -> GrantedReplacementDef {
+        GrantedReplacementDef { becomes: true, ..self }
+    }
+
     /// The effect's words as its card's Oracle text prints them (`GrantedReplacementDef::text`): "If a creature dealt damage
     /// this way would die this turn, exile it instead."
     pub const fn text(self, text: &'static str) -> GrantedReplacementDef {
@@ -1353,7 +1438,7 @@ impl crate::GrantedPreventionDef {
 
 /// An alternative way to cast the card (CR 118.9): for `cost`, from the zone `from`.
 pub const fn way(cost: Cost, from: ZoneKind, text: &'static str) -> WayDef {
-    WayDef { text, cost, from, only_from: false, exile_after: false, condition: None, instant_speed: false, enters_attacking: false, kind: WayKind::Other, turn_up: Cost::NONE }
+    WayDef { text, cost, from, only_from: false, exile_after: false, condition: None, instant_speed: false, enters_attacking: false, kind: WayKind::Other, turn_up: Cost::NONE, turn_up_change: None }
 }
 
 /// What casting a card face down costs by morph, megamorph or disguise: {3} rather than its mana cost (CR 702.37a, 702.168a).
@@ -1394,6 +1479,13 @@ impl WayDef {
         WayDef { instant_speed: true, ..self }
     }
 
+    /// Its turn-up cost (`turn_up`) is changed by the card's own text, as "This cost is reduced by {1} for each instant and
+    /// sorcery card in your graveyard" (Fugitive Codebreaker's disguise, CR 702.168a, 118.7): `change` is asked as the
+    /// permanent is turned face up, and of nothing else.
+    pub const fn turn_up_change(self, change: CostChange) -> WayDef {
+        WayDef { turn_up_change: Some(change), ..self }
+    }
+
     /// A permanent spell cast this way enters tapped and attacking what the creature its cost returned to its owner's hand
     /// was attacking (sneak, CR 702.190b).
     pub const fn enters_attacking(self) -> WayDef {
@@ -1421,13 +1513,16 @@ pub const fn multikicker_cost(cost: Cost) -> Option<Kicker> {
             && !cost.sacrifice_self
             && !cost.sacrifice_granter
             && !cost.exile_granter
+            && !cost.tap_granter
             && !cost.discard_self
             && !cost.exile_self
             && !cost.return_self
             && !cost.unattach_self
+            && !cost.reveal_secret_type
             && !cost.exert
             && !cost.discard_hand
             && cost.collect_evidence == 0
+            && !cost.collect_evidence_x
             && cost.exile_symbols.is_none()
             && cost.variable.is_none()
             && cost.loyalty.is_none()
@@ -1459,6 +1554,19 @@ mod tests {
         assert_eq!(mana("{2}{G}"), cost("{2}{G}").mana);
         let c = cost("{1}, {T}");
         assert!(c.tap && c.mana == generic(1));
+    }
+
+    /// Devotion's measure (CR 700.5): each symbol that is one of the colors once - hybrid of two of them, Phyrexian and {2/C}
+    /// included - numeric, colorless and other colors' symbols not.
+    #[test]
+    fn symbols_among_colors_count_each_symbol_once() {
+        let c = mana("{3}{W/B}{W}{B}{2/B}{B/P}{R/G}{C/W}{C}");
+        let white_and_black = ColorSet::of(Color::White).with(Color::Black);
+        assert_eq!(c.symbols_among(white_and_black), 6);
+        assert_eq!(c.symbols_of(Color::White), 3);
+        assert_eq!(c.symbols_of(Color::Black), 4);
+        assert_eq!(c.symbols_among(ColorSet::of(Color::Red).with(Color::Green)), 1);
+        assert_eq!(c.symbols_of(Color::Blue), 0);
     }
 
     #[test]

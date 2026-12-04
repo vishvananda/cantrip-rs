@@ -7,6 +7,7 @@
 //! recorder is built only with the `ai-record` feature (`cargo build -p cantrip-host --features ai-record`), so the
 //! shipping host compiles neither the AI player nor zstd; without it, `--ai-record` is refused.
 
+#[cfg(feature = "ai-record")]
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 #[cfg(feature = "ai-record")]
@@ -23,206 +24,36 @@ use cantrip_ai::record::{Dealt, Ending, Failures, record, table};
 #[cfg(feature = "ai-record")]
 use cantrip_ai::shard::{Header, ShardWriter, mode_name, parse_mode};
 #[cfg(feature = "ai-record")]
+use cantrip_ai::trace::{DealSpec, Trace};
+#[cfg(feature = "ai-record")]
 use cantrip_engine::Game;
 #[cfg(feature = "ai-record")]
 use cantrip_obs::InfoMode;
 
-use cantrip_host::protocol::{AnswerPayload, AttackMessage, BlockMessage, ViewHandle};
-use cantrip_host::session::{Deal, Rejection, Session};
-use cantrip_host::view::printed;
-use serde::Deserialize;
-use serde_json::{Value, json};
-
-#[derive(Deserialize)]
-#[serde(tag = "Cmd")]
-enum Request {
-    NewGame {
-        #[serde(rename = "Seats")]
-        seats: Vec<SeatSpec>,
-        #[serde(rename = "Seed")]
-        seed: u64,
-        #[serde(rename = "Shuffle", default = "yes")]
-        shuffle: bool,
-        #[serde(rename = "FirstPlayer", default)]
-        first_player: Option<i32>,
-        #[serde(rename = "Chooser", default)]
-        chooser: Option<i32>,
-        /// A Limited game's basic lands, which each sideboard holds any number of (`Setup::basic_lands_outside`).
-        #[serde(rename = "BasicLandsOutside", default)]
-        basic_lands_outside: Vec<String>,
-        /// The format's minimum deck size, which the server knows from the table's format (`Setup::minimum_deck_size`, CR
-        /// 100.2a-b): always said, never inferred. A scenario's is its own.
-        #[serde(rename = "MinimumDeckSize", default)]
-        minimum_deck_size: Option<u32>,
-        /// Explicit format rule switch; a 100-card deck alone does not make Commander.
-        #[serde(rename = "Commander", default)]
-        commander: bool,
-        /// A `.cantrip` scenario to play instead of a dealt game: its decks, order and dice are the scenario's, and the
-        /// seats named in `Driven` are answered by the table, every other by the script (docs/scenarios-in-the-browser.md).
-        #[serde(rename = "Scenario", default)]
-        scenario: Option<ScenarioSpec>,
-        /// Whether each step also projects the game for a viewer who is no player (`Public`), for an in-person table's
-        /// shared boards (docs/host-protocol.md, "The public view"). Off, nothing of it is worked out.
-        #[serde(rename = "Public", default)]
-        public: bool,
-    },
-    Start {
-        #[serde(rename = "GameId")]
-        game_id: u32,
-    },
-    Answer {
-        #[serde(rename = "GameId")]
-        game_id: u32,
-        #[serde(rename = "RequestId")]
-        request_id: u32,
-        #[serde(rename = "Seat")]
-        seat: i32,
-        #[serde(rename = "Answer")]
-        answer: AnswerPayload,
-    },
-    /// What the rule of an outstanding choice of cards says of a partial selection (docs/host-protocol.md, "Checking a
-    /// selection"): nothing advances.
-    Check {
-        #[serde(rename = "GameId")]
-        game_id: u32,
-        #[serde(rename = "RequestId")]
-        request_id: u32,
-        #[serde(rename = "Seat")]
-        seat: i32,
-        #[serde(rename = "Selected", default)]
-        selected: Vec<ViewHandle>,
-    },
-    /// What the rules make of a declaration of blockers for an outstanding declaration (docs/host-protocol.md, "Checking a
-    /// declaration of blockers"): nothing advances.
-    CheckBlocks {
-        #[serde(rename = "GameId")]
-        game_id: u32,
-        #[serde(rename = "RequestId")]
-        request_id: u32,
-        #[serde(rename = "Seat")]
-        seat: i32,
-        #[serde(rename = "Blocks", default)]
-        blocks: Vec<BlockMessage>,
-    },
-    /// What the rules make of a declaration of attackers for an outstanding declaration (docs/host-protocol.md, "Checking a
-    /// declaration of attackers"): nothing advances.
-    CheckAttacks {
-        #[serde(rename = "GameId")]
-        game_id: u32,
-        #[serde(rename = "RequestId")]
-        request_id: u32,
-        #[serde(rename = "Seat")]
-        seat: i32,
-        #[serde(rename = "Attacks", default)]
-        attacks: Vec<AttackMessage>,
-    },
-    Concede {
-        #[serde(rename = "GameId")]
-        game_id: u32,
-        #[serde(rename = "Seat")]
-        seat: i32,
-    },
-    /// The game ends from outside its rules: won by `Winner`'s seat, or a draw with none.
-    End {
-        #[serde(rename = "GameId")]
-        game_id: u32,
-        #[serde(rename = "Winner", default)]
-        winner: Option<i32>,
-    },
-    View {
-        #[serde(rename = "GameId")]
-        game_id: u32,
-        #[serde(rename = "Seat")]
-        seat: i32,
-    },
-    Oracle {
-        #[serde(rename = "Name")]
-        name: String,
-    },
-    /// Which cards with companion in a sideboard the deck fulfils the condition of (CR 702.139a), for the deck editor.
-    Companions {
-        #[serde(rename = "Deck")]
-        deck: Vec<String>,
-        #[serde(rename = "Sideboard", default)]
-        sideboard: Vec<String>,
-        #[serde(rename = "MinimumDeckSize")]
-        minimum_deck_size: u32,
-    },
-    Close {
-        #[serde(rename = "GameId")]
-        game_id: u32,
-    },
-    /// A recording host only: a heuristic's value of the outstanding request's position for its seat (`Heuristic`, the
-    /// tactical bot's model in log-odds), recorded with the game (`cantrip_ai::record::Dealt::heuristics`). Changes
-    /// nothing in the game.
-    #[cfg(feature = "ai-record")]
-    Note {
-        #[serde(rename = "GameId")]
-        game_id: u32,
-        #[serde(rename = "RequestId")]
-        request_id: u32,
-        #[serde(rename = "Heuristic")]
-        heuristic: f32,
-    },
-}
-
-fn yes() -> bool {
-    true
-}
-
-#[derive(Deserialize)]
-struct ScenarioSpec {
-    #[serde(rename = "Name")]
-    name: String,
-    #[serde(rename = "Text")]
-    text: String,
-    #[serde(rename = "Driven", default)]
-    driven: Vec<i32>,
-}
-
-#[derive(Deserialize)]
-struct SeatSpec {
-    #[serde(rename = "Name")]
-    name: String,
-    #[serde(rename = "Deck")]
-    deck: Vec<String>,
-    /// The cards the seat owns outside the game (CR 100.4, 400.11a).
-    #[serde(rename = "Sideboard", default)]
-    sideboard: Vec<String>,
-    /// The companion chosen as the deck was built (CR 702.139a): dealt into the sideboard beside it, and revealed before the
-    /// game if the deck fulfils its condition (CR 103.2b). The server has refused a deck whose companion it doesn't.
-    #[serde(rename = "Companion", default)]
-    companion: Option<String>,
-    /// Commanders are outside the library.
-    #[serde(rename = "Commanders", default)]
-    commanders: Vec<String>,
-    /// The deck's name, where the table has one: the recorder's archetype label.
-    #[serde(rename = "DeckName", default)]
-    #[cfg_attr(not(feature = "ai-record"), allow(dead_code))]
-    deck_name: Option<String>,
-}
+use cantrip_host::serve::{Request, Tables, guarded, parse};
+use serde_json::Value;
+#[cfg(feature = "ai-record")]
+use serde_json::json;
 
 struct Host {
-    games: HashMap<u32, Session>,
-    next_game: u32,
+    tables: Tables,
     /// Set by `--ai-record`; `None` costs the game loop nothing.
     #[cfg(feature = "ai-record")]
     recorder: Option<Recorder>,
 }
 
-fn rejected(r: Rejection) -> Value {
-    json!({ "Rejected": { "Code": r.code, "Detail": r.detail } })
-}
-
-fn ok(value: Value) -> Value {
-    json!({ "Ok": value })
-}
-
 impl Host {
+    /// A request answered by the tables (`cantrip_host::serve`).
+    #[cfg(not(feature = "ai-record"))]
+    fn handle(&mut self, request: Request) -> Value {
+        self.tables.handle(request)
+    }
+
+    /// A request answered by the tables, and what it deals, ends or notes recorded.
+    #[cfg(feature = "ai-record")]
     fn handle(&mut self, request: Request) -> Value {
         match request {
-            Request::NewGame { seats, seed, shuffle, first_player, chooser, basic_lands_outside, minimum_deck_size, commander, scenario, public } => {
-                #[cfg(feature = "ai-record")]
+            Request::NewGame { ref seats, seed, shuffle, first_player, chooser, ref basic_lands_outside, minimum_deck_size, commander, ref scenario, .. } => {
                 let dealt = self.recorder.as_ref().map(|_| Dealt {
                     seed: if scenario.is_some() { 0 } else { seed },
                     names: seats.iter().map(|s| s.name.clone()).collect(),
@@ -230,96 +61,66 @@ impl Host {
                     auto_start: scenario.is_none() && first_player.is_some() && chooser.is_none(),
                     ..Dealt::default()
                 });
-                let made = match scenario {
-                    Some(spec) => Session::scenario(&spec.text, &spec.name, seats.into_iter().map(|s| s.name).collect(), &spec.driven),
-                    None if minimum_deck_size.is_none() => {
-                        Err(Rejection::new("InvalidSetup", "a dealt game says its format's minimum deck size (MinimumDeckSize)"))
+                // The game as what deals it again (`--ai-record-traces`): a dealt game's lists and setup, as the session
+                // deals it. A scenario's game is not traced, nor is a variant's: a trace deals the format's start.
+                let varied = seats.iter().any(|s| s.starting_life.is_some() || s.starting_hand_size.is_some() || s.maximum_hand_size.is_some() || !s.emblems.is_empty());
+                let traced = self.recorder.as_ref().filter(|r| r.config.traces && scenario.is_none() && !varied).map(|_| {
+                    let first = first_player.and_then(cantrip_host::view::player_at);
+                    let opening = chooser.and_then(cantrip_host::view::player_at).or(first.filter(|_| !shuffle));
+                    let mut t = Trace::new(
+                        seed,
+                        seats.iter().map(|s| s.deck_name.clone().unwrap_or_default()).collect(),
+                        seats.iter().map(|s| s.deck.clone()).collect(),
+                    );
+                    t.deal = Some(DealSpec {
+                        sideboards: seats.iter().map(|s| s.sideboard.clone()).collect(),
+                        companions: seats.iter().map(|s| s.companion.clone()).collect(),
+                        basic_lands_outside: basic_lands_outside.clone(),
+                        minimum_deck_size: minimum_deck_size.unwrap_or_default(),
+                        commander,
+                        commanders: seats.iter().map(|s| s.commanders.clone()).collect(),
+                        shuffle,
+                        opening_chooser: opening.map(|p| p.0),
+                    });
+                    t
+                });
+                let reply = self.tables.handle(request);
+                if let (Some(recorder), Some(dealt), Some(id)) = (self.recorder.as_mut(), dealt, reply["Ok"]["GameId"].as_u64()) {
+                    let id = id as u32;
+                    recorder.dealt.insert(id, dealt);
+                    if let Some(t) = traced {
+                        recorder.traces.insert(id, t);
                     }
-                    None => {
-                        let companions = seats.iter().map(|s| s.companion.clone()).collect();
-                        let commanders = seats.iter().map(|s| s.commanders.clone()).collect();
-                        let deal = Deal {
-                            seats: seats.into_iter().map(|s| (s.name, s.deck, s.sideboard)).collect(),
-                            basic_lands_outside,
-                            companions,
-                            commanders,
-                            commander,
-                            minimum_deck_size: minimum_deck_size.unwrap_or_default(),
-                            seed,
-                            shuffle,
-                            first_player,
-                            chooser,
-                        };
-                        Session::new(deal)
-                    }
-                };
-                match made {
-                    Ok(mut session) => {
-                        if public {
-                            session.show_public();
-                        }
-                        let id = self.next_game;
-                        self.next_game += 1;
-                        let decklists = session.decklists();
-                        self.games.insert(id, session);
-                        #[cfg(feature = "ai-record")]
-                        if let (Some(recorder), Some(dealt)) = (self.recorder.as_mut(), dealt) {
-                            recorder.dealt.insert(id, dealt);
-                        }
-                        ok(json!({ "GameId": id, "Decklists": decklists }))
-                    }
-                    Err(r) => rejected(r),
                 }
+                reply
             }
-            Request::Start { game_id } => self.with(game_id, |g| Ok(g.step())),
-            Request::Answer { game_id, request_id, seat, answer } => {
-                let reply = self.with(game_id, |g| g.answer(request_id, seat, &answer));
+            Request::Answer { game_id, .. } | Request::Concede { game_id, .. } => {
+                let reply = self.tables.handle(request);
                 self.ended(game_id);
                 reply
             }
-            Request::Check { game_id, request_id, seat, selected } => self.with(game_id, |g| g.check(request_id, seat, &selected)),
-            Request::CheckBlocks { game_id, request_id, seat, blocks } => self.with(game_id, |g| g.check_blocks(request_id, seat, &blocks)),
-            Request::CheckAttacks { game_id, request_id, seat, attacks } => self.with(game_id, |g| g.check_attacks(request_id, seat, &attacks)),
-            Request::Concede { game_id, seat } => {
-                let reply = self.with(game_id, |g| g.concede(seat));
-                self.ended(game_id);
-                reply
-            }
-            Request::End { game_id, winner } => self.with(game_id, |g| g.end(winner)),
-            Request::View { game_id, seat } => self.with(game_id, |g| g.view(seat).map(|v| json!({ "View": v }))),
-            Request::Oracle { name } => {
-                let card = cantrip_engine_card(&name);
-                ok(json!({ "Card": card }))
-            }
-            Request::Companions { deck, sideboard, minimum_deck_size } => match cantrip_host::session::companions(&deck, &sideboard, minimum_deck_size) {
-                Ok(checks) => ok(json!({ "Companions": checks })),
-                Err(r) => rejected(r),
-            },
-            #[cfg(feature = "ai-record")]
             Request::Note { game_id, request_id, heuristic } => {
-                if let (Some(session), Some(recorder)) = (self.games.get(&game_id), self.recorder.as_mut())
+                if let (Some(session), Some(recorder)) = (self.tables.get(game_id), self.recorder.as_mut())
                     && let Some(dealt) = recorder.dealt.get_mut(&game_id)
                     && session.pending_request().is_some_and(|r| r.id == request_id)
                 {
                     dealt.heuristics.insert(session.game().at, heuristic);
                 }
-                ok(json!({}))
+                cantrip_host::serve::ok(json!({}))
             }
             Request::Close { game_id } => {
-                let session = self.games.remove(&game_id);
-                #[cfg(not(feature = "ai-record"))]
-                drop(session);
-                #[cfg(feature = "ai-record")]
-                if let Some(session) = session
+                if let Some(session) = self.tables.remove(game_id)
                     && let Some(recorder) = self.recorder.as_mut()
                     && let Some(dealt) = recorder.dealt.remove(&game_id)
                 {
                     // Closed before it ended: the table's cap. Its samples are recorded with every result 0.
                     let game = session.game();
-                    recorder.send(game.clone(), dealt, Ending::of(game, true));
+                    let trace = recorder.traces.remove(&game_id);
+                    recorder.send(game.clone(), dealt, Ending::of(game, true), trace);
                 }
-                ok(json!({}))
+                cantrip_host::serve::ok(json!({}))
             }
+            other => self.tables.handle(other),
         }
     }
 
@@ -327,33 +128,15 @@ impl Host {
     #[cfg(feature = "ai-record")]
     fn ended(&mut self, game_id: u32) {
         let Some(recorder) = self.recorder.as_mut() else { return };
-        if let Some(session) = self.games.get(&game_id)
+        if let Some(session) = self.tables.get(game_id)
             && session.is_over()
             && let Some(dealt) = recorder.dealt.remove(&game_id)
         {
             let game = session.game();
-            recorder.send(game.clone(), dealt, Ending::of(game, false));
+            let trace = recorder.traces.remove(&game_id);
+            recorder.send(game.clone(), dealt, Ending::of(game, false), trace);
         }
     }
-
-    /// Built without the recorder, nothing is recorded.
-    #[cfg(not(feature = "ai-record"))]
-    fn ended(&mut self, _game_id: u32) {}
-
-    fn with(&mut self, game_id: u32, f: impl FnOnce(&mut Session) -> Result<Value, Rejection>) -> Value {
-        match self.games.get_mut(&game_id) {
-            Some(session) => match f(session) {
-                Ok(v) => ok(v),
-                Err(r) => rejected(r),
-            },
-            None => rejected(Rejection::new("TableClosed", format!("no game {game_id}"))),
-        }
-    }
-}
-
-fn cantrip_engine_card(name: &str) -> Option<cantrip_host::protocol::ObjectView> {
-    let id = cantrip_engine::card(name)?;
-    Some(printed(cantrip_engine::cards().get(id)))
 }
 
 /// Card code recurses (resolution inside a settle inside a priority), so the host loop runs on a thread with room.
@@ -376,11 +159,16 @@ struct RecordConfig {
     /// A perfect-information value to distil into the main mode's games (`cantrip_ai::distill`): its model directory,
     /// the inference server it is served by, and how many worlds a decision.
     distill: Option<(PathBuf, String, usize)>,
+    /// Each dealt game's trace too, a JSON line each into `DIR/traces/` (`cantrip_ai::trace`), so that its positions can
+    /// be stood in again (`cantrip-reanalyse`): `--ai-record-traces`, or `CANTRIP_AI_TRACES=1` where the table's command
+    /// line cannot say it. A trace is written where it replays as the game up to where it ends (`Trace::replays_into`);
+    /// one a payment by hand cut short (`Trace::of_game`) still holds the positions before it.
+    traces: bool,
 }
 
 #[cfg(feature = "ai-record")]
 const USAGE: &str = "usage: cantrip-native-host [--ai-record DIR [--ai-record-mode full|decklist|hidden] [--ai-record-producer NAME] \
-[--ai-record-seeds TEXT] [--ai-record-games N] [--ai-record-mb N] [--ai-record-threads N] [--ai-record-also MODE ...] [--ai-record-distill MODEL_DIR --ai-record-distill-server HOST:PORT [--ai-record-distill-worlds N]]]";
+[--ai-record-seeds TEXT] [--ai-record-games N] [--ai-record-mb N] [--ai-record-threads N] [--ai-record-also MODE ...] [--ai-record-distill MODEL_DIR --ai-record-distill-server HOST:PORT [--ai-record-distill-worlds N]] [--ai-record-traces]]";
 
 #[cfg(feature = "ai-record")]
 fn config(args: &[String]) -> Result<Option<RecordConfig>, String> {
@@ -391,8 +179,14 @@ fn config(args: &[String]) -> Result<Option<RecordConfig>, String> {
     let (mut shard_games, mut shard_mb, mut threads) = (0usize, 64u64, 2usize);
     let mut also = Vec::new();
     let (mut distill_model, mut distill_server, mut distill_worlds) = (None, None, 8usize);
+    let mut traces = std::env::var("CANTRIP_AI_TRACES").is_ok_and(|v| v != "0" && !v.is_empty());
     let mut i = 0;
     while i < args.len() {
+        if args[i] == "--ai-record-traces" {
+            traces = true;
+            i += 1;
+            continue;
+        }
         let value = args.get(i + 1).cloned().ok_or(format!("{} needs a value", args[i]))?;
         let number = |v: &str| v.parse::<u64>().map_err(|_| format!("{} takes a number, not {v}", args[i]));
         match args[i].as_str() {
@@ -416,7 +210,7 @@ fn config(args: &[String]) -> Result<Option<RecordConfig>, String> {
         (None, None) => None,
         _ => return Err("--ai-record-distill needs --ai-record-distill-server, and the other way round".into()),
     };
-    Ok(dir.map(|dir| RecordConfig { dir, mode, producer, seeds, shard_games, shard_mb, threads, also, distill }))
+    Ok(dir.map(|dir| RecordConfig { dir, mode, producer, seeds, shard_games, shard_mb, threads, also, distill, traces }))
 }
 
 /// Built without the recorder, the host takes no arguments: `--ai-record` asks for a build with it.
@@ -458,7 +252,7 @@ fn main() {
 
 /// A finished game to record: a copy of it, how it was dealt and how it ended.
 #[cfg(feature = "ai-record")]
-type Job = (Game, Dealt, Ending);
+type Job = (Game, Dealt, Ending, Option<Trace>);
 
 /// What a recorder worker did.
 #[cfg(feature = "ai-record")]
@@ -468,6 +262,9 @@ struct Totals {
     samples: u64,
     bytes: u64,
     shards: usize,
+    traces: u64,
+    /// Of `traces`, those cut short (`Trace::complete` false).
+    traces_cut: u64,
     failures: Failures,
 }
 
@@ -479,6 +276,8 @@ struct Recorder {
     workers: Vec<JoinHandle<Totals>>,
     /// The games being recorded, by game id, until they end.
     dealt: HashMap<u32, Dealt>,
+    /// The traces of the games being recorded (`RecordConfig::traces`), as dealt, until they end.
+    traces: HashMap<u32, Trace>,
     config: RecordConfig,
     started: std::time::Instant,
 }
@@ -500,6 +299,14 @@ impl Recorder {
                 let h = Header::new(table(), &config.producer, &config.seeds, m);
                 also.push((m, ShardWriter::new(&dir, &format!("cantrip-w{i}"), h, config.shard_mb << 20, config.shard_games)?));
             }
+            let traces = if config.traces {
+                let dir = config.dir.join("traces");
+                std::fs::create_dir_all(&dir)?;
+                let path = dir.join(format!("cantrip-w{i}-{}.jsonl", std::process::id()));
+                Some(io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path)?))
+            } else {
+                None
+            };
             let receive = Arc::clone(&receive);
             let mode = config.mode;
             let distill = config.distill.clone();
@@ -511,17 +318,18 @@ impl Recorder {
                     let evaluator = distill.as_ref().map(|(model, server, worlds)| {
                         (cantrip_ai::RemoteEvaluator::connect(server, model, table()).expect("the distilling model's server answers"), *worlds)
                     });
-                    work(&receive, &mut writer, mode, &mut also, evaluator.as_ref().map(|(e, w)| (e as &dyn cantrip_ai::Evaluator, *w)))
+                    let mut traces = traces;
+                    work(&receive, &mut writer, mode, &mut also, evaluator.as_ref().map(|(e, w)| (e as &dyn cantrip_ai::Evaluator, *w)), traces.as_mut())
                 })
                 .expect("a recorder thread starts");
             workers.push(worker);
         }
-        Ok(Recorder { send: Some(send), workers, dealt: HashMap::new(), config, started: std::time::Instant::now() })
+        Ok(Recorder { send: Some(send), workers, dealt: HashMap::new(), traces: HashMap::new(), config, started: std::time::Instant::now() })
     }
 
-    fn send(&mut self, game: Game, dealt: Dealt, ending: Ending) {
+    fn send(&mut self, game: Game, dealt: Dealt, ending: Ending, trace: Option<Trace>) {
         if let Some(send) = &self.send {
-            let _ = send.send((game, dealt, ending));
+            let _ = send.send((game, dealt, ending, trace));
         }
     }
 
@@ -536,6 +344,8 @@ impl Recorder {
                     all.samples += t.samples;
                     all.bytes += t.bytes;
                     all.shards += t.shards;
+                    all.traces += t.traces;
+                    all.traces_cut += t.traces_cut;
                     for (k, n) in t.failures {
                         *all.failures.entry(k).or_default() += n;
                     }
@@ -551,6 +361,8 @@ impl Recorder {
             "Samples": all.samples,
             "Bytes": all.bytes,
             "Shards": all.shards,
+            "Traces": all.traces,
+            "TracesCutShort": all.traces_cut,
             "Unfinished": self.dealt.len(),
             "Seconds": self.started.elapsed().as_secs_f64(),
             "Failures": all.failures,
@@ -573,12 +385,32 @@ fn work(
     mode: InfoMode,
     also: &mut [(InfoMode, ShardWriter)],
     distill: Option<(&dyn cantrip_ai::Evaluator, usize)>,
+    mut traces: Option<&mut io::BufWriter<std::fs::File>>,
 ) -> Totals {
     let prior = cantrip_ai::Prior::new();
     let mut totals = Totals::default();
     loop {
         let job = receive.lock().map(|r| r.recv());
-        let Ok(Ok((game, dealt, ending))) = job else { break };
+        let Ok(Ok((game, dealt, ending, trace))) = job else { break };
+        // The trace first, from the game as it stands: kept only where it replays as the game up to where it ends.
+        if let (Some(base), Some(w)) = (trace, traces.as_deref_mut()) {
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let t = Trace::of_game(base, &game);
+                let ok = t.replays_into(&game);
+                (t, ok)
+            }));
+            match made {
+                Ok((t, true)) => match serde_json::to_string(&t) {
+                    Ok(line) if writeln!(w, "{line}").and_then(|_| w.flush()).is_ok() => {
+                        totals.traces += 1;
+                        totals.traces_cut += u64::from(!t.complete);
+                    }
+                    _ => *totals.failures.entry("recorder/trace write failed".into()).or_default() += 1,
+                },
+                Ok(_) => *totals.failures.entry("recorder/trace does not replay".into()).or_default() += 1,
+                Err(_) => *totals.failures.entry("recorder/trace panicked".into()).or_default() += 1,
+            }
+        }
         // The other modes first, from copies: the main record walks the game itself.
         for (m, w) in also.iter_mut() {
             let copy = game.clone();
@@ -643,8 +475,7 @@ fn serve(config: Option<RecordConfig>) {
         r
     });
     let mut host = Host {
-        games: HashMap::new(),
-        next_game: 1,
+        tables: Tables::default(),
         #[cfg(feature = "ai-record")]
         recorder,
     };
@@ -656,12 +487,9 @@ fn serve(config: Option<RecordConfig>) {
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.handle(request)));
-                result.unwrap_or_else(|_| rejected(Rejection::new("IllegalAnswer", "the engine failed on that request")))
-            }
-            Err(e) => rejected(Rejection::new("InvalidSetup", format!("unreadable request: {e}"))),
+        let reply = match parse(&line) {
+            Ok(request) => guarded(|| host.handle(request)),
+            Err(refused) => refused,
         };
         let text = serde_json::to_string(&reply).expect("a reply serialises");
         if writeln!(out, "{text}").and_then(|_| out.flush()).is_err() {

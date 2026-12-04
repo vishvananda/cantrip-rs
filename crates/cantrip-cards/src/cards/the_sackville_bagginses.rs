@@ -12,8 +12,7 @@ fn sacrifice_for_a_card(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspen
     if effects::may_sacrifice(g, you, item.object, rule)?.is_empty() {
         return Ok(());
     }
-    effects::draw(g, item, 1)?;
-    tokens::create_treasure(g, you)
+    effects::draw_cards_and_create_treasures::<1, 1>(g, item)
 }
 
 /// "Whenever you sacrifice a token" (CR 701.21a): a token of yours moved from the battlefield by a sacrifice, judged as it
@@ -35,8 +34,7 @@ pub static CARD: CardDef = CardDef {
     abilities: &[
         triggered(triggers::THIS_ENTERS, sacrifice_for_a_card, "When The Sackville-Bagginses enter, you may sacrifice another creature or artifact. If you do, draw a card and create a Treasure token."),
         triggered(when_asked(EventMask::ZONE_CHANGE, you_sacrifice_a_token), opponent_loses_a_life, "Whenever you sacrifice a token, target opponent loses 1 life.")
-            .targets(&[targets::OPPONENT])
-            .on_sacrifice(),
+            .targets(&[targets::OPPONENT]),
     ],
     ..oracle::THE_SACKVILLE_BAGGINSES
 };

@@ -15,6 +15,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cantrip_ai::eval::reference::{Reference, parity};
 use cantrip_ai::eval::{Evaluator, FeatureBatch, TractEvaluator};
@@ -83,12 +84,13 @@ fn lengths(b: &FeatureBatch) -> Vec<usize> {
 }
 
 /// A server of the protocol over tract: each row at the smallest bucket that holds it.
-fn serve(model: PathBuf, listener: TcpListener) {
+fn serve(model: PathBuf, listener: TcpListener, open: Arc<AtomicUsize>) {
     let tract = Arc::new(TractEvaluator::load(&model, &own(&model)).unwrap());
     let identity = model_identity(&model).unwrap();
     for stream in listener.incoming() {
         let Ok(mut s) = stream else { return };
         let tract = Arc::clone(&tract);
+        let open = Arc::clone(&open);
         std::thread::spawn(move || {
             let Ok(hello) = read_frame(&mut s) else {
                 return;
@@ -106,6 +108,9 @@ fn serve(model: PathBuf, listener: TcpListener) {
                 return;
             }
             write_frame(&mut s, &remote::status(true, "tract (the test's server)")).unwrap();
+            // A connection welcomed is a client, as the servers count them, until it closes.
+            open.fetch_add(1, Ordering::SeqCst);
+            let _closed = Closed(open);
             while let Ok(frame) = read_frame(&mut s) {
                 let b = match read_request(&frame) {
                     Ok(b) => b,
@@ -135,10 +140,23 @@ fn serve(model: PathBuf, listener: TcpListener) {
     }
 }
 
+struct Closed(Arc<AtomicUsize>);
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn server(model: PathBuf) -> String {
+    server_counting(model, Arc::new(AtomicUsize::new(0)))
+}
+
+/// A server whose open connections are counted in `open`.
+fn server_counting(model: PathBuf, open: Arc<AtomicUsize>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    std::thread::spawn(move || serve(model, listener));
+    std::thread::spawn(move || serve(model, listener, open));
     address
 }
 
@@ -234,7 +252,7 @@ fn the_remote_evaluator_makes_the_references() {
     for batch in [1, 5, 16] {
         let p = parity(&evaluator, &r, batch).unwrap();
         assert!(
-            p.value < 1e-3 && p.aux < 1e-3 && p.policy < 1e-3,
+            p.value < 1e-3 && p.aux < 1e-3 && p.policy < 1e-3 && p.non_finite == 0,
             "batch {batch}: {p:?}"
         );
         assert!(p.same_argmax >= 0.995, "batch {batch}: {p:?}");
@@ -263,6 +281,34 @@ fn the_remote_evaluator_makes_the_references() {
                 .collect::<Vec<_>>()
         );
     }
+}
+
+/// An idle evaluator (a self-play lane waiting for admission) is no client of the server: its connections close, and
+/// the next evaluation connects again and answers alike.
+#[test]
+fn an_idle_evaluator_lets_its_connections_go() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let address = server_counting(tiny(), Arc::clone(&open));
+    let evaluator = RemoteEvaluator::connect(&address, &tiny(), &own(&tiny())).unwrap();
+    let r = references();
+    let batch = FeatureBatch::new(&r.positions.iter().take(4).collect::<Vec<_>>());
+    let before = evaluator.evaluate(&batch).unwrap();
+    let settle = |want: usize| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while open.load(Ordering::SeqCst) != want && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        open.load(Ordering::SeqCst)
+    };
+    assert_eq!(settle(1), 1);
+    evaluator.idle();
+    assert_eq!(settle(0), 0, "an idle evaluator holds no connection");
+    let after = evaluator.evaluate(&batch).unwrap();
+    assert_eq!(settle(1), 1, "and connects again to evaluate");
+    assert_eq!(
+        before.value.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        after.value.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -335,4 +381,96 @@ fn another_model_is_refused() {
         .err()
         .unwrap();
     assert!(e.0.contains("inference server"), "{e}");
+}
+
+/// Positions sent at their own lengths (`remote::request_positions`) make, byte for byte, the frame the padded batch of
+/// them makes once the model's input contract is applied, for every contract, with and without a card map, and their
+/// reply reads as the batch's does.
+#[test]
+fn positions_at_their_own_lengths_make_the_batch_s_frame() {
+    use cantrip_ai::eval::{InputCompatibility, Outputs};
+    let r = references();
+    let es: Vec<&Encoded> = r.positions.iter().collect();
+    let biggest = es.iter().flat_map(|e| e.card.iter().copied()).max().unwrap() as usize;
+    let wide: Vec<u32> = (0..=biggest as u32).map(|c| if c == 0 { 0 } else { c + 70_000 }).collect();
+    let narrow: Vec<u32> = (0..=biggest as u32 / 2).map(|c| c + 1).collect();
+    let mut frames = 0;
+    for compatibility in [InputCompatibility::Native, InputCompatibility::LegacySnowInputV2, InputCompatibility::LegacyCostInputV3] {
+        for remap in [&[][..], &wide[..], &narrow[..]] {
+            for size in [1, 3, 7, 16] {
+                for chunk in es.chunks(size) {
+                    let mut batch = FeatureBatch::new(chunk);
+                    compatibility.adapt(&mut batch);
+                    let (padded, order) = remote::request(&batch, remap).unwrap();
+                    let (sparse, sparse_order) = remote::request_positions(chunk, remap, compatibility).unwrap().expect("encoded positions are sent sparse");
+                    assert_eq!(padded, sparse, "{compatibility:?}, {} rows", chunk.len());
+                    assert_eq!(order, sparse_order);
+                    // A reply with a number of its own at every legal token, read both ways.
+                    let read = read_request(&padded).unwrap();
+                    let out = Outputs {
+                        value: (0..chunk.len()).map(|i| i as f32 + 0.5).collect(),
+                        policy: Vec::new(),
+                        aux: (0..chunk.len()).map(|i| [i as f32 - 3.0, 0.25 * i as f32]).collect(),
+                    };
+                    let logits: Vec<f32> = (0..read.rows * read.tokens).map(|at| at as f32 * 0.125 - 7.0).collect();
+                    let reply = remote::reply(&read, &out, &logits);
+                    let plain = FeatureBatch::new(chunk);
+                    assert_eq!(remote::read_reply(&plain, &order, &reply).unwrap(), remote::read_reply_positions(chunk, &order, &reply).unwrap());
+                    assert!(remote::read_reply_positions(chunk, &order, &reply[..reply.len() - 1]).is_err());
+                    frames += 1;
+                }
+            }
+        }
+    }
+    assert!(frames > 100);
+
+    // A number f16 cannot hold, or a legal bit past a position's tokens: the padded batch's frame is the one sent.
+    let mut odd = r.positions[0].clone();
+    let at = odd.nums.iter().position(|x| x.to_bits() != 0).unwrap();
+    odd.nums[at] = 0.1;
+    assert!(remote::request_positions(&[&odd], &[], InputCompatibility::Native).unwrap().is_none());
+    let mut past = r.positions.iter().find(|e| e.len < e.bucket).unwrap().clone();
+    past.legal[past.len] = true;
+    assert!(remote::request_positions(&[&past], &[], InputCompatibility::Native).unwrap().is_none());
+}
+
+/// A measurement (`--ignored`): a request of 7 positions built from the padded batch, as the client did, and from the
+/// positions themselves.
+#[test]
+#[ignore]
+fn request_speed() {
+    use cantrip_ai::eval::InputCompatibility;
+    let r = references();
+    let es: Vec<&Encoded> = r.positions.iter().collect();
+    let chunks: Vec<&[&Encoded]> = es.chunks(7).filter(|c| c.len() == 7).collect();
+    let rounds = 200;
+    let t0 = std::time::Instant::now();
+    let mut bytes = 0usize;
+    for _ in 0..rounds {
+        for chunk in &chunks {
+            let batch = FeatureBatch::new(chunk);
+            let mut adapted = batch.clone();
+            InputCompatibility::Native.adapt(&mut adapted);
+            bytes += remote::request(&adapted, &[]).unwrap().0.len();
+        }
+    }
+    let padded = t0.elapsed();
+    let t1 = std::time::Instant::now();
+    let mut sparse_bytes = 0usize;
+    for _ in 0..rounds {
+        for chunk in &chunks {
+            sparse_bytes += remote::request_positions(chunk, &[], InputCompatibility::Native).unwrap().unwrap().0.len();
+        }
+    }
+    let sparse = t1.elapsed();
+    assert_eq!(bytes, sparse_bytes);
+    let n = (rounds * chunks.len()) as f64;
+    let tokens: usize = es.iter().map(|e| e.len).sum();
+    println!(
+        "request of 7 rows ({} real tokens a row, buckets {:?}): padded batch {:.1} us, positions {:.1} us",
+        tokens / es.len(),
+        es.iter().map(|e| e.bucket).max(),
+        padded.as_secs_f64() * 1e6 / n,
+        sparse.as_secs_f64() * 1e6 / n
+    );
 }

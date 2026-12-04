@@ -193,7 +193,7 @@ fn check_once(cx: &mut Cx) -> R<bool> {
         .iter()
         .flatten()
         .copied()
-        .filter(|&id| cx.s().obj(id).token && !cx.s().obj(id).zone.is(ZoneKind::Battlefield) && !cx.s().obj(id).zone.is(ZoneKind::PhasedOut))
+        .filter(|&id| cx.s().obj(id).left_battlefield_token())
         .map(|id| (cx.s().obj(id).zone, id))
         .collect();
     if !gone.is_empty() {
@@ -560,7 +560,7 @@ fn check_once(cx: &mut Cx) -> R<bool> {
 fn triggered(cx: &Cx, ability: AbilityRef) -> &'static TriggeredDef {
     match cx.cards().ability(ability) {
         AbilityDef::Triggered(t) => t,
-        AbilityDef::Activated(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => unreachable!("a triggered ability"),
+        AbilityDef::Activated(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => unreachable!("a triggered ability"),
     }
 }
 
@@ -628,7 +628,7 @@ fn choose_trigger_targets_after(
     // (`PendingTrigger::words`, CR 603.12, 113.7a).
     let text = trigger.words.map(|w| (trigger.source, w));
     for (spec, slot_player, at) in &slots {
-        let spec = &spec.when_kicked(kicked);
+        let spec = &spec.when_paid(kicked);
         let before = targets.len();
         'slot: {
             let candidates = crate::actions::target_candidates_with_text(
@@ -642,7 +642,7 @@ fn choose_trigger_targets_after(
                 text,
             );
             let counted = u32::from(trigger_counted(cx, trigger));
-            let own = crate::resolve::Given { q: &*cx, earlier: &[], subject: Target::None, slot_player: None, gift: false, x: None, data: [u32::MAX; 2], text };
+            let own = crate::resolve::Given { q: &*cx, earlier: &[], subject: Target::None, slot_player: None, gift: false, x: None, data: [u32::MAX; 2], text, chosen: None };
             let (candidates, together) = crate::actions::within_together(&own, &asker, spec, counted, candidates);
             let (least, most) = spec.bounds(counted);
             if !crate::actions::enough_together(&own, &asker, &together, &candidates, least) {
@@ -673,7 +673,7 @@ fn choose_trigger_targets_after(
             if left_the_game(cx, trigger.controller) {
                 return Ok(false);
             }
-            let ask = RequestKind::ChooseTarget { replacing: None, label: spec.label, slot_player: *slot_player,
+            let ask = RequestKind::ChooseTarget { replacing: None, ability: None, label: spec.label, slot_player: *slot_player,
                 source: trigger.source,
                 purpose: Purpose::Targets,
                 candidates,
@@ -729,7 +729,7 @@ fn trigger_counted(cx: &Cx, trigger: &PendingTrigger) -> u32 {
         return count(cx, &Asker { instance: Some(AbilityInstance::triggered(trigger.ability)), source: trigger.source, controller: trigger.controller, by, spell: false });
     }
     let source = cx.s().obj(trigger.source);
-    trigger.count.unwrap_or(if source.x > 0 { u32::from(source.x) } else { u32::from(source.kicked) })
+    trigger.count.unwrap_or(if source.x > 0 { source.x } else { source.kicked })
 }
 
 fn put_trigger(cx: &mut Cx, trigger: PendingTrigger) -> R<()> {
@@ -740,10 +740,23 @@ fn put_trigger(cx: &mut Cx, trigger: PendingTrigger) -> R<()> {
 }
 
 fn put_trigger_as(cx: &mut Cx, trigger: PendingTrigger, by: Option<Linked>) -> R<()> {
-    if let Some(targets) = announce_trigger(cx, trigger, by)? {
-        ops::became_targets(cx, targets.iter().copied(), trigger.source, trigger.controller, true);
+    let placed = announce_trigger(cx, trigger, by)?;
+    if let Some(targets) = &placed {
+        // `announce_trigger` put it on top of the stack.
+        if !targets.is_empty()
+            && let Some(&item) = cx.s().stack.last()
+        {
+            ops::became_targets(cx, targets.iter().copied(), &item);
+        }
         // Actual placement on the stack commits a crime (CR 603.3a, 700.13). A capability query does neither.
-        ops::commit_crime(cx, trigger.controller, trigger.source, &targets);
+        ops::commit_crime(cx, trigger.controller, trigger.source, targets);
+    }
+    // It is on the stack now (CR 603.3b), the top object there, for an ability that triggers on its being there to copy; or it
+    // was removed as it was put there (CR 603.3c-d), having triggered all the same. Its controller gone, it never was (CR 800.4a).
+    // Emitted, and recorded, only while an ability in the game could trigger on it (`layers::trigger_on_stack_listened`).
+    if layers::trigger_on_stack_listened(cx.cards(), cx.s()) && !left_the_game(cx, trigger.controller) {
+        let serial = placed.and_then(|_| cx.s().stack.last().map(|i| i.serial));
+        cx.emit(Event::TriggerOnStack { source: trigger.source, ability: trigger.ability, serial, cause: trigger.cause });
     }
     Ok(())
 }
@@ -790,6 +803,7 @@ pub(crate) fn announce_trigger(cx: &mut Cx, trigger: PendingTrigger, by: Option<
                 affordable: Vec::new(),
                 additional_cost: false,
                 repeat: modal.repeat,
+                pawprints: modal.pawprint_weights(),
             };
             match cx.ask_core(trigger.controller, ask, false)? {
                 Answer::Modes(modes) => modes,
@@ -825,7 +839,7 @@ pub(crate) fn announce_trigger(cx: &mut Cx, trigger: PendingTrigger, by: Option<
         if left_the_game(cx, trigger.controller) {
             return Ok(None);
         }
-        match crate::actions::ask_divided(cx, trigger.controller, trigger.source, false, spec, total, None, false, by, Some((trigger.ability, words)))? {
+        match crate::actions::ask_divided(cx, trigger.controller, trigger.source, Some(AbilityInstance::triggered(trigger.ability)), spec, total, None, false, by, Some((trigger.ability, words)))? {
             crate::actions::Divided::Chosen(chosen, given) => {
                 targets = chosen;
                 shares = given;
@@ -865,7 +879,7 @@ pub(crate) fn announce_trigger(cx: &mut Cx, trigger: PendingTrigger, by: Option<
         shares: StackItem::NO_SHARES,
         opponent_choosing: None,
         spill: 0,
-        exile_instead: ExileInstead::Never,
+        exile_instead: ExileInsteads::NONE,
         flashback: false,
         attacking: false,
         // Put on the stack now, or, a delayed triggered ability, created when its `Delayed` was (CR 701.27f).
@@ -875,6 +889,7 @@ pub(crate) fn announce_trigger(cx: &mut Cx, trigger: PendingTrigger, by: Option<
         cast_known: u32::MAX,
         acquired: trigger.acquired,
         words,
+        chosen: trigger.chosen,
     };
     // Its controller left as one of its choices was asked (CR 800.4d).
     if cx.s().player(trigger.controller).lost {
@@ -900,8 +915,10 @@ type Found = Vec<(PendingTrigger, &'static TriggeredDef, Again)>;
 /// `CardTable::looks_back`) or those that don't, as `look_back` says. With `later`, both, the object's characteristics
 /// found once: the look-back ones onto `found`, the others onto `later`.
 ///
-/// `permanent`: the source is on the battlefield (or was, for a look-back ability); false for an emblem in the command zone,
-/// which is no permanent (CR 114.4), so "a triggered ability of a permanent" does not mean its abilities.
+/// `permanent`: the source is on the battlefield (or was, for a look-back ability); false for an object in the command zone,
+/// which is no permanent (CR 114.4), so "a triggered ability of a permanent" does not mean its abilities. There an emblem's
+/// abilities function (CR 113.6p), and a card's (a commander's) only those that say they function there (CR 113.6b:
+/// eminence, "if [this] is in the command zone or on the battlefield"), controlled by its owner (CR 109.4, 113.8).
 ///
 /// `then`: the source as it was just before the events, for a look-back pass over the permanents that were there. `board`:
 /// the battlefield then, which each of its abilities that looks back on the event is asked of (`BoardThen`, CR 603.10a).
@@ -928,6 +945,9 @@ fn consider(
         Some(None) => return,
         None => (layers::chars(cx.cards(), cx.s(), &cx.g.log, source), cx.s().obj(source).controller),
     };
+    // In the command zone, a card's (a commander's) abilities function only where they say so (`command_card`).
+    let command_card = !permanent && command_card(cx, source);
+    let controller = if command_card { cx.s().obj(source).owner } else { controller };
     // How it acquired each ability (CR 607.5), as it was then where it looks back (`Then`): worked out only for one that
     // triggers.
     let taken = then.and_then(|t| t.acquired(source));
@@ -946,9 +966,16 @@ fn consider(
     for (nth, ability) in chars.abilities().enumerate() {
         // Only a triggered ability is asked anything here.
         let AbilityDef::Triggered(t) = cx.cards().ability(ability) else { continue };
-        // Triggered mana abilities resolve within the activation in
-        // `tapped_for_mana`, regardless of which event mask their matcher uses.
-        if t.mana_ability { continue; }
+        if command_card && !t.functions.contains(ZoneKind::Command) {
+            continue;
+        }
+        // A triggered mana ability whose event arises from a mana ability resolves as that ends (CR 605.1b, 605.4a,
+        // `actions::activation_triggers`), regardless of which event mask its matcher uses; its event arising elsewhere (a
+        // Treasure's sacrifice is a mana ability's cost, a Clue's is not) it is no mana ability and waits on the stack. One
+        // that may look back on the event (CR 603.10a: "whenever you sacrifice an artifact", Crime Novelist sacrificed itself)
+        // is found here, among the permanents as they were just before it, and kept for the mana ability's end
+        // (`Cx::mana_trigger_found`); `activation_triggers` asks the others of the board as the mana ability ends.
+        if t.mana_ability && cx.within_mana_ability() && !cx.cards().looks_back(ability, event, true) { continue; }
         let by = || {
             let given = *given.get_or_init(|| taken.is_some() || possible);
             if given { layers::given_link(cx.cards(), cx.s(), source, ability, acquired_at(nth)) } else { None }
@@ -968,6 +995,7 @@ fn consider(
             x: None,
             data: [u32::MAX; 2],
             text: words.map(|w| (source, w)),
+            chosen: None,
         };
         // Asked through the game itself where its text is its object's own, which is nearly always.
         let own: &dyn Query = if words.is_some() { &given_text } else { cx };
@@ -1021,7 +1049,11 @@ fn consider(
                 continue;
             }
             let looks_back = cx.cards().looks_back(ability, event, seen);
-            let triggering = Triggering { source, controller, def: t, permanent, looks_back };
+            // Its condition asked again as it was asked here, for a rule that asks what the condition names
+            // (`Triggering::on_sacrifice`); one whose event the core matches (a chapter, a paid cost) names no sacrifice.
+            let condition = |e: &Event| t.fires(own, &Asker { instance: Some(AbilityInstance::triggered(ability)), source, controller, by: by(), spell: false }, e).is_some();
+            let by_condition = t.chapter == 0 && t.attack_option.is_none() && t.cast_option.is_none();
+            let triggering = Triggering { source, controller, def: t, permanent, looks_back, condition: by_condition.then_some(&condition as &dyn Fn(&Event) -> bool) };
             if statics.stop(cx, event, &triggering) {
                 continue;
             }
@@ -1032,7 +1064,7 @@ fn consider(
                 _ => &mut *found,
             };
             into.push((
-                PendingTrigger { event_amount: matched_damage_amount(t, event),
+                PendingTrigger { chosen: None, cause: None, event_amount: matched_damage_amount(t, event),
                     source,
                     ability,
                     controller,
@@ -1070,7 +1102,7 @@ fn inherent(cx: &mut Cx, index: u8, controller: PlayerId, subject: Target, event
     }
     // Its source, in no zone: what stops abilities triggering asks about it (CR 603.2d), and is given it back if it does.
     let source = cx.st().push_obj(Obj::new(card, controller, Zone::GONE));
-    let triggering = Triggering { source, controller, def: t, permanent: false, looks_back: cx.cards().looks_back(ability, event, seen) };
+    let triggering = Triggering { source, controller, def: t, permanent: false, looks_back: cx.cards().looks_back(ability, event, seen), condition: None };
     if statics.stop(cx, event, &triggering) {
         cx.st().pop_obj(source);
         return;
@@ -1080,7 +1112,7 @@ fn inherent(cx: &mut Cx, index: u8, controller: PlayerId, subject: Target, event
     if index == cantrip_api::intrinsic::SPEED_UP {
         cx.record(Event::Triggered { source, ability });
     }
-    found.push((PendingTrigger { event_amount: None, source, ability, controller, subject, data: [0; 2], members: Span::default(), count: None, since: None, acquired: Acquired::OWN, words: None }, t, again));
+    found.push((PendingTrigger { chosen: None, cause: None, event_amount: None, source, ability, controller, subject, data: [0; 2], members: Span::default(), count: None, since: None, acquired: Acquired::OWN, words: None }, t, again));
 }
 
 /// The slot of `chars`'s abilities that the `nth` of `Chars::abilities()` is in.
@@ -1096,7 +1128,7 @@ fn delayed_link(cx: &Cx, d: &cantrip_state::Delayed) -> Option<Linked> {
 
 /// The triggering of a state trigger (CR 603.8): about no event, so nothing is its subject.
 fn state_trigger(source: ObjectId, ability: AbilityRef, controller: PlayerId, acquired: Acquired) -> PendingTrigger {
-    PendingTrigger { event_amount: None, source, ability, controller, subject: Target::None, data: [0; 2], members: Span::default(), count: None, since: None, acquired, words: None }
+    PendingTrigger { chosen: None, cause: None, event_amount: None, source, ability, controller, subject: Target::None, data: [0; 2], members: Span::default(), count: None, since: None, acquired, words: None }
 }
 
 /// Whether a state trigger of `source` has triggered and not yet left the stack (CR 603.8): found for this batch, waiting
@@ -1110,18 +1142,28 @@ fn state_trigger_waiting(cx: &Cx, source: ObjectId, ability: AbilityRef, found: 
         || cx.s().stack.iter().any(|i| i.kind == StackKind::Triggered && !i.copied && i.object == source && i.ability == ability)
 }
 
+/// Whether `source` is a card in the command zone (a commander), not an emblem: its triggered abilities function there only
+/// where they say so (CR 113.6b: eminence), the others on the battlefield alone (CR 113.6); and the card is controlled by no
+/// one (CR 109.4), so its owner controls what triggers there (CR 113.8).
+fn command_card(cx: &Cx, source: ObjectId) -> bool {
+    let obj = cx.s().obj(source);
+    obj.zone.is(ZoneKind::Command) && !cx.cards().is_emblem(obj)
+}
+
 /// The state triggers whose states are true each time a player would receive priority (CR 603.8, 117.5): of the permanents
-/// and of the emblems in the command zone (CR 114.4). A state that became true with no event to ask it after, such as an
-/// effect ending, is found here.
+/// and of the emblems in the command zone (CR 114.4), and a commander's there that function there (`command_card`). A state
+/// that became true with no event to ask it after, such as an effect ending, is found here.
 fn state_triggers(cx: &mut Cx) {
     let mut found: Found = Vec::new();
     let sources: Vec<ObjectId> = cx.s().battlefield().iter().chain(cx.s().zone(Zone::COMMAND)).copied().collect();
     for source in sources {
         let chars = layers::chars(cx.cards(), cx.s(), &cx.g.log, source);
-        let controller = cx.s().obj(source).controller;
+        let command_card = command_card(cx, source);
+        let controller = if command_card { cx.s().obj(source).owner } else { cx.s().obj(source).controller };
         let acquired_at = |nth: usize| layers::acquired(cx.cards(), cx.s(), &cx.g.log, source, &chars, slot_of(&chars, nth));
         for (nth, ability) in chars.abilities().enumerate() {
             if let AbilityDef::Triggered(t) = cx.cards().ability(ability)
+                && (!command_card || t.functions.contains(ZoneKind::Command))
                 && let Some(state) = t.state
                 && state(cx, &Asker { instance: Some(AbilityInstance::triggered(ability)), source, controller, by: cx.link_nth(source, &chars, nth), spell: false })
                 && !state_trigger_waiting(cx, source, ability, &found, None)
@@ -1173,10 +1215,12 @@ pub(crate) fn state_triggers_now(cx: &mut Cx) {
     let others = cx.others_text();
     for source in sources {
         let chars = layers::chars(cx.cards(), cx.s(), &cx.g.log, source);
-        let controller = cx.s().obj(source).controller;
+        let command_card = command_card(cx, source);
+        let controller = if command_card { cx.s().obj(source).owner } else { cx.s().obj(source).controller };
         let acquired_at = |nth: usize| layers::acquired(cx.cards(), cx.s(), &cx.g.log, source, &chars, slot_of(&chars, nth));
         for (nth, ability) in chars.abilities().enumerate() {
             if let AbilityDef::Triggered(t) = cx.cards().ability(ability)
+                && (!command_card || t.functions.contains(ZoneKind::Command))
                 && let Some(state) = t.state
                 && state(cx, &Asker { instance: Some(AbilityInstance::triggered(ability)), source, controller, by: cx.link_nth(source, &chars, nth), spell: false })
                 && !state_trigger_waiting(cx, source, ability, &found, None)
@@ -1261,13 +1305,16 @@ pub(crate) struct TriggerStatics<'a> {
     now: Option<Vec<ObjectId>>,
     then: Option<Vec<ObjectId>>,
     before_effects: Option<&'a [ContinuousEffect]>,
+    /// The battlefield as it was before the events, with each permanent's characteristics then: where the abilities an object
+    /// was given (`AbilityDef::TriggersAgain`) are read for a trigger that looks back.
+    before_then: Option<&'a Then>,
     /// Whether anything could have given an object an ability (`layers::acquisition_possible`), found once for the look.
     acquisition: Option<bool>,
 }
 
 impl<'a> TriggerStatics<'a> {
     pub(crate) fn new(before: Option<&'a [ObjectId]>) -> Self {
-        TriggerStatics { before, now: None, then: None, before_effects: None, acquisition: None }
+        TriggerStatics { before, now: None, then: None, before_effects: None, before_then: None, acquisition: None }
     }
 
     /// `layers::acquisition_possible`, asked once for the look: where nothing could have given an ability, every ability is
@@ -1311,6 +1358,30 @@ impl<'a> TriggerStatics<'a> {
                 }
             }
         }
+        // A rule an object was given (CR 613.1f) is asked of the objects that have it: those on the battlefield, as they were
+        // before the event for an ability that looks back (CR 603.10a), each as its own source and its controller then.
+        if layers::trigger_rules_given_possible(cx.cards(), cx.s()) {
+            let then = if triggering.looks_back { self.before_then } else { None };
+            let holders: &[ObjectId] = match (then, self.before) {
+                (Some(_), Some(before)) if triggering.looks_back => before,
+                _ => cx.s().battlefield(),
+            };
+            for &id in holders {
+                let (chars, controller) = match then.and_then(|t| t.on_board(id)) {
+                    Some(&(_, chars, controller, _)) => (chars, controller),
+                    None => (cx.chars(id), cx.s().obj(id).controller),
+                };
+                for (n, ability) in chars.abilities.into_iter().flatten().filter(|a| a.is_delayed()).enumerate() {
+                    if let AbilityDef::TriggersAgain(given) = cx.cards().ability(ability) {
+                        let asker = Asker { instance: None, source: id, controller, by: None, spell: false };
+                        let key = AdditionalTrigger::Static(id, GIVEN + n as u8);
+                        if (given.rule)(cx, &asker, event, triggering) && !again.contains(&key) {
+                            again.push(key);
+                        }
+                    }
+                }
+            }
+        }
         // A resolved effect works after its source loses its abilities (CR 611.2a). Each activation is independent;
         // a look-back trigger uses the continuous effects before the event (CR 603.10a).
         if triggering.permanent {
@@ -1326,6 +1397,10 @@ impl<'a> TriggerStatics<'a> {
         }
     }
 }
+
+/// Where the numbering of the rules an object was given starts in the key of a repeat (`AdditionalTrigger::Static`), above any
+/// rule its own definitions print.
+const GIVEN: u8 = 128;
 
 /// Those of `ids` whose card has a rule that stops abilities from triggering or makes them trigger again, and has not lost
 /// its abilities (CR 613.1f).
@@ -1456,8 +1531,16 @@ struct BoardThen<'a> {
 }
 
 impl Query for BoardThen<'_> {
+    fn mana_could_pay(&self, mana: &[(Mana, u32, bool)], at_most: u32, cost: &ManaCost) -> bool {
+        crate::actions::mana_could_pay(mana, at_most, cost)
+    }
+
     fn producible_types(&self, permanent: ObjectId) -> (ColorSet, bool) {
         self.q.producible_types(permanent)
+    }
+
+    fn speculate_resolution(&self, item: Target, settled: &dyn Fn(&cantrip_api::Speculated<'_>) -> bool, visit: &mut dyn FnMut(&cantrip_api::Speculated<'_>) -> std::ops::ControlFlow<()>) -> cantrip_api::Speculation<()> {
+        self.q.speculate_resolution(item, settled, visit)
     }
 
     fn state(&self) -> &GameState {
@@ -1466,6 +1549,10 @@ impl Query for BoardThen<'_> {
 
     fn instructing(&self) -> Option<&StackItem> {
         self.q.instructing()
+    }
+
+    fn activation_under_way(&self) -> Option<ActivationUnderWay> {
+        self.q.activation_under_way()
     }
 
     fn effect_controller(&self) -> Option<PlayerId> {
@@ -1527,8 +1614,12 @@ impl Query for BoardThen<'_> {
         self.q.can_attach_to(attachment, host)
     }
 
-    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId) -> bool {
-        self.q.enchanting_forbidden(host, aura)
+    fn enchanting_forbidden(&self, host: ObjectId, aura: ObjectId, attaching: bool) -> bool {
+        self.q.enchanting_forbidden(host, aura, attaching)
+    }
+
+    fn ability_giver(&self, asker: &Asker) -> Option<ObjectId> {
+        self.q.ability_giver(asker)
     }
 
     fn can_untap(&self, permanent: ObjectId) -> bool {
@@ -1537,6 +1628,10 @@ impl Query for BoardThen<'_> {
 
     fn goaders(&self, creature: ObjectId) -> Vec<PlayerId> {
         self.q.goaders(creature)
+    }
+
+    fn colorless_as_damage_source(&self, source: ObjectId, colors: ColorSet) -> bool {
+        self.q.colorless_as_damage_source(source, colors)
     }
 
     fn has_granted_way(&self, card: ObjectId) -> bool {
@@ -1561,6 +1656,10 @@ impl Query for BoardThen<'_> {
 
     fn event_data(&self) -> [u32; 2] {
         self.q.event_data()
+    }
+
+    fn delayed_chosen(&self) -> Option<ChosenValue> {
+        self.q.delayed_chosen()
     }
 
     fn slot_opponent(&self) -> Option<PlayerId> {
@@ -1701,10 +1800,13 @@ fn that_mana_spent(cx: &Cx, rider: u32, event: &Event) -> u32 {
 }
 
 /// Every triggered ability this event triggers (CR 603.2).
-/// Ask the event of the watched object, but ask the creating ability's conditions of its actual source.
+/// Ask the event of the watched object, but ask the creating ability's conditions of its actual source. A "whenever [event] this
+/// turn" ability (`ThisTurn`) made about a player or object (Great Train Heist's "that player") tells its `matches` which, as
+/// the `event_subject` (CR 603.7c).
 pub(crate) fn delayed_fires(q: &dyn Query, d: &cantrip_state::Delayed, t: &TriggeredDef, asker: &Asker, event: &Event) -> Option<Fired> {
-    let own = crate::resolve::Given { q, earlier: &[], subject: Target::None, slot_player: None, gift: false, x: None, data: [u32::MAX; 2],
-        text: d.words.map(|w| (d.watched(), w)) };
+    let about = if d.when == DelayedWhen::ThisTurn { d.subject } else { Target::None };
+    let own = crate::resolve::Given { q, earlier: &[], subject: about, slot_player: None, gift: false, x: None, data: [u32::MAX; 2],
+        text: d.words.map(|w| (d.watched(), w)), chosen: d.chosen };
     if d.when == DelayedWhen::WatchingThisTurn {
         let source_asker = Asker { source: d.source, ..*asker };
         let source_text = crate::resolve::Given { text: d.words.map(|w| (d.source, w)), ..own };
@@ -1726,12 +1828,12 @@ pub fn collect_triggers(cx: &mut Cx, event: &Event, before: Option<Before>, star
 /// that function everywhere wherever they are. A "one or more" ability (CR 603.2c) triggers once for the batch, its
 /// members the subjects of the events it matched; a limited one ("triggers only N times each turn", no numbered rule; CR 603.2h is "do this only once each turn") stops triggering once it has used up its
 /// turn, a triggering that happens being noted in the history.
-/// With `CANTRIP_VERIFY`: every permanent's stored controller is what layer 2 says (`layers::control_order`), outside an
+/// With `CANTRIP_VERIFY`: every permanent's stored controller is what layer 2 says (`ops::control_settled`), outside an
 /// instruction that holds settling - a write path that skipped a settle is found here. Checked where triggers are looked
 /// for, where state-based actions are checked, and before each question put to a player.
 pub(crate) fn verify_control(cx: &Cx) {
     if crate::layers::verifying() && cx.s().settle_held.get() == 0 && crate::ops::control_may_change(cx) {
-        for (id, controller, _) in crate::layers::control_order(cx.cards(), cx.s(), &cx.g.log) {
+        for (id, controller, _) in crate::ops::control_settled(cx).0 {
             if cx.s().obj(id).zone.is(ZoneKind::Battlefield) {
                 assert_eq!(cx.s().obj(id).controller, controller, "{id:?}'s stored controller is not what layer 2 says");
             }
@@ -1770,11 +1872,13 @@ pub fn collect_batch(cx: &mut Cx, events: &[Event], before: Option<Before>, star
         let mut found: Found = Vec::new();
         let mut statics = TriggerStatics::new(before);
         statics.before_effects = then.filter(|t| t.taken).map(|t| t.trigger_effects.as_slice());
+        statics.before_then = then.filter(|t| t.taken);
         for event in events {
             let mask = EventMask::of(event);
             if mask.0 == 0 {
                 continue;
             }
+            let from = found.len();
             // Whether every player could see the object of a zone change as it moved (`looks_back`).
             let seen = matches!(event, Event::ZoneChange { old, .. } if seen_by_all.contains(old));
             // The players' inherent triggered abilities (CR 725.2, 726.2, 702.179d), which no object has.
@@ -1801,10 +1905,19 @@ pub fn collect_batch(cx: &mut Cx, events: &[Event], before: Option<Before>, star
             // An emblem's triggered abilities function in the command zone (CR 114.4), which it never leaves, so it is there
             // both before the event and after it: its look-back abilities (a "whenever a creature dies"; CR 603.10a) and the
             // others alike are asked of it, each once, the look-back ones judged by what stopped or multiplied triggering
-            // before the event (`TriggerStatics`), as any other's are.
+            // before the event (`TriggerStatics`), as any other's are. A card there (a commander) is asked only if its text has
+            // a triggered ability that functions there (`CardTable::functions_elsewhere`, CR 113.6b: eminence), as a card in
+            // another zone is.
             if !cx.s().zone(Zone::COMMAND).is_empty() {
                 let mut later: Found = Vec::new();
+                let asked = |cx: &Cx, id: ObjectId| {
+                    let (cards, obj) = (cx.cards(), cx.s().obj(id));
+                    cards.is_emblem(obj) || cards.texts(cx.s(), obj).any(|c| cards.functions_elsewhere[c.0 as usize].contains(ZoneKind::Command))
+                };
                 for id in cx.s().zone(Zone::COMMAND).to_vec() {
+                    if !asked(cx, id) {
+                        continue;
+                    }
                     consider(cx, id, true, false, event, seen, mask, &mut statics, &mut found, Some(&mut later), None, board);
                 }
                 found.append(&mut later);
@@ -1827,6 +1940,7 @@ pub fn collect_batch(cx: &mut Cx, events: &[Event], before: Option<Before>, star
                         x: None,
                         data: [u32::MAX; 2],
                         text: d.words.map(|w| (d.source, w)),
+                        chosen: d.chosen,
                     };
                     // One that looks back is asked of the game as it was just before the events (CR 603.10a, `BoardThen`).
                     let group_leaves = d.when == DelayedWhen::AnyOfObjectsLeaves;
@@ -1848,9 +1962,9 @@ pub fn collect_batch(cx: &mut Cx, events: &[Event], before: Option<Before>, star
                     if d.when.is_event()
                         && times > 0
                         && let AbilityDef::Triggered(t) = cx.cards().ability(d.ability)
-                        // A delayed triggered mana ability never goes on the stack: it resolves as the mana ability that
-                        // triggered it does (CR 605.1b, 605.4a), in `tapped_for_mana`.
-                        && !t.mana_ability
+                        // A delayed triggered mana ability whose event arises from a mana ability never goes on the stack: it
+                        // resolves as the mana ability that triggered it does (CR 605.1b, 605.4a), in `activation_triggers`.
+                        && !(t.mana_ability && cx.within_mana_ability())
                         && (group_leaves || t.listens.intersects(mask))
                         && let Some(fired) = (if group_leaves {
                             // This mode's event is fixed by the rules, not by the delayed effect definition.
@@ -1874,20 +1988,22 @@ pub fn collect_batch(cx: &mut Cx, events: &[Event], before: Option<Before>, star
                                     def: t,
                                     permanent: false,
                                     looks_back,
+                                    // "When any of them leaves" is the rules' own event; any other is its condition's.
+                                    condition: (!group_leaves).then_some(&|e: &Event| delayed_fires(own, &d, t, &asker, e).is_some()),
                                 },
                             ))
                     {
                         for _ in 1..times {
                             found.push((
-                                PendingTrigger { event_amount: None, source: d.source, ability: d.ability, controller: d.controller,
+                                PendingTrigger { cause: None, event_amount: None, source: d.source, ability: d.ability, controller: d.controller,
                                     subject: fired.subject, data: fired.data, members: d.members, count: None, since: Some(d.since),
-                                    acquired: d.acquired, words: d.words },
+                                    acquired: d.acquired, words: d.words, chosen: d.chosen },
                                 t,
                                 Again::new(),
                             ));
                         }
                         found.push((
-                            PendingTrigger { event_amount: matched_damage_amount(t, event),
+                            PendingTrigger { cause: None, event_amount: matched_damage_amount(t, event),
                                 source: d.source,
                                 ability: d.ability,
                                 controller: d.controller,
@@ -1909,6 +2025,7 @@ pub fn collect_batch(cx: &mut Cx, events: &[Event], before: Option<Before>, star
                                 since: Some(d.since),
                                 acquired: d.acquired,
                                 words: d.words,
+                                chosen: d.chosen,
                             },
                             t,
                             Again::new(),
@@ -2002,14 +2119,26 @@ pub fn collect_batch(cx: &mut Cx, events: &[Event], before: Option<Before>, star
                             continue;
                         }
                         let looks_back = cx.cards().looks_back(ability, event, seen);
-                        let triggering = Triggering { source: id, controller, def: t, permanent: false, looks_back };
+                        // Its condition asked again as it was asked here (`Triggering::on_sacrifice`); a paid cost is the core's.
+                        let condition = |e: &Event| {
+                            let asker = Asker { instance: Some(AbilityInstance::triggered(ability)), source: id, controller: cx.s().obj(id).controller, by: by(), spell: false };
+                            t.fires(own, &asker, e).is_some()
+                        };
+                        let triggering = Triggering {
+                            source: id,
+                            controller,
+                            def: t,
+                            permanent: false,
+                            looks_back,
+                            condition: t.cast_option.is_none().then_some(&condition as &dyn Fn(&Event) -> bool),
+                        };
                         if statics.stop(cx, event, &triggering) {
                             continue;
                         }
                         let mut again = Again::new();
                         statics.additional(cx, event, &triggering, &mut again);
                         found.push((
-                            PendingTrigger { event_amount: matched_damage_amount(t, event),
+                            PendingTrigger { chosen: None, cause: None, event_amount: matched_damage_amount(t, event),
                                 source: id,
                                 ability,
                                 controller,
@@ -2026,6 +2155,10 @@ pub fn collect_batch(cx: &mut Cx, events: &[Event], before: Option<Before>, star
                         ));
                     }
                 }
+            }
+            // Each of these abilities triggered on this kind of event (`PendingTrigger::cause`).
+            for (trigger, _, _) in &mut found[from..] {
+                trigger.cause.get_or_insert(cantrip_state::TriggerCause { kind: mask.bit(), about_source: event.is_about(trigger.source) });
             }
         }
         found
@@ -2130,6 +2263,10 @@ pub fn collect_batch(cx: &mut Cx, events: &[Event], before: Option<Before>, star
                 };
                 trigger.members = cx.st().members_push(&objects);
             }
+            // A triggered mana ability an event of a mana ability triggered resolves as that ends (CR 605.4a): kept for it.
+            if def.mana_ability && cx.mana_trigger_found(trigger) {
+                continue;
+            }
             cx.st().trigger_push(trigger);
         }
     }
@@ -2225,6 +2362,7 @@ pub fn step_began(cx: &mut Cx, step: Step) {
             | DelayedWhen::WatchingThisTurn
             | DelayedWhen::UntilEvent
             | DelayedWhen::UntilNextTurnOf(_)
+            | DelayedWhen::ThroughNextTurnOf { .. }
             | DelayedWhen::NextThisTurn
             | DelayedWhen::WhenEvent
             | DelayedWhen::ThatMana(_)
@@ -2238,7 +2376,7 @@ pub fn step_began(cx: &mut Cx, step: Step) {
             } else {
                 at += 1;
             }
-            cx.st().trigger_push(PendingTrigger { event_amount: None, source: d.source, ability: d.ability, controller: d.controller, subject: d.subject, data: [0; 2], members: d.members, count: None, since: Some(d.since), acquired: d.acquired, words: d.words });
+            cx.st().trigger_push(PendingTrigger { cause: None, event_amount: None, source: d.source, ability: d.ability, controller: d.controller, subject: d.subject, data: [0; 2], members: d.members, count: None, since: Some(d.since), acquired: d.acquired, words: d.words, chosen: d.chosen });
         } else {
             at += 1;
         }

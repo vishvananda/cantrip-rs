@@ -56,8 +56,8 @@ pub struct TurnObs {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerObs {
     pub life: i32,
-    pub poison: u8,
-    pub energy: u8,
+    pub poison: u32,
+    pub energy: u32,
     pub lost: bool,
     pub lands_played: u32,
     pub mulligans: u8,
@@ -247,7 +247,7 @@ pub struct OptionObs {
     pub source: Ref,
     /// Which way of casting, which ability of the source.
     pub index: u8,
-    pub targets_required: u8,
+    pub targets_required: u32,
     pub targets_optional: bool,
     /// Who may be chosen for its targets, every slot together, sorted.
     pub target_candidates: Vec<Ref>,
@@ -345,9 +345,10 @@ pub struct DivisionObs {
 pub struct DestinationObs {
     /// 0 library top, 1 library bottom, 2 graveyard, 3 hand, 4 exile, 5 battlefield face down.
     pub kind: u8,
-    pub min: u8,
-    /// `u8::MAX` for "the rest".
-    pub max: u8,
+    /// Counts of cards, 32-bit as the engine's `Destination` has them (CR 107.1).
+    pub min: u32,
+    /// `u32::MAX` for "the rest".
+    pub max: u32,
     /// Whether it may take each card, index for index with the cards.
     pub eligible: Vec<bool>,
 }
@@ -372,16 +373,27 @@ pub enum AskKind {
     PayCosts { total: CostObs, remaining: CostObs, options: Vec<OptionObs>, mana_abilities: bool, announcing: bool, x: u32, x_most: u32, loyalty: bool, attackers: Vec<Ref>, life: u32 },
     /// "Unless pays" / "may pay" as it resolves: pay the whole cost or decline. `x` the X chosen so far where the payer
     /// chooses it.
-    UnlessPays { subject: Ref, total: CostObs, remaining: CostObs, life: u8, life_payable: bool, verb: String, options: Vec<OptionObs>, x: Option<u32>, x_most: u32 },
+    UnlessPays { subject: Ref, total: CostObs, remaining: CostObs, life: u32, life_payable: bool, verb: String, options: Vec<OptionObs>, x: Option<u32>, x_most: u32 },
     /// `count` (or up to) of `eligible` among `cards`. `purpose` the engine's name for why; `total` index for index with
     /// `eligible`.
-    ChooseCards { purpose: String, cards: Vec<Ref>, eligible: Vec<Ref>, count: u8, up_to: bool, total: Option<TotalObs> },
+    ChooseCards { purpose: String, cards: Vec<Ref>, eligible: Vec<Ref>, count: u32, up_to: bool, total: Option<TotalObs> },
     /// `least` to `count` of `candidates` (sorted), `total` index for index with them.
-    ChooseTarget { purpose: String, candidates: Vec<Ref>, optional: bool, least: u8, count: u8, any_number: bool, slot_player: Option<u8>, total: Option<TotalObs> },
-    /// Modes by index: `labels` says what each is.
-    ChooseModes { labels: Vec<String>, eligible: Vec<u8>, count: u8, at_most: u8, affordable: Vec<u8>, additional_cost: bool, repeat: bool },
+    ChooseTarget { purpose: String, candidates: Vec<Ref>, optional: bool, least: u32, count: u32, any_number: bool, slot_player: Option<u8>, total: Option<TotalObs> },
+    /// Modes by index: `labels` says what each is. `pawprints`, when not empty, is each mode's pawprint symbols (CR 700.2i),
+    /// and `at_most` then bounds their total.
+    ChooseModes {
+        labels: Vec<String>,
+        eligible: Vec<u8>,
+        count: u8,
+        at_most: u8,
+        affordable: Vec<u8>,
+        additional_cost: bool,
+        repeat: bool,
+        #[serde(default)]
+        pawprints: Vec<u8>,
+    },
     /// `count` colors of `choices` (bits W U B R G); `purpose` the engine's `ColorUse` number.
-    ChooseColors { choices: u8, count: u8, purpose: u8 },
+    ChooseColors { choices: u8, count: u32, purpose: u8 },
     /// A card name: from names supplied by the caller. `looked_at` the cards just seen; `kind` 0 any, 1 nonland, 2 land.
     ChooseName { looked_at: Vec<Ref>, suggestion: Option<String>, kind: u8 },
     /// One of these subtypes (the engine's numbers), sorted.
@@ -390,22 +402,21 @@ pub enum AskKind {
     ChoosePlayer { candidates: Vec<u8>, verb: String, amount: u32 },
     /// Any of `cards` whose powers (index for index) add up to `minimum`.
     TapForPower { purpose: String, cards: Vec<Ref>, powers: Vec<i32>, minimum: u8 },
-    CollectEvidence { cards: Vec<Ref>, values: Vec<u8>, minimum: u8 },
-    Craft { cards: Vec<Ref>, minimum: u8, maximum: u8 },
+    CollectEvidence { cards: Vec<Ref>, values: Vec<u32>, minimum: u32 },
+    Craft { cards: Vec<Ref>, minimum: u32, maximum: u32 },
     /// `total` counters from among the pools (sorted); with `up_to`, any number of them up to `total`, none included.
-    RemoveCounters { pools: Vec<CounterPoolObs>, total: u8, up_to: bool },
+    RemoveCounters { pools: Vec<CounterPoolObs>, total: u32, up_to: bool },
     /// A total divided among up to `max_targets` (0: any number) of `candidates`, each at least 1.
-    ChooseDividedTargets { candidates: Vec<Ref>, total: u32, max_targets: u8, optional: bool },
+    ChooseDividedTargets { candidates: Vec<Ref>, total: u32, max_targets: u32, optional: bool },
     /// Each of `eligible` attacks one of `defenders` or stays home. `requirements` how many of the requirements (CR 508.1d)
     /// each attack obeys (attacker, defender, how many; sorted, none for an attack that obeys none), of which a declaration
     /// obeys `most`. `costs` what an attack costs (attacker, defender, mana value of the cost); `can_pay` the most the seat
     /// can pay. `max_attackers` the most creatures that may attack each defender (CR 508.1c), index for index with
-    /// `defenders`; `u8::MAX` where nothing caps it. `barred` the attacks (attacker, defender; sorted) a restriction forbids
-    /// (CR 508.1c: "creatures with flying can't attack you"). `alone` the creatures (sorted) a static ability forbids to
-    /// attack alone (CR 508.1c: Pet Sehlat's "can't attack alone"): a declaration whose only attacker is one of them is
-    /// illegal. `sacrifices` the permanents attacks cost (sorted; Flooded Woodlands' lands): no permanent pays for two
+    /// `defenders`; `u32::MAX` where nothing caps it. `barred` the attacks (attacker, defender; sorted) a restriction forbids
+    /// (CR 508.1c: "creatures with flying can't attack you"). `sacrifices` the permanents attacks cost (sorted; Flooded Woodlands' lands): no permanent pays for two
     /// (CR 118.3), so a declaration whose parts can't each be given permanents of their own can't be paid, and is illegal
-    /// (CR 508.1j). `groups` the restrictions on how many creatures the whole declaration has (sorted; CR 506.5, 508.1c).
+    /// (CR 508.1j). `groups` the restrictions on how many creatures the whole declaration has (sorted; CR 506.5, 508.1c;
+    /// "can't attack alone" is one: the creature the subject, at least two members).
     DeclareAttackers {
         eligible: Vec<Ref>,
         defenders: Vec<Ref>,
@@ -413,11 +424,9 @@ pub enum AskKind {
         most: u32,
         costs: Vec<(Ref, Ref, u32)>,
         can_pay: u32,
-        max_attackers: Vec<u8>,
+        max_attackers: Vec<u32>,
         #[serde(default)]
         barred: Vec<(Ref, Ref)>,
-        #[serde(default)]
-        alone: Vec<Ref>,
         #[serde(default)]
         sacrifices: Vec<AttackSacrificeObs>,
         #[serde(default)]
@@ -427,22 +436,22 @@ pub enum AskKind {
     AssignCombatDamage { divisions: Vec<DivisionObs> },
     /// Each of `eligible` blocks one attacker of `allowed` or none - or, one listed in `capacities`, up to that many
     /// (`u32::MAX` for any number, CR 509.1a). `required` the blocks effects require if able, of which a declaration obeys
-    /// `most`; `min_blockers`/`max_blockers` each attacker's, index for index with `attackers`. `groups` the restrictions on
+    /// `most`; `min_blockers`/`max_blockers` each attacker's (`u32::MAX` for any number), index for index with `attackers`. `groups` the restrictions on
     /// how many creatures the whole declaration has (sorted; CR 509.1b), a creature blocking several one of them.
     DeclareBlockers {
         eligible: Vec<Ref>,
         attackers: Vec<Ref>,
         allowed: Vec<(Ref, Ref)>,
         required: Vec<(Ref, Ref)>,
-        most: u8,
-        min_blockers: Vec<u8>,
-        max_blockers: Vec<u8>,
+        most: u32,
+        min_blockers: Vec<u32>,
+        max_blockers: Vec<u32>,
         #[serde(default)]
         capacities: Vec<(Ref, u32)>,
         #[serde(default)]
         groups: Vec<CombatGroupObs>,
     },
-    DiscardToHandSize { count: u8, hand: Vec<Ref> },
+    DiscardToHandSize { count: u32, hand: Vec<Ref> },
     Mulligan { mulligans: u8 },
     ChooseStartingPlayer { candidates: Vec<u8> },
     /// The triggers to order, sorted canonically (by source, then which of its card's abilities, `abilities` index for
@@ -451,7 +460,7 @@ pub enum AskKind {
     /// The cards looked at, top first, each to one destination; or a shuffle where allowed.
     DistributeCards { cards: Vec<Ref>, destinations: Vec<DestinationObs>, may_shuffle: bool },
     /// `library` (sorted), `eligible` (sorted); `destination` the engine's `SearchDestination` number.
-    SearchLibrary { library: Vec<Ref>, eligible: Vec<Ref>, count: u8, optional: bool, destination: u8 },
+    SearchLibrary { library: Vec<Ref>, eligible: Vec<Ref>, count: u32, optional: bool, destination: u8 },
     /// Which replacement effect applies first: `sources` sorted (with their hints), the event's facts.
     ChooseReplacement { subject: Ref, life: Option<i32>, sources: Vec<Ref>, hints: Vec<String>, damage: Option<(Ref, Ref, u32)>, turn: bool, counters: Vec<(u16, i32)>, draw: bool },
     /// An inclusive numeric range, represented without enumerating its values.

@@ -14,7 +14,8 @@ use crate::{Cx, R, ops};
 /// enchant nothing (CR 303.4d). Judged without targeting, so hexproof does not matter. Not `attaching` - an attachment the
 /// state-based actions judge where it is (CR 704.5m-n) - an Aura is judged only against the protection that doesn't spare
 /// it (CR 702.16n, `Chars::protection_removes_aura`). An Aura is judged against what says the host can't be enchanted by it
-/// (CR 303.4: "can't be enchanted by other Auras", `layers::enchanting_forbidden`), attaching or attached alike.
+/// (CR 303.4, `layers::enchanting_forbidden`): "can't be enchanted by other Auras" attaching or attached alike, "can't be
+/// enchanted" that "doesn't remove Auras already attached" only attaching.
 pub fn host_allows(q: &dyn Query, attachment: ObjectId, host: ObjectId, attaching: bool) -> bool {
     let ac = q.chars(attachment);
     host_allows_as(q, attachment, &ac, q.controller(attachment), || q.mana_value(attachment), host, attaching)
@@ -69,7 +70,7 @@ fn kinds_allow(q: &dyn Query, ac: &Chars, asker: &Asker, host: Target, attaching
     if ac.has_subtype(Subtype::Aura) {
         return !ac.is(CardType::Creature)
             && enchants_allow(q, ac, asker, host)
-            && host.object().is_none_or(|h| !q.enchanting_forbidden(h, asker.source));
+            && host.object().is_none_or(|h| !q.enchanting_forbidden(h, asker.source, attaching));
     }
     equipment || fortification
 }
@@ -198,27 +199,13 @@ pub fn choose_aura_hosts(cx: &mut Cx, moves: &mut Vec<ops::Moving>) -> R<()> {
             continue;
         }
         let hosts = aura_hosts(cx, moves[i].id, &prospective.chars, e.controller, prospective.mana_value, &entering);
-        let chosen = match hosts.len() {
-            0 => {
+        let chosen = match choose_among_hosts(cx, moves[i].id, e.controller, hosts)? {
+            HostChoice::None => {
                 dropped.push(i);
                 continue;
             }
-            1 => hosts[0],
-            _ => {
-                let ask = RequestKind::ChooseTarget { replacing: None, label: "", slot_player: None, together: None,
-                    source: moves[i].id,
-                    purpose: Purpose::Attach,
-                    candidates: hosts,
-                    optional: false,
-                    least: 1,
-                    count: 1,
-                    any_number: false,
-                };
-                match cx.ask_core(e.controller, ask, false)? {
-                    Answer::Targets(t) if t.len() == 1 => t[0],
-                    _ => continue,
-                }
-            }
+            HostChoice::Unanswered => continue,
+            HostChoice::Host(host) => host,
         };
         e.attach = chosen.object();
         e.attach_player = chosen.player();
@@ -229,4 +216,35 @@ pub fn choose_aura_hosts(cx: &mut Cx, moves: &mut Vec<ops::Moving>) -> R<()> {
         moves.remove(i);
     }
     Ok(())
+}
+
+/// What `choose_among_hosts` came to: no legal host, one chosen, or a question the player left unanswered.
+pub(crate) enum HostChoice {
+    None,
+    Unanswered,
+    Host(Target),
+}
+
+/// The host an Aura entering without being cast enchants (CR 303.4f): the only one there is without asking, otherwise the one its
+/// controller chooses (no target, so hexproof does not matter). No host at all means it does not enter (CR 303.4g).
+pub(crate) fn choose_among_hosts(cx: &mut Cx, aura: ObjectId, controller: PlayerId, hosts: Vec<Target>) -> R<HostChoice> {
+    Ok(match hosts.len() {
+        0 => HostChoice::None,
+        1 => HostChoice::Host(hosts[0]),
+        _ => {
+            let ask = RequestKind::ChooseTarget { replacing: None, ability: None, label: "", slot_player: None, together: None,
+                source: aura,
+                purpose: Purpose::Attach,
+                candidates: hosts,
+                optional: false,
+                least: 1,
+                count: 1,
+                any_number: false,
+            };
+            match cx.ask_core(controller, ask, false)? {
+                Answer::Targets(t) if t.len() == 1 => HostChoice::Host(t[0]),
+                _ => HostChoice::Unanswered,
+            }
+        }
+    })
 }

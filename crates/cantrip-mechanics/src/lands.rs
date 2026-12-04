@@ -9,7 +9,7 @@
 
 use crate::library::{ask_may_search, find_to_battlefield, find_to_hand, find_to_top, search_to_battlefield, Find};
 use crate::select;
-use crate::{choose, effects, mana, tokens, triggers};
+use crate::{choose, effects, mana, targets, tokens, triggers};
 use cantrip_api::*;
 
 /// "A basic land card" (CR 205.4a, 305.6): a land card with the basic supertype, as the library search of every fetch below
@@ -95,6 +95,11 @@ pub fn chosen_color(q: &dyn Query, asker: &Asker) -> ColorSet {
     q.state().chosen_color(q.linked_to(asker)).map_or(ColorSet::NONE, ColorSet::of)
 }
 
+/// "{T}: Add one mana of the chosen color." (CR 605.1a, 106.5): the mana ability of every permanent that chooses a color as it
+/// enters (`chosen_color`). Crossroads Village, Heraldic Banner, Mirage Mesa, Night Market, Room of Refuge, Sunken Citadel,
+/// Tarnation Vista, Uncharted Haven and Valgavoth's Lair print it.
+pub const TAP_FOR_THE_CHOSEN_COLOR: AbilityDef = mana_ability(TAP, add_any_color(1), "{T}: Add one mana of the chosen color.").colors_from(chosen_color);
+
 /// "This land enters tapped unless you control a [land type]" (CR 614.12, 614.1d): read on the battlefield as it is while the land
 /// enters, so the land itself is not counted, through the layers (a land of any kind may have the type). Arena of Glory
 /// (Mountain), Castle Locthwain (Swamp) and Shifting Woodland (Forest) print it.
@@ -132,6 +137,21 @@ pub fn enters_tapped_unless_you_control_a_planeswalker(g: &mut dyn Game, enterin
         .into_iter()
         .any(|id| g.obj(id).became.is_none() && g.chars(id).is(CardType::Planeswalker));
     if !controls_planeswalker {
+        entering.tapped = true;
+    }
+    Ok(())
+}
+
+/// "This land enters tapped unless you control a legendary creature" (CR 614.12, 614.1d): read on the battlefield as it is while
+/// the land enters, through the layers; a legendary creature entering at the same time is not counted (the rulings), and only
+/// the controller's own creatures count, never an opponent's. The five legendary lands of The Lord of the Rings: Tales of
+/// Middle-earth print it (Minas Tirith, Rivendell, Barad-dûr, Mines of Moria, The Shire).
+pub fn enters_tapped_unless_you_control_a_legendary_creature(g: &mut dyn Game, entering: &mut Entering) -> Result<(), Suspend> {
+    let controls_legendary_creature = g
+        .permanents_of(entering.controller)
+        .into_iter()
+        .any(|id| g.obj(id).became.is_none() && g.chars(id).is(CardType::Creature) && g.chars(id).supertypes.legendary);
+    if !controls_legendary_creature {
         entering.tapped = true;
     }
     Ok(())
@@ -211,7 +231,7 @@ pub fn enters_tapped_unless_a_player_has_life_at_most<const N: i32>(g: &mut dyn 
 
 /// "This land enters tapped unless you have two or more opponents" (CR 614.1d): judged as the land enters, so in a duel it
 /// is tapped and in a multiplayer game it is not; a player eliminated before it enters is no longer an opponent. Morphic
-/// Pool, Sea of Clouds, Training Center and Vault of Champions print it.
+/// Pool, Rejuvenating Springs, Sea of Clouds, Training Center and Vault of Champions print it.
 pub fn enters_tapped_unless_two_or_more_opponents(g: &mut dyn Game, entering: &mut Entering) -> Result<(), Suspend> {
     if g.state().opponents(entering.controller).count() < 2 {
         entering.tapped = true;
@@ -233,8 +253,8 @@ pub fn enters_tapped_unless_you_control_either<const A: u16, const B: u16>(g: &m
 
 /// "As this land enters, you may reveal a [land type] or [land type] card from your hand. If you don't, this land enters
 /// tapped" (CR 614.1d, 701.20a): the player is asked whether to reveal, then which matching card, each type read through the
-/// land's words (CR 612.2). Foreboding Ruins, Fortified Village, Port Town and the Snarl cycle (Shineshadow, Frostboil,
-/// Furycalm, Vineglimmer) print it.
+/// land's words (CR 612.2). Choked Estuary, Foreboding Ruins, Fortified Village, Game Trail, Port Town and the Snarl cycle
+/// (Shineshadow, Frostboil, Furycalm, Vineglimmer) print it.
 pub fn enters_tapped_unless_you_reveal<const A: u16, const B: u16>(g: &mut dyn Game, entering: &mut Entering) -> Result<(), Suspend> {
     let (a, b) = (word(g, entering.object, A), word(g, entering.object, B));
     let controller = entering.controller;
@@ -450,6 +470,18 @@ pub const fn gain_land(a: Color, b: Color, text: &'static str) -> [AbilityDef; 2
     ]
 }
 
+/// A ping land's two abilities, damage trigger first: "When this land enters, it deals 1 damage to target opponent" (CR 603.6a,
+/// 120.3) and "{T}: Add {A} or {B}." (`text` is its full text), the color chosen as it resolves (CR 608.2d). With `enters:
+/// Some(mana::enters_tapped)` it is Abraded Bluffs, Bristling Backwoods, Creosote Heath, Eroded Canyon, Festering Gulch,
+/// Forlorn Flats, Jagged Barrens, Lonely Arroyo, Lush Oasis and Soured Springs, the Desert cycle of Outlaws of Thunder Junction.
+pub const fn ping_land(a: Color, b: Color, text: &'static str) -> [AbilityDef; 2] {
+    [
+        triggered(triggers::THIS_ENTERS, effects::damage_first_target::<1>, "When this land enters, it deals 1 damage to target opponent.")
+            .targets(&[targets::OPPONENT]),
+        mana_ability(TAP, add_one_of(&[a, b]), text),
+    ]
+}
+
 /// "This land doesn't untap during your untap step if it has a depletion counter on it." (CR 502.3, 122.1): the card's
 /// `untap_bans` entry. Land Cap, Lava Tubes, River Delta, Timberline Ridge and Veldt print it.
 pub fn depletion_prevents_untap(q: &dyn Query, asker: &Asker, id: ObjectId) -> bool {
@@ -537,6 +569,22 @@ pub const fn sacrifice_for_two_counters(cost_text: &'static str, target: &'stati
 /// triome. Raffine's Tower and Savai Triome print it.
 pub const TRIOME_CYCLING: AbilityDef = triggers::cycling(mana("{3}"), "Cycling {3} ({3}, Discard this card: Draw a card.)");
 
+fn discover_4(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
+    crate::discover::discover(g, item.controller, 4)?;
+    Ok(())
+}
+
+/// A Hidden land's two abilities, mana ability first (CR 605.1a, 602.5d, 701.57a): "{T}: Add {A}." (`mana_text` is its full
+/// text) and "{4}{A}, {T}, Sacrifice this land: Discover 4. Activate only as a sorcery." (`text` is its full text, `cost_text` "{4}{A}, {T}"
+/// with its mana and the tap, the sacrifice added here). With `enters: Some(mana::enters_tapped)` it is Hidden Cataract, Hidden Courtyard, Hidden Necropolis, Hidden
+/// Nursery and Hidden Volcano.
+pub const fn discover_land(a: Mana, mana_text: &'static str, cost_text: &'static str, text: &'static str) -> [AbilityDef; 2] {
+    [
+        mana_ability(TAP, add(a), mana_text),
+        ability(cost(cost_text).and(SACRIFICE_THIS), discover_4, text).sorcery_speed(),
+    ]
+}
+
 /// The surveil lands' "When this land enters, surveil 1" (CR 701.25): with `enters: Some(mana::enters_tapped)`, Meticulous
 /// Archive and Undercity Sewers.
 pub const SURVEIL_LAND: AbilityDef = triggered(triggers::THIS_ENTERS, |g, item| effects::surveil(g, item, 1), "When this land enters, surveil 1.");
@@ -577,10 +625,21 @@ fn add_two_of<const COLORS: u8>(g: &mut dyn Game, asker: &Asker, _: Option<Color
     Ok(())
 }
 
-/// A horizon land's other ability: "{1}, {T}, Sacrifice this land: Draw a card." (`text` is its full text, with the land's
-/// name). Horizon Canopy, Fiery Islet and Cryptic Caves (with its own restriction) print it.
-pub const fn sacrifice_to_draw(text: &'static str) -> AbilityDef {
-    ability(cost("{1}, {T}").and(SACRIFICE_THIS), |g, item| effects::draw(g, item, 1), text)
+/// A land's "{N}, {T}, Sacrifice this land: Draw a card." (CR 602.2, 118.3): `mana_and_tap` is the cost before the sacrifice,
+/// `text` the full text, with the land's name when it prints one. The horizon lands (`{1}`: Horizon Canopy, Fiery Islet, Cryptic
+/// Caves with its own restriction) and the lands of `sacrifice_draw_land` (`{4}`) print it.
+pub const fn sacrifice_to_draw(mana_and_tap: Cost, text: &'static str) -> AbilityDef {
+    ability(mana_and_tap.and(SACRIFICE_THIS), |g, item| effects::draw(g, item, 1), text)
+}
+
+/// A sacrifice-draw land's two abilities: "{T}: Add {A} or {B}." (`text` is its full text) and "{4}, {T}, Sacrifice this land:
+/// Draw a card.". With `enters: Some(mana::enters_tapped)` it is Sun-Blessed Peak, Airship Engine Room, Boiling Rock Prison,
+/// Foggy Bottom Swamp, Kyoshi Village, Meditation Pools, Misty Palms Oasis, North Pole Gates, Omashu City and Serpent's Pass.
+pub const fn sacrifice_draw_land(a: Color, b: Color, text: &'static str) -> [AbilityDef; 2] {
+    [
+        mana_ability(TAP, add_one_of(&[a, b]), text),
+        sacrifice_to_draw(cost("{4}, {T}"), "{4}, {T}, Sacrifice this land: Draw a card."),
+    ]
 }
 
 fn controls_either<const A: u16, const B2: u16>(q: &dyn Query, asker: &Asker) -> bool {
@@ -613,6 +672,22 @@ pub fn becomes_creature_until_end_of_turn(
     subtype: Subtype,
     keywords: Keywords,
 ) {
+    becomes_creature_with_ability_until_end_of_turn(g, item, (power, toughness), colors, subtype, keywords, None);
+}
+
+/// A manland's animation that also gives the land one of the card's own abilities for the turn (CR 613.1f): "Until end of turn,
+/// this land becomes a P/T [colors] [subtype] creature with \"[ability]\". It's still a land." `ability` is that ability, a
+/// `CardDef::delayed` entry of the card (`AbilityRef::delayed`). Restless Spire, Hall of Storm Giants, Hive of the Eye Tyrant and Den
+/// of the Bugbear print it.
+pub fn becomes_creature_with_ability_until_end_of_turn(
+    g: &mut dyn Game,
+    item: &StackItem,
+    (power, toughness): (i32, i32),
+    colors: ColorSet,
+    subtype: Subtype,
+    keywords: Keywords,
+    ability: Option<AbilityRef>,
+) {
     let words = g.words(item.object);
     let animation = crate::Animation {
         power,
@@ -623,7 +698,7 @@ pub fn becomes_creature_until_end_of_turn(
         all_creature_types: false,
         replaces_creature_types: false,
         keywords,
-        ability: None,
+        ability,
     };
     crate::animate(g, item.object, item.object, &animation, Duration::EndOfTurn);
 }

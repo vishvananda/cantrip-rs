@@ -15,6 +15,17 @@ pub fn targets_fight(g: &mut dyn Game, item: &StackItem, first: usize, second: u
     }
 }
 
+/// "[This creature] fights up to one [other] target creature" (CR 701.14a-b, 608.2b) as a whole effect: the ability's first target,
+/// if one was chosen and is still legal as it resolves, fights the source; the fight does nothing unless both are still creatures
+/// on the battlefield (a source that left and came back is a new object, CR 400.7). Mind Meanderer, Wolverine, Fierce Fighter,
+/// Clive, Ifrit's Dominant's chapter I and Agatha's Champion print it.
+pub fn this_fights_first_target(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
+    if let Some(prey) = targets::object(g, item, 0) {
+        g.fight(item.object, prey);
+    }
+    Ok(())
+}
+
 const THIS_MAY_FIGHT: Question = Question::new("Fight", "have {source} fight that creature?", "Chosen as the ability resolves", "Fight", "Don't");
 
 /// "You may have [this creature] fight [that creature]" (CR 701.14a-b, 608.2d): the source's controller chooses as the ability
@@ -24,6 +35,21 @@ pub fn may_have_this_fight(g: &mut dyn Game, item: &StackItem, prey: ObjectId) -
     if crate::effects::ask_may(g, item.controller, item.object, Purpose::Ask(&THIS_MAY_FIGHT))? {
         g.fight(item.object, prey);
     }
+    Ok(())
+}
+
+/// "[This creature] fights [up to one] target creature [an opponent controls / you don't control]. If that creature would die this turn,
+/// exile it instead" (CR 701.14, 614.1a, 608.2b): the exile replacement is the ability's own effect on the target, made whether or not
+/// the fight happens, so with the source no longer a creature on the battlefield nothing fights (CR 701.14b) and the target is still
+/// exiled if it dies this turn (the Faunsbane Troll ruling). The replacement is the card's first granted replacement
+/// (`EXILE_INSTEAD_OF_DYING`). With no target, or one no longer legal, nothing happens. Mawloc and Faunsbane Troll print it.
+pub fn this_fights_target_exiling_it_if_it_would_die(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
+    if item.target_count == 0 || !g.target_legal(item, 0) {
+        return Ok(());
+    }
+    let Target::Object(prey) = item.target(0) else { return Ok(()) };
+    crate::replacements::exile_if_it_would_die(g, item, 0, prey);
+    g.fight(item.object, prey);
     Ok(())
 }
 
@@ -131,7 +157,7 @@ pub fn first_target_bites_second(g: &mut dyn Game, item: &StackItem) -> Result<(
 /// "One or two target creatures you control each deal damage equal to their power to target creature an opponent controls"
 /// (CR 120.2, 120.3, 120.4b, 608.2b): the targets before the last are the sources, the last the recipient. The powers are read as
 /// this resolves and all the damage is dealt together; a source that is no longer a legal target deals none, and with the
-/// recipient illegal nothing is dealt. Common Goal and Terrific Team-Up print it.
+/// recipient illegal nothing is dealt. Common Goal, Graceful Takedown and Terrific Team-Up print it.
 pub fn targets_each_bite_last(g: &mut dyn Game, item: &StackItem) {
     let recipient_slot = item.target_count as usize - 1;
     let Some(recipient) = targets::object(g, item, recipient_slot) else { return };

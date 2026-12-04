@@ -67,6 +67,16 @@ pub type Enters = fn(&mut dyn Game, &mut Entering) -> Result<(), Suspend>;
 /// Olag, Ludevic's Hubris's "it becomes a copy of a creature card exiled with it" print it.
 pub type AsTransforms = fn(&mut dyn Game, &Asker) -> Result<(), Suspend>;
 
+/// "As this [permanent] is turned face up, ..." (CR 708.11): "If a face-down permanent would have an 'As [this permanent] is turned
+/// face up . . .' ability after it's turned face up, that ability is applied while that permanent is being turned face up, not
+/// afterward." A static ability of the card it is once face up (`CardDef::as_turned_face_up`), read as the permanent would have it
+/// then - so a permanent that would have lost all its abilities has none (CR 613.1f) - and applied by the core as part of turning
+/// it up, whatever rule, spell or ability turns it up (`Game::turn_face_up`, the special actions of morph and disguise), before
+/// the `Event::TurnedFaceUp` it is part of, so "whenever this is turned face up" sees what it did. `asker` is the permanent and its
+/// controller, the ability's "you". It asks nothing. Bubble Smuggler (four +1/+1 counters) and Hooded Hydra (five) print it, as
+/// megamorph (CR 702.37b) does for one.
+pub type AsTurnedFaceUp = fn(&mut dyn Game, &Asker);
+
 /// A permanent about to enter the battlefield, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entering {
@@ -486,6 +496,15 @@ pub struct CostDelta {
     /// applied (118.7e: `Label::ReduceAs`), after any hybrid symbol of the cost it could meet is announced (601.2b:
     /// `Label::PayHybridAs`).
     pub less: ManaCost,
+    /// Colored mana taken off that "reduces only the amount of colored mana you pay" (Morophon, the Boundless; Bard Class,
+    /// Edgewalker, Ragemonger; "reduces only the amount of blue mana you pay", the Defiler cycle), by color, W U B R G: up to
+    /// that many of each color's mana of the total cost, and never generic mana - the wording sets aside CR 118.7b-c, so
+    /// what the cost has too little of that color for is not taken off anything (Bard Class's ruling: {2}{G} costs {2}).
+    /// A symbol of the cost the player announces as that color (CR 601.2b: a hybrid {W/U} as {W}, a {2/W} as {W}, a {W/P}
+    /// paid with mana) is that color's mana in the total cost and is taken off (Morophon's ruling: {2}{W/U}{W/U} announced as
+    /// {2}{W}{U} costs {2}). Applied with the other reductions, after every increase (CR 601.2f), and before the reductions
+    /// that may take generic mana instead, the order of reductions that leaves the player the least to pay.
+    pub less_colored: [u32; 5],
     /// The least mana the total cost comes to (CR 601.2f: "once the total cost is determined, any effects that directly
     /// affect the total cost are applied"): "each spell that would cost less than three mana to cast costs three mana to
     /// cast" (Trinisphere). Applied after every increase and every reduction, by generic mana making up the difference, the
@@ -495,12 +514,12 @@ pub struct CostDelta {
     /// control cost {1} less to activate. This effect can't reduce the mana in that cost to less than one mana" (Forensic
     /// Gadgeteer, Zirda, the Dawnwaker). Applied to the cost every other increase and reduction has left, together, and
     /// leaving at least one mana where there was any; 0 for none.
-    pub less_to_one: u8,
+    pub less_to_one: u32,
 }
 
 impl CostDelta {
     /// No change.
-    pub const NONE: CostDelta = CostDelta { more: ManaCost::ZERO, less: ManaCost::ZERO, life: 0, at_least: 0, less_to_one: 0 };
+    pub const NONE: CostDelta = CostDelta { more: ManaCost::ZERO, less: ManaCost::ZERO, less_colored: [0; 5], life: 0, at_least: 0, less_to_one: 0 };
 
     /// "Costs {n} more": `n` generic mana added.
     pub const fn more(n: u32) -> CostDelta {
@@ -527,8 +546,15 @@ impl CostDelta {
         CostDelta { less: mana, ..CostDelta::NONE }
     }
 
+    /// "Costs {W}{U}{B}{R}{G} less to cast. This effect reduces only the amount of colored mana you pay" (`less_colored`):
+    /// the colored symbols of `mana`, W U B R G; anything else in it is not read.
+    pub const fn less_colored_only(mana: ManaCost) -> CostDelta {
+        let s = mana.symbols;
+        CostDelta { less_colored: [s[0], s[1], s[2], s[3], s[4]], ..CostDelta::NONE }
+    }
+
     /// "Costs {n} less ... can't reduce the mana in that cost to less than one mana" (`less_to_one`).
-    pub const fn less_to_one(n: u8) -> CostDelta {
+    pub const fn less_to_one(n: u32) -> CostDelta {
         CostDelta { less_to_one: n, ..CostDelta::NONE }
     }
 
@@ -604,10 +630,13 @@ pub struct LastingCostChange {
 /// those of the face it would be cast as.
 pub type PayWithGrant = fn(&dyn Query, ObjectId, PlayerId, ObjectId) -> PayWith;
 
-/// A static ability that lets a player pay a different mana cost rather than an activated ability's (CR 118.9, 602.2b),
-/// by the permanent `source` that has it: the cost they may pay instead for `activator` activating the ability `def` of
-/// `permanent`, or none. "You may pay {0} rather than pay the equip cost of the first equip ability you activate during
-/// each of your turns": Forge Anew. Each one that applies is an activation of its own (`ActionOption::paid_by`).
+/// A static ability that lets a player pay a cost of mana rather than an activated ability's activation cost (CR 118.9,
+/// 602.2b: the activation cost is an ability's analog of a spell's mana cost), by the permanent `source` that has it: the
+/// cost they may pay instead for `activator` activating the ability `def` of `permanent`, or none. It is paid rather than
+/// the whole activation cost, its parts other than mana and any choice among ways of paying it (`ActivatedDef::cost_choice`)
+/// included: "You may pay {0} rather than pay the equip cost of the first equip ability you activate during each of your
+/// turns" (Forge Anew) leaves Dissection Tools' "Equip—Sacrifice a creature" unpaid. Each one that applies is an
+/// activation of its own (`ActionOption::paid_by`).
 pub type AbilityAlternative = fn(&dyn Query, &Asker, PlayerId, ObjectId, &ActivatedDef) -> Option<ManaCost>;
 
 /// A mana ability's effect: it resolves at once, never on the stack (CR 605.3). The color is the one chosen for an
@@ -767,6 +796,18 @@ impl Asker {
     pub fn asked_ability(&self) -> Option<AbilityRef> {
         self.instance.map(|i| i.ability)
     }
+
+    /// Which spell or ability this is, as it targets (`TargetingForbid`, `Targeter`): a spell, the face of its card it is
+    /// on the stack as (`CardTable::current`: the half or Adventure cast, the card a copy of a spell copies, CR 707.10,
+    /// 709.3, 715.3) as `AbilityRef::spell`; an ability, the ability itself (`instance`), whatever object has it or had it.
+    /// The engine names it on every asker it judges targets with; `None` for an ability asked without it (a card's own
+    /// question of what its source could target).
+    pub fn targeting(&self, cards: &CardTable, state: &GameState) -> Option<AbilityRef> {
+        if self.spell {
+            return Some(AbilityRef::spell(cards.current(state.obj(self.source))));
+        }
+        self.instance.map(|i| i.ability)
+    }
 }
 
 /// One target slot (CR 115.1).
@@ -778,10 +819,11 @@ pub struct TargetSpec {
     /// What the slot is for, said to the player choosing it: "Spell or permanent to return to its owner's hand". Empty when the card's one slot says
     /// it all. "{player}" stands for the opponent whose slot it is (`EACH_OPPONENT`).
     pub label: &'static str,
-    /// "If this spell was kicked, instead choose ..." (CR 702.33a, 601.2b-c): the slot's smallest and largest number of
-    /// targets when the spell or the ability's source was kicked, in place of `min` and `max`. The kicker is announced
-    /// before the targets are chosen, so the slot is asked once it is known (`TargetSpec::when_kicked`).
-    pub if_kicked: Option<(u32, u32)>,
+    /// "If this spell was kicked, instead choose ..." (CR 702.33a, 601.2b-c) or "If this spell was bargained, ..." (CR
+    /// 702.166a): the slot's smallest and largest number of targets when the spell was kicked or bargained (its optional
+    /// additional cost paid), or the ability's source was kicked, in place of `min` and `max`. The cost is announced before the
+    /// targets are chosen, so the slot is asked once it is known (`TargetSpec::when_paid`).
+    pub if_paid: Option<(u32, u32)>,
     /// "If the gift was promised, instead choose ..." (CR 702.174a, 601.2b-c): the slot's smallest and largest number of
     /// targets when the spell's gift was promised, in place of `min` and `max`. The gift is announced before the targets
     /// are chosen (CR 702.174m), so the slot is asked once it is known (`TargetSpec::when_promised`).
@@ -857,11 +899,12 @@ impl TargetSpec {
         self.min > 0 && self.min != TargetSpec::COUNTED
     }
 
-    /// The slot as it is chosen for a spell or source kicked `kicked` times: with the bounds `if_kicked` gives when it
-    /// was kicked (CR 702.33a, 601.2c), otherwise as printed.
-    pub const fn when_kicked(self, kicked: u8) -> TargetSpec {
-        match self.if_kicked {
-            Some((min, max)) if kicked > 0 => TargetSpec { min, max, if_kicked: None, ..self },
+    /// The slot as it is chosen for a spell or source whose optional additional cost was paid `paid` times (a kicker's
+    /// times kicked, or 1 for a bargain): with the bounds `if_paid` gives when it was (CR 702.33a, 702.166a, 601.2c),
+    /// otherwise as printed.
+    pub const fn when_paid(self, paid: u32) -> TargetSpec {
+        match self.if_paid {
+            Some((min, max)) if paid > 0 => TargetSpec { min, max, if_paid: None, ..self },
             _ => self,
         }
     }
@@ -913,6 +956,12 @@ pub struct Cost {
     /// whoever controls it, since only a sacrifice is limited to the payer's permanents (CR 701.21a); an ability no permanent
     /// gave can't pay it.
     pub exile_granter: bool,
+    /// "Tap [the card that gives this ability]" in an ability another permanent gives (CR 201.5a, 118.3, 701.26a): Fishing
+    /// Pole's "{1}, {T}, Tap Fishing Pole", which the Pole gives the equipped creature. Paid by tapping the permanent the
+    /// activation names as what gave the ability (`ActionOption::granted_by`), while it is on the battlefield and untapped -
+    /// whoever controls it, since only a sacrifice is limited to the payer's permanents - and with no summoning-sickness
+    /// limit, which only the {T} symbol has (CR 302.6); an ability no permanent gave can't pay it.
+    pub tap_granter: bool,
     /// Discard this card (cycling, CR 702.29a).
     pub discard_self: bool,
     /// Choose this many permanents you control that pass the filter, and sacrifice them, return them to their owners'
@@ -982,6 +1031,12 @@ pub struct Cost {
     /// Unattach this Equipment (CR 701.3d, 118.3): payable only while it is attached to something, since a cost that
     /// changes nothing cannot be paid.
     pub unattach_self: bool,
+    /// "Reveal the creature type you chose" (CR 118.3, 701.20a): the creature type this permanent's ability chose in secret
+    /// (`Game::remember_secret_subtype`), shown to all as the ability is put on the stack. Payable only by the player who chose
+    /// it, and only while the permanent is the one that chose it. Kept on the ability (`StackItem::choice`, read with
+    /// `StackItem::announced_type`) for its resolution, which is no longer where the choice was kept if the cost sacrificed
+    /// the permanent (CR 608.2h, 400.7). A kind of cost that only an activated ability has.
+    pub reveal_secret_type: bool,
     /// Return this permanent to its owner's hand (CR 118.3): payable only while it is on the battlefield.
     pub return_self: bool,
     /// Put this card into its owner's library as a cost (CR 118.3): the source must still be present when the cost is paid.
@@ -992,7 +1047,11 @@ pub struct Cost {
     pub discard_hand: bool,
     /// Collect evidence N (CR 701.59a): exile cards with total mana value N or more from your graveyard, other than the
     /// source, chosen as the cost is chosen.
-    pub collect_evidence: u8,
+    pub collect_evidence: u32,
+    /// "Collect evidence X" as a resolving payment asks it (CR 701.59a, 107.3f: "you may collect evidence X", `Game::may_pay_x`):
+    /// collect evidence of the X the payer chooses as they pay, `collect_evidence` then that X. Collecting evidence 0 exiles
+    /// nothing and is still collecting evidence (Incinerator of the Guilty's ruling). Not a spell's or an activated ability's.
+    pub collect_evidence_x: bool,
     /// "Exile any number of [color] cards from your graveyard with N or more [color] mana symbols among their mana costs"
     /// (Baron Helmut Zemo's boast): cards of the color, other than the source, chosen as the cost is chosen (CR 601.2h by way
     /// of 602.2b), their symbols counted as devotion counts them (CR 700.5). The same choice as collect evidence, whose total
@@ -1033,6 +1092,10 @@ pub struct Cost {
     /// graveyard", chosen as the cost is chosen (CR 601.2h by way of 602.2b) and exiled as it is paid, together with
     /// the source when the cost also exiles it (`exile_self`). Only an activated ability's cost carries it.
     pub materials: Option<&'static Materials>,
+    /// This cost is a way to forage (CR 701.61a): paying it is foraging, and the payer's foraging is recorded once it is
+    /// paid (`Event::Foraged`), for "whenever you forage", whether the forage is a cost or what resolves (`Game::may_pay`).
+    /// `cantrip_mechanics::forage` sets it on both of its ways.
+    pub forage: bool,
 }
 
 /// What a craft ability exiles besides its source (CR 702.167a): `count` objects, or `count` or more, from among the
@@ -1123,6 +1186,45 @@ pub enum VariableCost {
     /// tapped as a tap cost of X of them (`Cost::tap_untapped`). The filter names the untapped permanents. Secluded
     /// Starforge, Glacian, Merchant's Dockhand. Not a mana ability's (Hazel of the Rootbloom's): `mana_ability` refuses it.
     TapX(ObjectFilter),
+    /// An activated ability's cost that takes objects whose measure is X, X announced as the ability is activated (CR 107.3a,
+    /// 601.2b by way of 602.2b: "Exile X artifact cards from your graveyard", "Sacrifice a creature you control with mana value
+    /// X", "Exile one or more other artifacts you control with total mana value X"). X is the ability's X (`StackItem::x`, one
+    /// value for every X of it, CR 107.3i), which its effect and targets read. Which objects pay is chosen as the
+    /// cost is paid (CR 601.2h), the measure read then; X is announced up to what the candidates could measure, and a value
+    /// they can't make (no creature of that mana value) is an announcement that can't be paid, taken back (CR 733.1).
+    Measured(MeasuredCost),
+}
+
+/// What a [`VariableCost::Measured`] cost does with the objects it takes, and from where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostTake {
+    /// "Sacrifice [permanents] you control" (CR 701.21).
+    Sacrifice,
+    /// "Exile [permanents] you control" (CR 118.3).
+    ExilePermanents,
+    /// "Exile [cards] from your graveyard" (CR 118.3).
+    ExileFromGraveyard,
+}
+
+/// What the objects a [`VariableCost::Measured`] cost takes must come to, X being what was announced or chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostMeasure {
+    /// X objects (CR 107.3a): "Exile X artifact cards from your graveyard".
+    Count,
+    /// One object with mana value X (CR 202.3): "Sacrifice a creature you control with mana value X". An {X} in the mana cost of
+    /// an object that is not a spell is 0 (CR 107.3g), which `Query::chars` already has.
+    ManaValue,
+    /// One or more objects with total mana value X: "Exile one or more other artifacts you control with total mana value X".
+    TotalManaValue,
+}
+
+/// `VariableCost::Measured`: take objects of the payer's that pass `filter` (the source asking, `Asker::source`: "other than
+/// this creature" is the filter's), the way `take` says, to the total `measure` says.
+#[derive(Clone, Copy)]
+pub struct MeasuredCost {
+    pub take: CostTake,
+    pub filter: ObjectFilter,
+    pub measure: CostMeasure,
 }
 
 /// Candidate and complete-set rules for a resolving exile cost (CR 118.11, 118.12). Tetravus supplies its linked
@@ -1146,6 +1248,11 @@ impl VariableCost {
             VariableCost::BlightX => "the number of -1/-1 counters you put on a creature you control",
             VariableCost::TapX(_) => "the number of permanents you tap",
             VariableCost::SacrificeX(_) | VariableCost::SacrificeOneOrMore(_) => "the number of permanents you sacrifice",
+            VariableCost::Measured(m) => match m.measure {
+                CostMeasure::Count => "the number of objects you take",
+                CostMeasure::ManaValue => "the mana value of the object you take",
+                CostMeasure::TotalManaValue => "the total mana value of the objects you take",
+            },
             _ => "",
         }
     }
@@ -1204,14 +1311,31 @@ pub struct PermanentCost {
     /// chosen once the mana is paid, so one tapped for mana while paying may be among them (Spider-Sense's ruling,
     /// 2025-09-19).
     pub tapped: bool,
+    /// A rule of the permanents chosen together (CR 601.2h, 118.3): "sacrifice three artifact tokens with different names" is
+    /// `select::DIFFERENT_NAMES`, the set rule target slots and searches use. The permanents are chosen as one group in a
+    /// question that carries the rule (`RequestKind::ChooseCards`), and the cost is payable only when its eligible permanents
+    /// hold a group it allows. Only a cost of one atomic part (no `components`), not of tapped permanents, has one. Held by
+    /// reference, a `const` part promoted to a static, so a `Cost`, copied with every payment, stays the size it was.
+    pub together: Option<&'static Part>,
 }
 
 impl Cost {
+    /// Whether a part of the cost names the permanent that gave the ability (CR 201.5a): sacrificing, exiling or tapping it.
+    /// Such a cost can be paid only by an activation that names what gave it (`ActionOption::granted_by`).
+    pub const fn names_granter(&self) -> bool {
+        self.sacrifice_granter || self.exile_granter || self.tap_granter
+    }
+
     /// Whether the cost is mana and permanents to tap or remove and nothing else (CR 118.3): the parts a spell's optional cost
     /// an ability gave it (`TriggeredDef::cast_option`) pays. Judged by `is_tap_only`, which names every part of a cost.
     pub fn is_mana_and_permanents_only(&self) -> bool {
         Cost { components: &[], mana: ManaCost::ZERO, tap: true, permanents: None, tap_permanents: false, ..*self }.is_tap_only()
             && self.components.iter().all(Cost::is_mana_and_permanents_only)
+    }
+
+    /// Whether the cost is mana and nothing else (CR 118.1, 202.1): judged by `is_tap_only`, which names every part of a cost.
+    pub fn is_mana_only(&self) -> bool {
+        Cost { mana: ManaCost::ZERO, tap: true, ..*self }.is_tap_only()
     }
 
     /// Whether the cost is {T} and nothing else (CR 107.5): what a basic land's mana ability costs. Every part is named, so
@@ -1225,6 +1349,7 @@ impl Cost {
             sacrifice_self,
             sacrifice_granter,
             exile_granter,
+            tap_granter,
             discard_self,
             permanents,
             loyalty,
@@ -1248,11 +1373,13 @@ impl Cost {
             exile_from_hand_for_less,
             tap_permanents,
             unattach_self,
+            reveal_secret_type,
             return_self,
             put_self_into_library,
             variable,
             discard_hand,
             collect_evidence,
+            collect_evidence_x,
             exile_symbols,
             behold,
             behold_exile,
@@ -1261,6 +1388,7 @@ impl Cost {
             blight,
             tap_to_reduce,
             materials,
+            forage,
         } = *self;
         components.is_empty() && tap && mana.is_zero() && mana.x == 0
             && waterbend.is_zero()
@@ -1268,6 +1396,7 @@ impl Cost {
             && !sacrifice_self
             && !sacrifice_granter
             && !exile_granter
+            && !tap_granter
             && !discard_self
             && permanents.is_none()
             && loyalty.is_none()
@@ -1291,11 +1420,13 @@ impl Cost {
             && exile_from_hand_for_less.is_none()
             && !tap_permanents
             && !unattach_self
+            && !reveal_secret_type
             && !return_self
             && put_self_into_library.is_none()
             && variable.is_none()
             && !discard_hand
             && collect_evidence == 0
+            && !collect_evidence_x
             && exile_symbols.is_none()
             && behold.is_none()
             && !behold_exile
@@ -1304,6 +1435,7 @@ impl Cost {
             && blight == 0
             && !tap_to_reduce
             && materials.is_none()
+            && !forage
     }
 
     /// This cost paid `n` times over (escalate, CR 702.120a, once for each mode beyond the first): its mana, life,
@@ -1364,6 +1496,9 @@ impl Cost {
         let mut i = 0;
         while i < components.len() {
             let mut part = components[i];
+            // A permanents cost chosen under a rule of the group (`PermanentCost::together`) is one atomic part: the
+            // components' payment chooses each of their permanents apart and would not see it.
+            if let Some(p) = part.permanents { assert!(p.together.is_none(), "a permanents cost under a rule of the group is a cost of one part"); }
             // Permanent components are intentionally kept separately: combining their counts would discard their
             // filters and the identity of each payment. Other costs still contribute to their shared totals.
             part.permanents = None;
@@ -1410,6 +1545,7 @@ impl Cost {
         c.sacrifice_self |= other.sacrifice_self;
         c.sacrifice_granter |= other.sacrifice_granter;
         c.exile_granter |= other.exile_granter;
+        c.tap_granter |= other.tap_granter;
         c.discard_self |= other.discard_self;
         c.exile_self |= other.exile_self;
         if c.put_self_into_library.is_none() {
@@ -1472,6 +1608,7 @@ impl Cost {
                 }, "two permanent costs exclude different objects");
                 // Nor are permanents sacrificed and permanents exiled.
                 assert!(a.action as u8 == b.action as u8, "two permanent costs that do different things with them");
+                assert!(a.together.is_none() && b.together.is_none(), "two permanent costs, one of them chosen under a rule of the group");
                 Some(PermanentCost { count: a.count + b.count, ..a })
             }
             (None, b) => b,
@@ -1481,13 +1618,16 @@ impl Cost {
             c.tap_creatures = other.tap_creatures;
         }
         c.exert |= other.exert;
+        c.forage |= other.forage;
         c.unattach_self |= other.unattach_self;
+        c.reveal_secret_type |= other.reveal_secret_type;
         c.return_self |= other.return_self;
         if c.variable.is_none() {
             c.variable = other.variable;
         }
         c.discard_hand |= other.discard_hand;
         c.collect_evidence += other.collect_evidence;
+        c.collect_evidence_x |= other.collect_evidence_x;
         c.exile_symbols = match (self.exile_symbols, other.exile_symbols) {
             (Some((a, n)), Some((b, m))) => {
                 assert!(a as u8 == b as u8, "two exiles counting symbols of different colors can't be combined");
@@ -1529,6 +1669,7 @@ impl Cost {
             sacrifice_self: false,
             sacrifice_granter: false,
             exile_granter: false,
+            tap_granter: false,
             discard_self: false,
             permanents: None,
             loyalty: None,
@@ -1553,11 +1694,13 @@ impl Cost {
             tap_permanents: false,
 
             unattach_self: false,
+            reveal_secret_type: false,
             return_self: false,
             put_self_into_library: None,
             variable: None,
             discard_hand: false,
             collect_evidence: 0,
+            collect_evidence_x: false,
             exile_symbols: None,
             behold: None,
             behold_exile: false,
@@ -1566,6 +1709,7 @@ impl Cost {
             blight: 0,
             tap_to_reduce: false,
             materials: None,
+            forage: false,
         };
 
     /// "Waterbend {N}" (CR 701.67a-b): `generic` generic mana, each of which an untapped artifact or creature tapped may pay, and
@@ -1584,27 +1728,33 @@ impl Cost {
     }
 
     pub const fn sacrifice(count: u32, filter: ObjectFilter) -> Cost {
-        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::Sacrifice, tapped: false, excluded: None }), ..Cost::NONE }
+        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::Sacrifice, tapped: false, excluded: None, together: None }), ..Cost::NONE }
+    }
+
+    /// Sacrifice `count` permanents you control that pass the filter and, together, `rule` (CR 601.2h, 118.3): "Sacrifice three
+    /// artifact tokens with different names" is `Cost::sacrifice_together(3, artifact_token, &DIFFERENT_NAMES)`.
+    pub const fn sacrifice_together(count: u32, filter: ObjectFilter, rule: &'static Part) -> Cost {
+        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::Sacrifice, tapped: false, excluded: None, together: Some(rule) }), ..Cost::NONE }
     }
 
     /// Tap `count` untapped permanents you control that pass the filter, as a cost (CR 118.3).
     pub const fn tap_untapped(count: u32, filter: ObjectFilter) -> Cost {
-        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::Sacrifice, tapped: false, excluded: None }), tap_permanents: true, ..Cost::NONE }
+        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::Sacrifice, tapped: false, excluded: None, together: None }), tap_permanents: true, ..Cost::NONE }
     }
 
     pub const fn return_to_hand(count: u32, filter: ObjectFilter) -> Cost {
-        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::ReturnToHand, tapped: false, excluded: None }), ..Cost::NONE }
+        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::ReturnToHand, tapped: false, excluded: None, together: None }), ..Cost::NONE }
     }
 
     /// Return `count` tapped permanents you control that pass the filter to their owners' hands (web-slinging, CR
     /// 702.188a): chosen once the mana is paid (`PermanentCost::tapped`).
     pub const fn return_tapped_to_hand(count: u32, filter: ObjectFilter) -> Cost {
-        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::ReturnToHand, tapped: true, excluded: None }), ..Cost::NONE }
+        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::ReturnToHand, tapped: true, excluded: None, together: None }), ..Cost::NONE }
     }
 
     /// Exile `count` permanents you control that pass the filter, as a cost (CR 118.3): "Exile a creature you control".
     pub const fn exile_permanents(count: u32, filter: ObjectFilter) -> Cost {
-        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::Exile, tapped: false, excluded: None }), ..Cost::NONE }
+        Cost { permanents: Some(PermanentCost { count, filter, action: PermanentAction::Exile, tapped: false, excluded: None, together: None }), ..Cost::NONE }
     }
 
     pub const fn mana(mana: ManaCost) -> Cost {
@@ -1780,11 +1930,16 @@ pub struct ActivatedDef {
     /// other ability of a card in hand. Set by the keyword's shared mechanics (`ninjutsu::ninjutsu`), never by a card, and
     /// held to the words by `cantrip-cards/tests/ninjutsu_matches_oracle.rs`.
     pub ninjutsu: bool,
-    /// "Sacrifice an artifact or discard a nonland card" (CR 601.2b, 602.2b, 118.3): the part of the cost that names a choice
-    /// between ways of paying, one of which the player chooses as the ability is announced, before X and its targets; it is
-    /// paid with `cost`, the two together. A way that can't be paid is not offered, and a lone one is taken without asking. None
-    /// has mana (`cantrip-engine`'s tests refuse one), since the cost is judged for being afforded before a way is chosen.
-    /// Empty when the cost names no choice. A spell's is `CardDef::additional_choice`.
+    /// "Sacrifice an artifact or discard a nonland card", "Pay {3} or discard a card" (CR 601.2b, 602.2b, 118.3): the part of
+    /// the cost that names a choice between ways of paying, one of which the player chooses as the ability is announced,
+    /// before X and its targets; it is paid with `cost`, the two together. A way may be or include mana: that mana is part
+    /// of the activation cost, so of the total determined once the targets are announced, with what increases or reduces
+    /// it (CR 601.2f), paid with the rest after mana abilities (CR 601.2g-h). The ability is offered only where some way
+    /// could be paid, its mana included; a way whose parts other than mana can't be paid is not offered, and a lone one is
+    /// taken without asking. An alternative cost (`CardDef::ability_alternatives`, CR 118.9) is paid rather than the whole
+    /// cost, so no way is chosen. A way has no {X} and no X life (`cantrip-engine`'s tests refuse one). A mana ability names one as any
+    /// ability does (CR 605.3a, `activate_mana_as`; Thornvault Forager's "{T}, Forage"), but a special action names none
+    /// (`cantrip-cards/tests/no_cost_choice_on_special_actions.rs`). Empty when the cost names no choice. A spell's is `CardDef::additional_choice`.
     pub cost_choice: &'static [ExtraCost],
     /// "X can't be 0" (CR 107.3a, 601.2b by way of 602.2b): the X of its activation cost is announced as 1 or more, and it is
     /// offered only where it could be paid with X as 1 (Lair of the Hydra, Helm of Obedience, Aladdin's Lamp).
@@ -1936,7 +2091,6 @@ impl TriggeredDef {
         subject_chooses_targets: false,
         ward: false,
         flanking: false,
-        on_sacrifice: false,
         attack_option: None,
         attack_condition: None,
         cast_option: None,
@@ -2037,9 +2191,11 @@ pub struct TriggeredDef {
     /// With `once_per_batch`: events of the batch whose `data[1]` differ are different batches, each triggering it once (CR 603.2c):
     /// "whenever one or more cards are put into a library" is one for each library (Wan Shi Tong, All-Knowing).
     pub batch_by_data: bool,
-    /// A triggered mana ability (CR 605.1b): it triggers on the tapping of a permanent for mana (`Event::TappedForMana`) and resolves at
-    /// once, not on the stack, as part of the mana ability that triggered it (CR 605.4a). `matches` is asked of every permanent that has
-    /// one; `effect` adds the mana.
+    /// A triggered mana ability (CR 605.1b): one whose event arises from the activation or resolution of an activated mana ability
+    /// - a permanent's being tapped for mana (`Event::TappedForMana`), a sacrifice that paid the mana ability's cost (Crime
+    /// Novelist's) - resolves at once, not on the stack, as part of the mana ability that triggered it (CR 605.4a). `matches` is
+    /// asked of every permanent that has one; `effect` adds the mana. Where the same kind of event arises elsewhere (an artifact
+    /// sacrificed for a Clue's ability) it is no mana ability and waits on the stack as any triggered ability does.
     pub mana_ability: bool,
     /// Its effect can produce mana if resolving now (CR 106.7). This identifies capability without changing
     /// whether it uses the stack (CR 605.1b), or making its trigger event happen.
@@ -2103,10 +2259,6 @@ pub struct TriggeredDef {
     pub ward: bool,
     /// A flanking ability (CR 702.25a): "a creature without flanking" asks whether a creature has one (`Query::triggered_ability`).
     pub flanking: bool,
-    /// Its trigger event is a player sacrificing a permanent (CR 701.21a), not the zone change the sacrifice causes: "whenever
-    /// you sacrifice a land" (Baloth Prime, Tireless Tracker). A rule that stops a creature dying from causing abilities to
-    /// trigger leaves it alone (Hushbringer's rulings: "whenever you sacrifice a creature" still triggers).
-    pub on_sacrifice: bool,
     /// The optional cost to attack (CR 508.1g) this ability is linked to (CR 607.2h): enlist's (CR 702.154a-b), or "you may
     /// exert this creature as it attacks" (CR 701.43d). The static ability that offers the cost and this "when you do"
     /// ability are kept as one, so each instance of the pair offers its own cost and triggers only on its own payment (CR
@@ -2153,6 +2305,22 @@ pub enum AbilityDef {
     BlockAllowance(BlockAllowanceDef),
     /// Parameterized banding keyword (CR 702.22), held in the ordinary ability slots.
     BandsWithOthers(BandsWithOthersDef),
+    /// A static ability an effect or another static ability gives an object that makes triggered abilities trigger an additional
+    /// time (CR 603.2d, 613.1f): "Equipped creature has 'If a creature dying causes a triggered ability of this creature or an
+    /// emblem you own to trigger, that ability triggers an additional time.'" It is one of a card's `delayed` list
+    /// (`granted_additional_trigger`), and applies while the object has it among its abilities on the battlefield, with that
+    /// object as its source and its controller as the rule's "you": a later "loses all abilities" takes it (CR 613.7). A
+    /// holder leaving the battlefield with the event still has it for an ability that looks back (CR 603.10a).
+    TriggersAgain(TriggersAgainDef),
+    /// A way of casting cards an object is given (CR 613.1f, 601.3, 604.1): a static ability of the kind a card prints in its
+    /// `granted_ways`, one of a card's `delayed` list (`granted_way`) - Exploration Broodship's 8+ striation's "Once during each
+    /// of your turns, you may cast a permanent spell from your graveyard by sacrificing a land in addition to paying its other
+    /// costs" (CR 721.2b). An effect gives it with `EffectKind::AddAbility`, or a static ability gives it as it gives any
+    /// ability; the object has it among its abilities from layer 6 on, so a later "loses all abilities" takes it and one
+    /// older leaves it (CR 613.7, 613.6), and it ends with the effect. While a permanent has it, it gives the way as a printed
+    /// one does (`actions::granted_ways_of`), named by this `AbilityRef::delayed` (`Grant`); the indices it holds
+    /// (`gains`, `end_step_rider`, `spell_replacement`) are of the same card's lists.
+    GrantedWay(GrantedWay),
 }
 
 /// The named quality of "bands with other [quality]". The quality describes
@@ -2190,6 +2358,14 @@ pub struct RegenerationBanDef {
     pub text: &'static str,
 }
 
+/// A rule that makes abilities trigger again, as an ability an object is given (`AbilityDef::TriggersAgain`): the rule, asked as a
+/// printed `CardDef::additional_triggers` entry is, and the quoted text that gives it.
+#[derive(Clone, Copy)]
+pub struct TriggersAgainDef {
+    pub rule: AdditionalTrigger,
+    pub text: &'static str,
+}
+
 /// A play rule as an ability an object is given (`AbilityDef::PlayRule`): the rule, and the quoted text that gives it.
 #[derive(Clone, Copy)]
 pub struct PlayRuleDef {
@@ -2207,6 +2383,8 @@ impl AbilityDef {
             AbilityDef::RegenerationBan(ban) => ban.text,
             AbilityDef::BlockAllowance(allowance) => allowance.text,
             AbilityDef::BandsWithOthers(bands) => bands.text,
+            AbilityDef::TriggersAgain(again) => again.text,
+            AbilityDef::GrantedWay(way) => way.text,
         }
     }
 }
@@ -2285,6 +2463,11 @@ pub struct WayDef {
     /// The cost a face-down permanent of this card is turned face up for, as a special action, where its way casts it face
     /// down: the morph, megamorph or disguise cost (CR 702.37e, 702.168d). `Cost::NONE` for every other way.
     pub turn_up: Cost,
+    /// What changes `turn_up` where the card says so of its own cost: "This cost is reduced by {1} for each instant and sorcery
+    /// card in your graveyard" after Fugitive Codebreaker's disguise cost (CR 702.168a, 118.7), asked as a face-down permanent
+    /// of the card is turned face up (CR 702.37e, 702.168d) - the cost it states, which the special action pays - and for no
+    /// other cost of the permanent or the spell (`WayDef::turn_up_change`).
+    pub turn_up_change: Option<CostChange>,
 }
 
 #[derive(Clone, Copy)]
@@ -2351,18 +2534,23 @@ pub struct OptionalCost {
     /// many times this instance's was paid as its first datum (`Event::PaidRepeatedly`, CR 702.56b). A cost of mana only
     /// (`repeated`).
     pub repeatable: bool,
+    /// Paying it is using the card's own "you may cast this spell as though it had flash if you pay [cost] more to cast it"
+    /// (CR 601.2b, 702.8, 307.5): the spell may be cast whenever its caster could cast an instant, but only if they pay it; at a
+    /// time it could be cast anyway it may be paid or not as any optional cost is (the rulings), and it is no mana cost and so
+    /// no part of the mana value (CR 202.3). The spell is `paid` once, as for any optional cost.
+    pub flash: bool,
 }
 
 impl OptionalCost {
     /// An optional additional cost that is not a kicker.
     pub const fn new(cost: Cost) -> OptionalCost {
-        OptionalCost { cost, kicker: false, repeatable: false }
+        OptionalCost { cost, kicker: false, repeatable: false, flash: false }
     }
 
     /// An optional additional cost of `mana` that may be paid any number of times (CR 702.56a), an object giving a spell
     /// replicate: paid with the other costs, and counted for its instance alone (CR 702.56b).
     pub const fn repeated(mana: ManaCost) -> OptionalCost {
-        OptionalCost { cost: Cost { mana, ..Cost::NONE }, kicker: false, repeatable: true }
+        OptionalCost { cost: Cost { mana, ..Cost::NONE }, kicker: false, repeatable: true, flash: false }
     }
 }
 
@@ -2374,6 +2562,9 @@ pub struct ModeDef {
     pub targets: &'static [TargetSpec],
     pub effect: Effect,
     pub cost: ManaCost,
+    /// How many pawprint symbols ({P}) the mode is listed with (CR 107.18, 700.2i), 0 for a mode with a bullet point. Only a
+    /// modal with a pawprint budget (`ModalDef::pawprints`) reads it.
+    pub pawprints: u8,
 }
 
 /// Modes chosen as a spell is cast or an ability activated (CR 601.2b, 602.2b, 700.2): between `min` and `max` of
@@ -2408,6 +2599,9 @@ pub struct ModalDef {
     pub up_to_if: Option<(ModeCondition, u8)>,
     /// An instruction common to every mode, done once after the chosen modes on all of the item's targets (`ModalDef::shared`).
     pub shared: Option<Effect>,
+    /// "Choose up to N {P} worth of modes" (CR 700.2i): the modes chosen may list N pawprint symbols together at most
+    /// (`ModeDef::pawprints`), any number of modes, none too. 0 for a modal without pawprints, whose `min` and `max` count modes.
+    pub pawprints: u8,
 }
 
 impl ModalDef {
@@ -2464,6 +2658,17 @@ impl ModalDef {
     /// How many modes a mask chooses, repeats included.
     pub fn chosen(&self, mask: u32) -> u8 {
         (0..self.modes.len()).map(|i| self.times(mask, i)).fold(0u8, u8::saturating_add)
+    }
+
+    /// How many pawprint symbols the modes a mask chooses list together, each as often as it is chosen (CR 700.2i).
+    pub fn pawprints_of(&self, mask: u32) -> u32 {
+        (0..self.modes.len()).map(|i| u32::from(self.times(mask, i)) * u32::from(self.modes[i].pawprints)).sum()
+    }
+
+    /// The pawprints of each mode, for a question of the modes (`RequestKind::ChooseModes::pawprints`): empty for a modal
+    /// without a pawprint budget.
+    pub fn pawprint_weights(&self) -> Vec<u8> {
+        if self.pawprints == 0 { Vec::new() } else { self.modes.iter().map(|m| m.pawprints).collect() }
     }
 }
 
@@ -2575,6 +2780,19 @@ pub struct GrantedWay {
     /// their other costs"). Added to the spell's total cost as the cast is made, beside any alternative cost the card is cast
     /// for; a total its caster can't pay is not offered (CR 119.4, 601.2h). `Cost::NONE` for none.
     pub additional: Cost,
+    /// What is owed on top of the cost, as `additional` is, where it is one of several ways of paying (CR 601.2b, 118.8): "by
+    /// foraging in addition to paying their other costs" (Osteomancer Adept; forage is exiling three cards from a graveyard or
+    /// sacrificing a Food, CR 701.61a). The caster chooses one they can pay as the spell is announced, as for
+    /// `CardDef::additional_choice`; a cast where none can be paid is not offered. Empty for none.
+    pub additional_choice: &'static [ExtraCost],
+    /// "If you cast a spell this way, it is a [subtype] in addition to its other types" (CR 205.1b, 613.1d, 611.2a): the layer
+    /// effects the core puts on the spell as it is cast by the way, for as long as it is that object and on the permanent it
+    /// becomes (CR 400.7a, `carry_effects`) - "the creature spell will be a Vampire in addition to its other types while on the
+    /// stack. The resulting creature will be a Vampire" (The Tomb of Aclazotz's ruling). A rule of how the spell was cast, as
+    /// `spell_replacement` is: it applies though the permanent that gave the way is gone. Each is written with the printed
+    /// words; the core reads them through the words of the text that gives the way (CR 612.2, `EffectKind::worded`). Empty
+    /// for none.
+    pub spell_effects: &'static [EffectKind],
 }
 
 impl GrantedWay {
@@ -2594,6 +2812,8 @@ impl GrantedWay {
         enters_attacking: false,
         end_step_rider: None,
         additional: Cost::NONE,
+        additional_choice: &[],
+        spell_effects: &[],
     };
 }
 
@@ -2704,8 +2924,9 @@ pub struct ExileCast {
     /// symbol of what a cast by it costs, and a {C} symbol still takes colorless mana (`ManaCost::paid_with_any_color`), as a
     /// play permission's `PlayGrant::any_color` pays. Tibalt, Cosmic Impostor's emblem.
     pub any_color: bool,
-    /// "You may play" rather than "cast" (CR 305.1): a land card it allows may be played from exile, as one of the player's
-    /// land plays, at the time the rules let them play a land. The Temporal Anchor, Nightveil Specter, Valgavoth, Terror Eater.
+    /// "You may play" rather than "cast" (CR 305.1): a land card it allows may be played from exile (or, for a card's own permission with `from` the graveyard, from
+    /// there), as one of the player's land plays, at the time the rules let them play a land. The Temporal Anchor, Nightveil
+    /// Specter, Valgavoth, Terror Eater; Oscorp Industries' mayhem from the graveyard.
     pub lands: bool,
     /// "If you cast a spell this way, pay life equal to its mana value rather than pay its mana cost" (CR 118.9, 119.4): the one
     /// alternative cost a cast by it may be made for (CR 118.9a); an X in its cost is 0 (CR 107.3), and additional costs are
@@ -2715,6 +2936,12 @@ pub struct ExileCast {
     /// `Some(ManaCost::ZERO)` for none. As a play permission's `PlayGrant::instead` does. It is the one alternative cost of the
     /// cast (CR 118.9a); an X in the cost is 0 (CR 107.3b), and additional costs are still paid (CR 118.8). Maralen, Fae Ascendant.
     pub instead: Option<ManaCost>,
+    /// "If you cast a spell this way, [it is replaced]" (CR 614.1a, 614.1c), as `GrantedWay::spell_replacement` is a granted
+    /// way's: the index in the card's `granted_replacements` of a replacement effect about the spell cast by the permission,
+    /// which the core makes as the spell is put on the stack (CR 601.2a), controlled by the permanent's controller then. A rule
+    /// of how the spell was cast, it applies whether or not the permanent is still there as the spell resolves (Intrepid
+    /// Paleontologist's ruling, as Kess's and Lier's): "that creature enters with a finality counter on it". `None` for none.
+    pub spell_replacement: Option<u8>,
 }
 
 /// A static ability of a permanent that gives cards in a hand miracle (CR 702.94a): "each instant and sorcery card in your
@@ -2954,6 +3181,10 @@ pub enum LastingRuleKind {
     /// (`static_rules::lasting_rules_barring_attacks`). Chronomantic Escape's "until your next turn, creatures can't attack
     /// you".
     CantAttackYou,
+    /// "Can't attack you or planeswalkers you control" (CR 508.1c): `CantAttackYou` and the planeswalkers that player controls
+    /// too, read under their current controller and types as attackers are declared. Battles stay attackable. Sandswirl
+    /// Wanderglyph's "they can't attack you or planeswalkers you control this turn".
+    CantAttackYouOrPlaneswalkers,
     /// "[That player] can't play [that card]" (CR 101.2, 601.3, 305.1, 701.18b): the player the rule's words named (its `about`,
     /// `Target::Player`) may not cast a card the set takes in as a spell or play it as a land, from wherever it is and by
     /// whatever lets them - a restriction takes precedence over every permission (CR 101.2). Another player an effect lets play
@@ -3155,6 +3386,16 @@ pub enum TargetingRuleKind {
     /// one object leave no Aura it may have, and the two remove each other. Consecrate Land and Anti-Magic Aura print it
     /// (`cantrip_mechanics::attach::ENCHANTED_NO_OTHER_AURAS`).
     NoOtherAuras,
+    /// "[They] can't be enchanted. This effect doesn't remove Auras already attached to [them]" (CR 303.4: "Other effects can
+    /// limit what a permanent can be enchanted by"; the wording of CR 702.16n): the objects it names can't become enchanted -
+    /// by any Aura, the rule's source included - and nothing more. An Aura entering attached to one, an Aura spell resolving
+    /// included, does not enter (CR 303.4f, 303.4i), and one on the battlefield does not move onto it (CR 303.4j, 701.3b); as
+    /// with `NoOtherAuras`, an Aura spell may still target it (CR 303.4a, 115.1b, 702.5a). An Aura already attached stays,
+    /// however and whenever it became attached - while the rule did not name the object, or before the rule's source
+    /// arrived - and is not put into its owner's graveyard (CR 303.4c, 704.5m do not apply). "Attaching" an Aura to the object
+    /// it is already attached to does nothing (CR 701.3b), so nothing here is asked of it. Guardian Beast prints it, for its
+    /// controller's noncreature artifacts while it is untapped.
+    NoNewAuras,
 }
 
 /// The rule of a `TargetingRuleKind::Forbid`: asked of the static ability's source, the spell or ability that would
@@ -3162,9 +3403,128 @@ pub enum TargetingRuleKind {
 /// itself, or the ability's source as it is now or as it last existed (CR 608.2b, 113.7a) - read as the targets are chosen
 /// and again as it resolves. True when it can't target. A color word it reads is read through the words of the static
 /// ability's source (CR 612.1, `LayerQuery::words`).
+///
+/// Which spell or ability it is - not only what its source is - is `Asker::targeting`: the face of the card the spell is, or
+/// the very ability (its card and its place in that card's list), wherever the targets are judged - chosen as it is cast,
+/// activated or put on the stack triggered, changed or chosen anew for a copy (CR 115.7, 707.10c), and again as it resolves
+/// (CR 608.2b), its source gone or not. A rule that refuses particular spells and abilities by name names them with
+/// [`Targeter`]: "This creature can't be the target of spells that can target only Walls or of abilities that can target
+/// only Walls" (Wall of Shadows) lists the ones that can. The function reads the game too (`LayerQuery`), so a category no
+/// keyword has - a quality of the spell's mana value, its modes, its controller's history - is the card's to write here.
 pub type TargetingForbid = fn(&dyn LayerQuery, ObjectId, &Asker, &Chars) -> bool;
 
-/// A static ability that changes targeting rules - or, for an Aura, what may enchant (`TargetingRuleKind::NoOtherAuras`) - for
+/// One spell or one ability of a card, as another card's targeting rule names it (`TargetingForbid`, `Asker::targeting`):
+/// the spell a card - or the face, split half or Adventure it is cast as (CR 709.3, 715.3, 712.8) - is, or one ability its
+/// card prints, named by that card's definition and the ability's own text. Named through the definition (`&super::tunnel::CARD`)
+/// and the text, never a bare index: the ability is found in the card's `abilities` (or `delayed`) as the static that holds
+/// the name is compiled, and a text that names no ability of that card, or more than one, fails the build - so an ability
+/// reordered, reworded or removed in its card's file is never silently another one.
+///
+/// It is the ability wherever it is: printed on its card, on a copy of the card (CR 707.2), given to another object by an
+/// effect that grants that card's abilities (CR 613.1f: Koh, the Face Stealer, Necrotic Ooze), or on the stack after its
+/// source has left (CR 113.7a), and a copy of the spell or ability (CR 707.10). A spell is the face it is cast as - on the
+/// stack, a copy of it too - so a card's whole spell is named by its definition and each half by its half's.
+///
+/// ```
+/// use cantrip_api::*;
+/// fn nothing(_: &mut dyn Game, _: &StackItem) -> Result<(), Suspend> { Ok(()) }
+/// static TEAM: CardDef = CardDef { abilities: &[ability(TAP, nothing, "{T}: Destroy target Wall.")], ..CardDef::BLANK };
+/// static NAMED: Targeter = Targeter::ability(&TEAM, "{T}: Destroy target Wall.");
+/// ```
+///
+/// A text the card has no ability with does not build:
+///
+/// ```compile_fail
+/// use cantrip_api::*;
+/// fn nothing(_: &mut dyn Game, _: &StackItem) -> Result<(), Suspend> { Ok(()) }
+/// static TEAM: CardDef = CardDef { abilities: &[ability(TAP, nothing, "{T}: Destroy target Wall.")], ..CardDef::BLANK };
+/// static NAMED: Targeter = Targeter::ability(&TEAM, "{T}: Destroy target Walls.");
+/// ```
+#[derive(Clone, Copy)]
+pub struct Targeter {
+    card: &'static CardDef,
+    /// The ability as `AbilityRef::index` numbers it: its place in `abilities`, or `DELAYED` past it in `delayed`; for the
+    /// spell, `AbilityRef::SPELL`.
+    index: u8,
+}
+
+impl Targeter {
+    /// The spell `card` is - a card, or the face, half or Adventure of one it is cast as.
+    pub const fn spell(card: &'static CardDef) -> Targeter {
+        Targeter { card, index: AbilityRef::SPELL }
+    }
+
+    /// The ability of `card` whose text is `text`, exactly as its card's file writes it ("{T}: Destroy target Wall."): one of
+    /// its printed abilities, or one of the abilities its effects create (`CardDef::delayed`, a reflexive or delayed
+    /// triggered ability). Evaluated as a constant: a text that matches no ability of the card, or several, stops the build.
+    pub const fn ability(card: &'static CardDef, text: &'static str) -> Targeter {
+        let mut found: Option<u8> = None;
+        let mut i = 0;
+        while i < card.abilities.len() {
+            if const_str_eq(ability_text(&card.abilities[i]), text) {
+                assert!(found.is_none(), "Targeter::ability: two abilities of the card have this text");
+                found = Some(i as u8);
+            }
+            i += 1;
+        }
+        let mut k = 0;
+        while k < card.delayed.len() {
+            if const_str_eq(ability_text(&card.delayed[k]), text) {
+                assert!(found.is_none(), "Targeter::ability: two abilities of the card have this text");
+                found = Some(AbilityRef::DELAYED + k as u8);
+            }
+            k += 1;
+        }
+        match found {
+            Some(index) => Targeter { card, index },
+            None => panic!("Targeter::ability: no ability of the card has this text"),
+        }
+    }
+
+    /// Whether `asker`, a spell or ability about to target or targeting (`TargetingForbid`), is this one.
+    pub fn is(&self, q: &dyn LayerQuery, asker: &Asker) -> bool {
+        asker.targeting(q.cards(), q.state()).is_some_and(|r| r.index == self.index && std::ptr::eq(q.cards().get(r.card), self.card))
+    }
+
+    /// Whether `asker` is any of `list`.
+    pub fn any(list: &[Targeter], q: &dyn LayerQuery, asker: &Asker) -> bool {
+        let Some(r) = asker.targeting(q.cards(), q.state()) else { return false };
+        let card = q.cards().get(r.card);
+        list.iter().any(|t| t.index == r.index && std::ptr::eq(card, t.card))
+    }
+}
+
+/// An ability's text (`AbilityDef::text`), as a constant.
+const fn ability_text(def: &AbilityDef) -> &'static str {
+    match def {
+        AbilityDef::Activated(a) => a.text,
+        AbilityDef::Triggered(t) => t.text,
+        AbilityDef::Static(s) => s.text,
+        AbilityDef::PlayRule(p) => p.text,
+        AbilityDef::RegenerationBan(ban) => ban.text,
+        AbilityDef::BlockAllowance(allowance) => allowance.text,
+        AbilityDef::BandsWithOthers(bands) => bands.text,
+        AbilityDef::TriggersAgain(again) => again.text,
+        AbilityDef::GrantedWay(way) => way.text,
+    }
+}
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A static ability that changes targeting rules - or what may enchant (`TargetingRuleKind::NoOtherAuras`, `NoNewAuras`) - for
 /// the objects it names (CR 604, 609.4), while its source is on the battlefield: `applies` is asked of the source and of an
 /// object that is or would be a target or a host, and sees the layers as they are before the abilities layer. "Creatures your opponents control can be the targets of spells and abilities as though they
 /// didn't have hexproof. Ward abilities of those creatures don't trigger" (Nowhere to Run).
@@ -3212,6 +3572,12 @@ pub struct Triggering<'a> {
     /// It looks back in time on the event it triggers on (CR 603.10, `CardTable::looks_back`): what stops it triggering or
     /// makes it trigger again is what was on the battlefield just before the event.
     pub looks_back: bool,
+    /// Its trigger condition asked of another event exactly as it was asked of the event it matched - the same game (the
+    /// board then, for one that looks back), the same asker and text: what tells which part of the event the condition
+    /// names (`on_sacrifice`). Asked only when a rule needs it, so a triggering nothing asks about pays nothing. None for an
+    /// ability whose event the rules fix - a player's inherent ability, a delayed "when any of them leaves the battlefield" -
+    /// which names no sacrifice.
+    pub condition: Option<&'a dyn Fn(&Event) -> bool>,
 }
 
 impl Triggering<'_> {
@@ -3219,6 +3585,22 @@ impl Triggering<'_> {
     /// last existed for an ability that looks back.
     pub fn of_a_permanent_controlled_by(&self, player: PlayerId) -> bool {
         self.permanent && self.controller == player
+    }
+
+    /// Whether its trigger event is the sacrifice (CR 701.21a) that `event` is, rather than the zone change the sacrifice
+    /// made: its condition matched this sacrifice and would not have matched the same move for any other reason. "Whenever
+    /// you sacrifice a creature" and "when you sacrifice this" name the sacrifice; "whenever a creature dies", "whenever an
+    /// artifact is put into a graveyard from the battlefield" and "when this leaves the battlefield" name the move, whatever
+    /// made it (the rulings of Hushbringer, Teysa Karlov and Drivnod, Carnage Dominus: "an ability that triggers on an event
+    /// that causes a creature to die" is not triggered by the dying). The rules decide it from what the condition names, so
+    /// the engine derives it from the condition itself and no card states it.
+    pub fn on_sacrifice(&self, event: &Event) -> bool {
+        let Event::ZoneChange { reason: ZoneReason::Sacrifice, .. } = *event else { return false };
+        let mut moved = *event;
+        if let Event::ZoneChange { reason, .. } = &mut moved {
+            *reason = ZoneReason::Other;
+        }
+        self.condition.is_some_and(|matches| !matches(&moved))
     }
 }
 
@@ -3329,9 +3711,22 @@ pub type UncounterableAbilityRule = fn(&dyn Query, &Asker, &StackItem) -> bool;
 /// "... green mana ..." (Omnath, Locus of Mana), "Players don't lose unspent mana ..." (Upwelling).
 pub type ManaKeptRule = fn(&dyn Query, &Asker, PlayerId, Mana) -> bool;
 
+/// A static ability that says some unspent mana a player would lose becomes mana of one type instead (CR 106.4, 614.1a):
+/// the type for `player`'s mana, if any. "If you would lose unspent mana, that mana becomes red instead" (Ozai, the Phoenix King).
+pub type ManaLostBecomesRule = fn(&dyn Query, &Asker, PlayerId) -> Option<Mana>;
+
 /// A static ability that says a player can't gain life (CR 119.7): true for `player`. "Players can't gain life" (Sunspine
 /// Lynx), "Your opponents can't gain life" (Knight of Dusk's Shadow). `cantrip_mechanics::statics` has both.
 pub type LifeGainRule = fn(&dyn Query, &Asker, PlayerId) -> bool;
+
+/// A static ability that says a player can't gain control of a permanent (CR 101.2, 613.1b): true when `player` can't
+/// gain control of the permanent `permanent`. Asked only as layer 2 would change that permanent's controller from the player
+/// who controls it now to `player`, of the game as it is before the change - who controls the permanent and the source now
+/// (`Query::controller`), whether the source is tapped - so a rule about "artifacts you control" protects its controller's
+/// current artifacts, whoever that is. See `cantrip_rules::static_rules::cant_gain_control` for what a refused change
+/// does. "As long as this creature is untapped, ... other players can't gain control of [noncreature artifacts you
+/// control]" (Guardian Beast, the one printed card).
+pub type ControlBan = fn(&dyn Query, &Asker, ObjectId, PlayerId) -> bool;
 
 /// A static ability that limits the cards a player can draw (CR 121.2b, 121.3, 614.17): true when `player` can't draw `n` more
 /// cards right now, the card about to be drawn being the first of them. "Each player can't draw more than one card each
@@ -3362,6 +3757,13 @@ pub type WinRule = fn(&dyn Query, &Asker, PlayerId) -> bool;
 /// A static ability under which damage dealt to `player` is dealt as though its source had infect (CR 702.90b): true for
 /// that player now. Phyrexian Unlife.
 pub type InfectDamageRule = fn(&dyn Query, &Asker, PlayerId) -> bool;
+
+/// A static ability under which a source is colorless as a source of damage, without being colorless (CR 604.1, 609.7,
+/// 702.16e): true for a source whose own colors are `colors` and which is, or last was, in the zone `zone` -
+/// `ZoneKind::Battlefield` for a permanent (one phased out included, as it last existed phased in, CR 702.26b),
+/// `ZoneKind::Stack` for a spell. Ghostly Flame's "Black and/or red permanents and spells are colorless sources of damage".
+/// What it changes is asked through `Query::damage_source_chars` and `Query::damage_colors`, never of the object's colors.
+pub type ColorlessDamageSourceRule = fn(&dyn Query, &Asker, ColorSet, ZoneKind) -> bool;
 
 /// A static ability that says a permanent can't have counters of a kind put on it (CR 122.6, 101.2): true for `object` as
 /// it would have them - `controller` its controller then, which for a permanent entering with counters is the player it
@@ -3468,6 +3870,14 @@ pub type RegenerationBan = fn(&dyn Query, &Asker, ObjectId) -> bool;
 /// "permanents your opponents control can't be turned face up during your turn". The core reads it wherever a permanent
 /// would be turned face up.
 pub type FaceUpBan = fn(&dyn Query, &Asker, ObjectId) -> bool;
+
+/// A static ability that says permanents can't become suspected (CR 701.60, 101.2): true for a permanent that can't be,
+/// judged as it is now. "Can't" beats the instruction to suspect it, so a spell or ability that suspects it does nothing to
+/// it. It is the source's effect, no ability of the permanent, so one that loses its abilities is still under it (CR 613.1f):
+/// Airtight Alibi's "enchanted creature ... can't become suspected" (`cantrip_mechanics::attach::attached_to_it`). A
+/// permanent that is already suspected stays so (`Game::unsuspect` ends that). The core reads it wherever a permanent
+/// would be suspected.
+pub type SuspectBan = fn(&dyn Query, &Asker, ObjectId) -> bool;
 
 /// A static ability that says permanents don't untap during their controllers' untap steps (CR 502.3): true for a permanent
 /// of the active player, judged as it is now, before anything untaps. It is the source's effect, no ability of the
@@ -3581,17 +3991,74 @@ pub enum SpendingFor {
     /// judged with `source` the card read as the spell it would be, the face it would be cast as (CR 712.11c, 709.3a,
     /// 715.4).
     Casting,
-    /// An activation cost of an ability of `source` (CR 602.2b).
-    Activating,
+    /// An activation cost of an ability of `source` (CR 602.2b), with its source as it was when the activation began (CR
+    /// 602.2a, 113.7a), as restricted mana judges it (`ManaPayment::Ability`, or `ManaPayment::PlayerAbility`): an ability
+    /// on the stack is still an ability of what its source was once a cost or a mana ability activated while paying has
+    /// sacrificed it (CR 601.2g-h). Before an activation, what it would be.
+    Activating(ManaPayment),
     /// Anything else: a special action's cost (CR 116.2), an "unless pays" (CR 118.12), a cost to attack (CR 508.1h).
     Other,
 }
 
-/// Whether a static ability lets a player spend mana as though it were mana of any color for a payment (CR 609.4b), given
-/// the rule's own asker and the payment: Agatha's Soul Cauldron's "you may ... to activate abilities of creatures you
-/// control", Mycosynth Lattice's "players may ...". It changes how the cost may be paid, not the cost
-/// (`ManaCost::paid_with_any_color`).
-pub type SpendAnyColorRule = fn(&dyn Query, &Asker, &Spending) -> bool;
+/// What a payment may spend on a cost's symbols (CR 609.4b): only the mana each asks for, mana as though it were of any
+/// color (Mycosynth Lattice: a colored or hybrid symbol; {C} is no color), or mana of any type (Cruelclaw's Heist,
+/// Vizier of the Menagerie: {C} too). Ordered by what each lets be spent, so the widest of several rules wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AnyMana {
+    No,
+    Color,
+    Type,
+}
+
+impl AnyMana {
+    /// What a permission's terms let be spent (`PlayGrant`, `CastTerms`): any type, the wider, where it says both.
+    pub fn of(any_type: bool, any_color: bool) -> AnyMana {
+        match (any_type, any_color) {
+            (true, _) => AnyMana::Type,
+            (false, true) => AnyMana::Color,
+            (false, false) => AnyMana::No,
+        }
+    }
+
+    /// The mana a payer is asked for: `owed` with every symbol any mana may pay as generic. The cost itself is not changed
+    /// (CR 609.4b): this is the payment's view of it.
+    pub fn view(self, owed: &ManaCost) -> ManaCost {
+        match self {
+            AnyMana::No => *owed,
+            AnyMana::Color => owed.paid_with_any_color(),
+            AnyMana::Type => owed.paid_with_any_type(),
+        }
+    }
+}
+
+/// What a static ability lets a player spend as though it were mana of another kind for a payment (CR 609.4b), given the
+/// rule's own asker and the payment: "as though it were mana of any color" (`AnyMana::Color`: Agatha's Soul Cauldron's "you
+/// may ... to activate abilities of creatures you control", Oath of Nissa's "to cast planeswalker spells", Mycosynth
+/// Lattice's "players may ...") or "mana of any type can be spent" (`AnyMana::Type`: Vizier of the Menagerie's "to cast
+/// creature spells"); `AnyMana::No` where it does not apply. It changes how the cost may be paid, not the cost
+/// (`AnyMana::view`).
+pub type SpendAnyManaRule = fn(&dyn Query, &Asker, &Spending) -> AnyMana;
+
+/// Whether a static ability lets `player` spend a unit of the first type of mana as though it were the second, for every
+/// payment they make (CR 609.4b), given the rule's own asker: "You may spend white mana as though it were red mana" (Sunglasses
+/// of Urza) answers for its controller, white and red. It changes only how a cost may be paid: the cost is not changed, nor
+/// what mana was spent (the unit stays white for converge, "if {R} was spent" and the history). The payer chooses, unit by
+/// unit, to spend such mana as though it were the other type (`ActionOption::spend_as`).
+pub type SpendAsThoughRule = fn(&dyn Query, &Asker, PlayerId, Mana, Mana) -> bool;
+
+/// A rule a resolved spell or ability gives a player for paying one spell's mana cost this turn (CR 609.4b, 611.2a,
+/// `Game::mana_cost_rule_for_one_spell_this_turn`): "for one spell this turn, you may spend mana as though it were mana of
+/// any type to pay that spell's mana cost" (North Star). `lets` is asked as a `SpendAnyManaRule` is, of the payment for a
+/// spell of that player's
+/// (`SpendingFor::Casting`: the spell on the stack, or the card as the spell it would be where its castability is judged),
+/// with the effect's source and controller as its asker; what it lets reaches only the share of the spell's total cost
+/// that is its mana cost (CR 601.2f) - not an alternative cost paid instead (CR 118.9), nor additional costs or cost
+/// increases, which are still paid normally. `text` is what the page says while it lasts.
+#[derive(Clone, Copy)]
+pub struct ManaCostSpendRule {
+    pub text: &'static str,
+    pub lets: SpendAnyManaRule,
+}
 
 /// Whether a static ability lets its controller activate the abilities of this creature as though it had haste (CR 302.6):
 /// given the rule's own asker and the creature whose ability is activated.
@@ -3607,12 +4074,13 @@ pub type InstantActivationRule = fn(&dyn Query, &Asker, ObjectId, u8, PlayerId) 
 pub type FlashRule = fn(&dyn Query, &Asker, ObjectId, PlayerId) -> bool;
 
 /// A static ability that says whether an activated ability may be activated at all (CR 602.5, 605): asked of the permanent
-/// that has the rule, the object whose ability it would be (in whatever zone it functions from) and that ability. False
-/// forbids it, mana abilities included. "Activated abilities of artifacts, creatures, and planeswalkers can't be
+/// that has the rule, the player who would activate it (who need not control the source: "any player may activate this
+/// ability"), the object whose ability it would be (in whatever zone it functions from) and that ability. False forbids it,
+/// mana abilities included. "Activated abilities of artifacts, creatures, and planeswalkers can't be
 /// activated" (Clarion Conqueror); Null Rod's and Stony Silence's "of artifacts" is the same rule over fewer types. A
 /// special action (CR 116.2: turning a face-down creature face up, foretelling, suspending, plotting, unlocking a door) is
 /// no activated ability, so the rules never ask a rule about one: a card need not tell them apart.
-pub type ActivationRule = fn(&dyn Query, &Asker, ObjectId, &ActivatedDef) -> bool;
+pub type ActivationRule = fn(&dyn Query, &Asker, PlayerId, ObjectId, &ActivatedDef) -> bool;
 
 /// A permanent's standing rule about what its controller may play (CR 305.2, 305.1).
 #[derive(Clone, Copy, Debug)]
@@ -3629,7 +4097,9 @@ pub enum PlayRule {
     /// "You may cast [spells that pass the filter] from the top of your library" (CR 601.3), for their mana cost: Mystic Forge's
     /// artifact and colorless spells, Traveling Chocobo's Bird spells. Lands are not played from there. The filter is asked
     /// with the permanent whose rule it is and its controller (`Asker`), so that a creature type it names is read through
-    /// that permanent's words (CR 612), and the card on top.
+    /// that permanent's words (CR 612), and the card on top. A card with {X} may be begun to be cast where some X would give
+    /// it what the filter asks (its mana value: Glarb, Calamity's Augur's "mana value 4 or greater"), and the spell is asked
+    /// again with its X announced once its proposal is complete, the cast taken back if it is no longer allowed (CR 601.6).
     ///
     /// The second field is the rule's "If you cast a [creature] spell this way, [it is replaced]" (CR 614.1a, 614.1c), as
     /// `GrantedWay::spell_replacement` is a granted way's: the index in the permanent's card's `granted_replacements` of a
@@ -3641,6 +4111,12 @@ pub enum PlayRule {
     /// "You may play lands from the top of your library" (CR 305.1): Case of the Locked Hothouse, solved. Bolas's Citadel's
     /// `LibraryTop` includes it.
     LibraryTopLands,
+    /// "The top card of your library has plot. The plot cost is equal to its mana cost. You may plot nonland cards from the
+    /// top of your library" (CR 702.170a, 116.2k): Fblthp, Lost on the Range. Plot's special action is taken from the top
+    /// card of its controller's library, not only from a hand: for the card's mana cost (X as 0, CR 107.3g-h), and for the
+    /// plot cost the card prints too, each its own option (the card's rulings: "using its own plot cost or the plot cost given
+    /// to it by Fblthp"). Offered as the player's own special actions are (`PLAYER_SPECIAL_ACTION`), at sorcery timing.
+    LibraryTopPlot,
     /// "You may look at the top card of your library any time" (CR 401.2): the player sees it whenever they could look, which
     /// the host shows them. Bolas's Citadel, Mystic Forge, Case of the Locked Hothouse (solved).
     LookAtLibraryTop,
@@ -3648,9 +4124,20 @@ pub enum PlayRule {
     /// Benjamin Sisko, Besieged and Garruk's Horde. Every player sees the current top,
     /// subject to the announcement barrier of CR 401.5. This grants no play permission.
     RevealLibraryTop,
+    /// "Players play with the top card of their libraries revealed" (CR 401.5, 401.6, 701.20a): Field of Dreams, Lantern of
+    /// Insight, Wizened Snitches. `RevealLibraryTop` for every player in the game, whoever controls the permanent - a player
+    /// who controls nothing too. Two such rules, or one beside a player's own `RevealLibraryTop`, reveal the one top once.
+    PlayersRevealLibraryTop,
     /// The selected players play with their hands revealed: Enduring Renewal, Revelation, Zur's Weirding.
     /// The predicate is asked with the rule's source/controller and the player whose hand it opens.
     HandRevealed(fn(&dyn Query, &Asker, PlayerId) -> bool),
+    /// "You may look at face-down creatures [your opponents control / you don't control] any time" (CR 708.5): the rule's
+    /// controller may look at the face-down permanents on the battlefield the predicate passes, asked with the rule's
+    /// source/controller and the permanent. Its face is theirs to see while the rule applies - and only then, so one that
+    /// ends (Lumbering Laundry's "until end of turn") leaves nothing seen - and the predicate is asked as it is now, so a
+    /// creature turned face down after the rule began is seen too. Face-down spells on the stack stay hidden (the rulings
+    /// of Found Footage and Lumbering Laundry). Found Footage; Lumbering Laundry's activated ability grants it.
+    LookAtFaceDown(fn(&dyn Query, &Asker, ObjectId) -> bool),
     /// "As long as [condition], [rules]": the rules apply only while the condition holds, asked with the permanent as source
     /// and its controller. A Case's "Solved - [static ability]" means "As long as this Case is solved, [static ability]"
     /// (CR 702.169b): `cantrip_mechanics::solved::play_rules`.
@@ -3662,8 +4149,10 @@ pub enum PlayRule {
     MaximumHandSize(Option<u32>),
     /// "The chosen player's maximum hand size is four" (CR 402.2): Cursed Rack. `MaximumHandSize` for each player `applies`
     /// names - asked with the permanent as source and its controller, so a player other than its controller too - judged
-    /// with the other maximum-hand-size effects in the same timestamp order (CR 613.11, 613.7).
-    MaximumHandSizeOf(fn(&dyn Query, &Asker, PlayerId) -> bool, Option<u32>),
+    /// with the other maximum-hand-size effects in the same timestamp order (CR 613.11, 613.7). The maximum is asked the same
+    /// way when the rule is judged, so it may vary: Winter, Misanthropic Guide's seven minus the card types in its
+    /// controller's graveyard (Cursed Rack's is always four).
+    MaximumHandSizeOf(fn(&dyn Query, &Asker, PlayerId) -> bool, fn(&dyn Query, &Asker) -> Option<u32>),
 }
 
 /// What else may pay a spell's total cost besides mana (CR 601.2f-h): convoke (CR 702.51a), delve (CR 702.66a) and
@@ -3824,6 +4313,8 @@ pub struct CardDef {
     /// Its "as this transforms into [this face]" ability (CR 712.20), on the face it is printed on: applied as the permanent
     /// turns over to this face. See `AsTransforms`.
     pub as_transforms: Option<AsTransforms>,
+    /// Its "as this permanent is turned face up" ability (CR 708.11), applied as it is turned face up. See `AsTurnedFaceUp`.
+    pub as_turned_face_up: Option<AsTurnedFaceUp>,
     /// Abilities its effects create to trigger later (CR 603.7), as `AbilityRef::delayed(card, n)`.
     pub delayed: &'static [AbilityDef],
     /// Its prepare spell (CR 722): what a copy cast while it is prepared is a copy of.
@@ -3894,7 +4385,8 @@ pub struct CardDef {
     /// has it: one that ceases to be mutating (CR 702.140b) or merges (CR 702.140c) is its card again.
     pub mutating: bool,
     /// Rebound (CR 702.88a): cast from its caster's hand and resolving, it is exiled instead of put into the
-    /// graveyard, and its controller may cast it from exile at the beginning of their next upkeep (`REBOUND_ABILITY`).
+    /// graveyard, and its controller may cast it from exile at the beginning of their next upkeep (`REBOUND_ABILITY`). That it has
+    /// rebound is a keyword of its characteristics (`Keyword::Rebound`, from `printed_keywords`), which an effect can give a spell.
     pub rebound: bool,
     /// Paradigm (CR 702.192a): its two spell abilities. The one given here (`cantrip_mechanics::paradigm::SPELL_ABILITY`) runs
     /// after the card's own effect and makes the delayed triggered ability; the core does the other, "exile this spell", as it
@@ -3937,6 +4429,10 @@ pub struct CardDef {
     /// The cost changes its resolving spells and abilities make for a duration (CR 611.2c, 601.2f): `EffectKind::SpellCostChange`
     /// names the nth. Not standing abilities: they function only while such an effect lasts.
     pub lasting_cost_changes: &'static [LastingCostChange],
+    /// The rules for paying spells' mana costs its resolving spells and abilities give a player for a duration (CR 609.4b,
+    /// 611.2a): `EffectKind::ManaCostRuleForOneSpell` names the nth. Not standing abilities: they function only while such an
+    /// effect lasts.
+    pub mana_cost_spend_rules: &'static [ManaCostSpendRule],
     /// The restrictions on blocking its resolving spells and abilities make for a duration (CR 509.1b, 611.2a):
     /// `EffectKind::BlockRestriction` names the nth. Not standing abilities: they function only while such an effect lasts.
     pub lasting_block_rules: &'static [LastingBlockRule],
@@ -3949,8 +4445,8 @@ pub struct CardDef {
     /// Its static abilities that give the spells a player casts convoke, delve or improvise (CR 601.2f-h), while it is on the
     /// battlefield.
     pub grants_pay_with: &'static [PayWithGrant],
-    /// Its static abilities that let a player pay another mana cost rather than an activated ability's (CR 118.9), while
-    /// it is on the battlefield.
+    /// Its static abilities that let a player pay a cost of mana rather than an activated ability's activation cost (CR
+    /// 118.9, 602.2b), while it is on the battlefield.
     pub ability_alternatives: &'static [AbilityAlternative],
     /// Ways it gives cards in graveyards to be cast, while it is on the battlefield (CR 604, 118.9).
     pub granted_ways: &'static [GrantedWay],
@@ -3961,6 +4457,10 @@ pub struct CardDef {
     /// 118.9): `EffectKind::SpellAlternative` names the nth. Not standing abilities: they function only while such an effect
     /// lasts, and `applies` says which spells each is for, as for `spell_alternatives`.
     pub lasting_spell_alternatives: &'static [SpellAlternative],
+    /// The ways of casting cards that this card's resolved spells and abilities give a player for a duration (CR 611.2a, 601.3):
+    /// "Until end of turn, you may cast creature spells from your graveyard by foraging in addition to paying their other costs"
+    /// (Osteomancer Adept). Each is a `GrantedWay`, as a permanent's static ability gives it, made by `Game::give_a_way_this_turn`.
+    pub lasting_ways: &'static [GrantedWay],
     /// Its static abilities that let a player cast cards in exile (CR 601.3, 604.1), while it is on the battlefield with its
     /// abilities: "you may cast spells from among cards exiled with this".
     pub exile_casts: &'static [ExileCast],
@@ -4056,9 +4556,6 @@ pub struct CardDef {
     /// Its static abilities that keep creatures from attacking, or from attacking a given player, planeswalker or battle
     /// (CR 508.1c), while it is on the battlefield.
     pub attack_rules: &'static [AttackRule],
-    /// Its static abilities that forbid a creature to attack alone (CR 508.1c): each rule is false of the creature it is
-    /// about, as Pet Sehlat's "This creature can't attack alone" is. Read as a declaration of exactly one attacker is judged.
-    pub attack_alone_rules: &'static [AttackRule],
     /// Count restrictions on complete attack/block declarations.
     pub combat_groups: &'static [CombatGroupRule],
     /// Its static abilities that make attacking cost something (CR 508.1d, 508.1h), while it is on the battlefield.
@@ -4097,9 +4594,15 @@ pub struct CardDef {
     /// Its static abilities that keep unspent mana in players' pools as steps and phases end (CR 500.5), while it is on the
     /// battlefield with its abilities.
     pub mana_kept: &'static [ManaKeptRule],
+    /// Its static abilities that turn the unspent mana a player would lose, as steps and phases end or to an effect, into mana
+    /// of one type that stays (CR 106.4, 614.1a), while it is on the battlefield with its abilities.
+    pub mana_lost_becomes: &'static [ManaLostBecomesRule],
     /// Its static abilities that stop players from gaining life (CR 119.7), while it is on the battlefield: the gain, the
     /// part of an exchange or a new life total that would raise the total, does not happen (CR 119.5).
     pub cant_gain_life: &'static [LifeGainRule],
+    /// Its static abilities that stop players from gaining control of permanents (CR 101.2, 613.1b), while it is on the
+    /// battlefield with its abilities and its controller is in the game. See `ControlBan`.
+    pub control_bans: &'static [ControlBan],
     /// Its static abilities that stop players from losing life (CR 119.8), while it is on the battlefield with its abilities:
     /// the loss - damage's, a payment's, an effect's, a new life total's that would lower the total - does not happen, and a
     /// cost that pays more than 0 life can't be paid.
@@ -4120,6 +4623,10 @@ pub struct CardDef {
     /// Its static abilities that make damage dealt to a player be dealt as though its source had infect (CR 702.90b, 120.3b),
     /// while it is on the battlefield with its abilities: Phyrexian Unlife's "as long as you have 0 or less life".
     pub infect_damage_to: &'static [InfectDamageRule],
+    /// Its static abilities that make sources colorless as sources of damage (CR 609.7, 702.16e), while it is on the
+    /// battlefield with its abilities: Ghostly Flame's "Black and/or red permanents and spells are colorless sources of
+    /// damage". The objects keep their colors (the rulings); what looks at a source of damage sees none.
+    pub colorless_damage_sources: &'static [ColorlessDamageSourceRule],
     /// Its static abilities that keep counters from being put on permanents (CR 122.6, 101.2), while it is on the battlefield
     /// with its abilities: Melira, Sylvok Outcast's "creatures you control can't have -1/-1 counters put on them", Solemnity's
     /// "artifacts, creatures, enchantments, and lands can't have counters put on them". It entering with counters is
@@ -4159,6 +4666,9 @@ pub struct CardDef {
     /// battlefield with its abilities: Karlov Watchdog's "permanents your opponents control can't be turned face up during
     /// your turn". See `FaceUpBan`.
     pub face_up_bans: &'static [FaceUpBan],
+    /// Its static abilities that say permanents can't become suspected (CR 701.60, 101.2), while it is on the battlefield
+    /// with its abilities: Airtight Alibi's "enchanted creature ... can't become suspected". See `SuspectBan`.
+    pub suspect_bans: &'static [SuspectBan],
     /// Its static abilities that say permanents don't untap during their controllers' untap steps (CR 502.3), while it is on
     /// the battlefield with its abilities. See `UntapBan`.
     pub untap_bans: &'static [UntapBan],
@@ -4192,8 +4702,10 @@ pub struct CardDef {
     /// Its static abilities that keep damage on permanents during cleanup steps (CR 514.2), while it is on the battlefield
     /// with its abilities. An effect that removes all damage (regeneration, CR 701.19a) still removes it.
     pub damage_stays: &'static [DamageStaysRule],
-    /// Its abilities that ask where the mana spent came from (CR 106.3), while it is on the battlefield with its abilities:
-    /// mana a rule tells apart is spent only as its payer chooses (CR 601.2h), never where other mana of its kind would do.
+    /// Its abilities that ask where the mana spent came from (CR 106.3), while it is on the battlefield with its abilities,
+    /// and as what is paid for wherever it is - a spell asked as one (`Asker::spell`) of the payment for itself, "for each
+    /// mana from a Cave spent to cast it": mana a rule tells apart is spent only as its payer chooses (CR 601.2h), never
+    /// where other mana of its kind would do.
     pub mana_told_apart: &'static [ManaSourceRule],
     /// Its static abilities that keep planeswalkers with 0 loyalty on the battlefield (CR 704.5i), while it is on the
     /// battlefield with its abilities.
@@ -4203,8 +4715,14 @@ pub struct CardDef {
     pub legend_rule_exempt: &'static [LegendRuleExemption],
     /// "You may spend mana as though it were mana of any color to activate abilities of creatures you control" (CR 609.4b):
     /// Agatha's Soul Cauldron; "... to cast planeswalker spells": Oath of Nissa; "Players may spend mana as though it were
-    /// mana of any color": Mycosynth Lattice.
-    pub spend_any_color: &'static [SpendAnyColorRule],
+    /// mana of any color": Mycosynth Lattice. "You can spend mana of any type to cast creature spells" (`AnyMana::Type`, {C}
+    /// too): Vizier of the Menagerie. One rule, answering none, color or type, for a payment (`SpendAnyManaRule`).
+    pub spend_any_mana: &'static [SpendAnyManaRule],
+    /// "You may spend white mana as though it were red mana" (CR 609.4b): Sunglasses of Urza; "You may spend white mana as
+    /// though it were mana of any color" is the same kind (Celestial Dawn's first sentence). For every payment its player
+    /// makes, one type of mana as though it were another (`SpendAsThoughRule`). Consulted only while a permanent with one is
+    /// on the battlefield (`static_rules::spend_as_though`).
+    pub spend_as_though: &'static [SpendAsThoughRule],
     /// "You may activate each of those abilities only once each turn" (CR 602.5b): how many of a permanent's instances of
     /// an activated ability are ones its static ability gave it with that limit (Locus of Enlightenment's of the exiled
     /// cards used to craft it, Mairsil, the Pretender's of the caged cards), asked of the permanent of this card as the
@@ -4315,6 +4833,7 @@ impl CardDef {
         enters: None,
         enters_as_copy: None,
         as_transforms: None,
+        as_turned_face_up: None,
         delayed: &[],
         prepare: None,
         madness: None,
@@ -4349,6 +4868,7 @@ impl CardDef {
         cost_additions: &[],
         own_cost_changes: &[],
         lasting_cost_changes: &[],
+        mana_cost_spend_rules: &[],
         lasting_block_rules: &[],
         lasting_rules: &[],
         blockers_instead: &[],
@@ -4357,6 +4877,7 @@ impl CardDef {
         granted_ways: &[],
         spell_alternatives: &[],
         lasting_spell_alternatives: &[],
+        lasting_ways: &[],
         exile_casts: &[],
         granted_miracles: &[],
         opening_hand: None,
@@ -4388,7 +4909,6 @@ impl CardDef {
         must_be_blocked: &[],
         block_costs: &[],
         attack_rules: &[],
-        attack_alone_rules: &[],
         combat_groups: &[],
         attack_costs: &[],
         attack_cost_rules: &[],
@@ -4403,13 +4923,16 @@ impl CardDef {
         unredirectable_damage: &[],
         uncounterable_abilities: &[],
         mana_kept: &[],
+        mana_lost_becomes: &[],
         cant_gain_life: &[],
+        control_bans: &[],
         cant_lose_life: &[],
         cant_draw: &[],
         coin_flip_rules: &[],
         loss_rules: &[],
         win_rules: &[],
         infect_damage_to: &[],
+        colorless_damage_sources: &[],
         counter_bans: &[],
         counter_ceilings: &[],
         enter_rules: &[],
@@ -4420,6 +4943,7 @@ impl CardDef {
         sacrifice_bans: &[],
         regeneration_bans: &[],
         face_up_bans: &[],
+        suspect_bans: &[],
         untap_bans: &[],
         untap_limits: &[],
         skip_steps: &[],
@@ -4433,7 +4957,8 @@ impl CardDef {
         mana_told_apart: &[],
         zero_loyalty_stays: &[],
         legend_rule_exempt: &[],
-        spend_any_color: &[],
+        spend_any_mana: &[],
+        spend_as_though: &[],
         granted_once_each_turn: None,
         extra_power_up_activations: 0,
         exhaust_as_though_unactivated: false,
@@ -4611,12 +5136,16 @@ impl CardDef {
 
     /// The keywords the card prints: those it lists, morph or disguise where it prints a way of that keyword (CR 702.37a,
     /// 702.168a; `WayKind::Morph`, `Megamorph`, `Disguise`), which the way holds the cost of, and suspend where it prints one
-    /// (CR 702.62a; `suspend`, which holds its number and cost). What the layers start an object of this card from (CR
-    /// 613.1f takes them as it takes any ability).
+    /// (CR 702.62a; `suspend`, which holds its number and cost),
+    /// and rebound where it prints that (CR 702.88a; `rebound`). What the layers start an object of this card from (CR 613.1f
+    /// takes them as it takes any ability).
     pub fn printed_keywords(&self) -> Keywords {
         let mut keywords = self.keywords;
         if self.suspend.is_some() {
             keywords = keywords.with(Keyword::Suspend);
+        }
+        if self.rebound {
+            keywords = keywords.with(Keyword::Rebound);
         }
         for way in self.ways {
             if way.kind.morph() {
@@ -4628,6 +5157,19 @@ impl CardDef {
             }
         }
         keywords
+    }
+
+    /// The way of casting cards a permanent gives (CR 601.3, 604.1) that `ability` of this card names: one of its printed
+    /// `granted_ways`, or one of its `delayed` abilities that is a way to give an object (`AbilityDef::GrantedWay`). None
+    /// for any other ability.
+    pub fn permanent_way(&self, ability: AbilityRef) -> Option<&GrantedWay> {
+        if ability.is_delayed() {
+            return match self.delayed.get(usize::from(ability.index - AbilityRef::DELAYED)) {
+                Some(AbilityDef::GrantedWay(way)) => Some(way),
+                _ => None,
+            };
+        }
+        self.granted_ways.get(ability.as_granted_way()?)
     }
 }
 
@@ -4698,6 +5240,23 @@ pub struct CardTable {
     /// given is looked for only when one might have been.
     pub grants_play_rules: Vec<bool>,
     pub any_granted_play_rules: bool,
+    /// Which cards list a rule that makes abilities trigger again to give (`AbilityDef::TriggersAgain` in `delayed`), and whether
+    /// any does: what objects were given is looked for only when one might have been.
+    pub grants_additional_triggers: Vec<bool>,
+    pub any_granted_additional_triggers: bool,
+    /// Which cards list a way of casting cards to give (`AbilityDef::GrantedWay` in `delayed`), and whether any does: what
+    /// objects were given is looked for only when one might have been.
+    pub grants_ways: Vec<bool>,
+    pub any_granted_ways: bool,
+    /// Per card, the zones one of its printed triggered abilities that listens for a triggered ability being put on the stack
+    /// (`Event::TriggerOnStack`) functions in (`TriggeredDef::functions`); which cards list one to give (in `delayed`); the zones
+    /// other than the battlefield any card's functions in; and whether any card prints or gives one. Only what the guard on the
+    /// game state reads (`layers::trigger_on_stack_listened`): the event is emitted while an object in the game could have such
+    /// an ability, and `any_listens_trigger_on_stack` only spares that look in a table with none.
+    pub listens_trigger_on_stack: Vec<ZoneKinds>,
+    pub grants_trigger_on_stack: Vec<bool>,
+    pub trigger_on_stack_elsewhere: ZoneKinds,
+    pub any_listens_trigger_on_stack: bool,
     /// Which cards have replacement or prevention effects of static abilities (CR 614, 615), and whether any does: events
     /// look for sources only when one might be.
     pub replaces: Vec<bool>,
@@ -4713,8 +5272,6 @@ pub struct CardTable {
     pub block_rules: Vec<bool>,
     /// Which cards have attack rules (CR 508.1c).
     pub attack_rules: Vec<bool>,
-    /// Which cards forbid attacking alone (CR 508.1c).
-    pub attack_alone_rules: Vec<bool>,
     /// Which cards goad creatures with a static ability (CR 701.15a).
     pub goads: Vec<bool>,
     /// Per card: it has a targeting rule. Read to find the few battlefield sources of one, never to ask the table.
@@ -4770,6 +5327,9 @@ pub struct CardTable {
     pub face_down: CardId,
     /// What a cloaked permanent is (CR 701.58a): its copiable values.
     pub cloaked: CardId,
+    /// What a permanent put onto the battlefield face down otherwise is (CR 708.2a, `FaceDown::Bare`): a morph spell's
+    /// permanent's values (`intrinsic::MORPHED`).
+    pub morphed: CardId,
     /// What a face-down card outside the battlefield and the stack is (CR 406.3a): nothing.
     pub no_characteristics: CardId,
     /// A Room's two doors (CR 709.5), by the Room's id: the ids of its halves, whose abilities its permanent has while
@@ -4825,7 +5385,9 @@ pub fn read_zone_words(text: &str) -> ZoneWords {
     }
     let from_anywhere = condition.match_indices("from anywhere").any(|(at, w)| !condition[at + w.len()..].starts_with(" other than"));
     let leaves_graveyard = condition.match_indices("leave").any(|(at, _)| condition[at..].contains("graveyard"));
-    ZoneWords { from_anywhere, leaves_graveyard }
+    let control_lost = condition.contains("lose control of")
+        || (condition.contains("gains control of") && condition.ends_with(" from you"));
+    ZoneWords { from_anywhere, leaves_graveyard, control_lost }
 }
 
 /// Something that waits, made by a spell or ability, whose words may refer to the object that made it (CR 609.7a: "a source
@@ -4997,7 +5559,7 @@ fn word_spans(text: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// What a zone-change trigger condition says that its event can't show (`read_zone_words`).
+/// What a trigger condition says that its event can't show (`read_zone_words`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ZoneWords {
     /// "Whenever [a card] is put into [a zone] from anywhere" (CR 603.6c): about where the object goes, so never a
@@ -5006,6 +5568,10 @@ pub struct ZoneWords {
     /// Its trigger event is a card leaving a graveyard (CR 603.10a): it looks back on a card put onto the battlefield from
     /// a graveyard too, which is otherwise an enters-the-battlefield event judged after it (CR 603.6a) (Hardened Academic).
     pub leaves_graveyard: bool,
+    /// Its trigger event is a player losing control of an object, or an opponent gaining control of one from that player
+    /// (CR 603.10d): it looks back on a change of control. "Whenever an opponent gains control of ..." without "from you"
+    /// does not (a trigger on an object coming under a player's control is judged after it, CR 603.2).
+    pub control_lost: bool,
 }
 
 /// Whether a triggered ability whose condition says `words` looks back in time (CR 603.10) as it triggers on `event`: it is
@@ -5023,7 +5589,8 @@ pub struct ZoneWords {
 ///   every player in the game may look at it (CR 406.3), or a card in a hand or a library while a reveal of it is in effect
 ///   (CR 400.2, 701.20a);
 /// - a permanent phasing out (CR 603.10b), a permanent becoming unattached (CR 603.10c), a spell countered (CR 603.10e) and
-///   a player losing the game (CR 603.10f).
+///   a player losing the game (CR 603.10f);
+/// - a player losing control of an object, or an opponent gaining control of one from that player (CR 603.10d): `words`.
 pub fn looks_back(words: ZoneWords, event: &Event, seen_by_all: bool) -> bool {
     match event {
         Event::ZoneChange { from, to, .. } => {
@@ -5032,6 +5599,7 @@ pub fn looks_back(words: ZoneWords, event: &Event, seen_by_all: bool) -> bool {
                     && (from.is(ZoneKind::Battlefield)
                         || (from.is(ZoneKind::Graveyard) && (!to.is(ZoneKind::Battlefield) || words.leaves_graveyard))))
         }
+        Event::ControlChanged { .. } => words.control_lost,
         Event::PhasedOut { .. } | Event::Unattached { .. } | Event::Countered { .. } | Event::GameLost { .. } => true,
         _ => false,
     }
@@ -5044,6 +5612,12 @@ pub fn looks_back(words: ZoneWords, event: &Event, seen_by_all: bool) -> bool {
 pub enum FaceDown {
     Manifested,
     Cloaked,
+    /// Put face down by an effect that neither manifests nor cloaks it: Yarus, Roar of the Old Gods's "return it to the
+    /// battlefield face down" (CR 708.2a), a 2/2 creature with no text, no name, no subtypes and no mana cost - what a morph
+    /// spell's permanent is (`intrinsic::MORPHED`). It is turned face up for its morph or disguise cost if its card has one
+    /// (CR 702.37e, 702.168d), never for its mana cost, which only a manifested or cloaked permanent may be (CR 701.40b,
+    /// 701.58b).
+    Bare,
 }
 
 /// What a face-down permanent is turned face up for by a special action (CR 116.2b): its card's mana cost, if it is a
@@ -5257,9 +5831,11 @@ impl CardTable {
         }
         // Where a triggered ability can function outside the battlefield: the zones the engine looks in for one (`settle`),
         // a library among them - a card discarded into one (Library of Leng) or cycled into one (Wheel of Sun and Moon)
-        // triggers from there (CR 113.6k, 702.29c). An ability said to function anywhere else, or a triggered mana ability
-        // that functions off the battlefield (CR 605.1b: tapping a permanent), would never be asked, so neither is made.
-        let elsewhere = ZoneKinds::of(&[ZoneKind::Stack, ZoneKind::Hand, ZoneKind::Graveyard, ZoneKind::Exile, ZoneKind::Library]);
+        // triggers from there (CR 113.6k, 702.29c) - and the command zone, where eminence functions ("if [this] is in the
+        // command zone or on the battlefield", CR 113.6b). An ability said to function anywhere else, or a triggered mana
+        // ability that functions off the battlefield (CR 605.1b: tapping a permanent), would never be asked, so neither is made.
+        let elsewhere =
+            ZoneKinds::of(&[ZoneKind::Stack, ZoneKind::Hand, ZoneKind::Graveyard, ZoneKind::Exile, ZoneKind::Library, ZoneKind::Command]);
         let functions_elsewhere = cards
             .iter()
             .map(|c| {
@@ -5333,6 +5909,19 @@ impl CardTable {
             || c.delayed.iter().any(|a| matches!(a, AbilityDef::PlayRule(d) if opens_hand(&d.rule)))).collect();
         let grants_play_rules: Vec<bool> = cards.iter().map(|c| c.delayed.iter().any(|a| matches!(a, AbilityDef::PlayRule(_)))).collect();
         let any_granted_play_rules = grants_play_rules.iter().any(|&g| g);
+        let grants_additional_triggers: Vec<bool> = cards.iter().map(|c| c.delayed.iter().any(|a| matches!(a, AbilityDef::TriggersAgain(_)))).collect();
+        let any_granted_additional_triggers = grants_additional_triggers.iter().any(|&g| g);
+        let grants_ways: Vec<bool> = cards.iter().map(|c| c.delayed.iter().any(|a| matches!(a, AbilityDef::GrantedWay(_)))).collect();
+        let any_granted_ways = grants_ways.iter().any(|&g| g);
+        let on_stack =|a: &AbilityDef| match a {
+            AbilityDef::Triggered(t) if t.listens.intersects(EventMask::TRIGGER_ON_STACK) => t.functions,
+            _ => ZoneKinds::NONE,
+        };
+        let listens_trigger_on_stack: Vec<ZoneKinds> = cards.iter().map(|c| c.abilities.iter().fold(ZoneKinds::NONE, |z, a| z.union(on_stack(a)))).collect();
+        let grants_trigger_on_stack: Vec<bool> = cards.iter().map(|c| c.delayed.iter().any(|a| on_stack(a).0 != 0)).collect();
+        let trigger_on_stack_elsewhere =
+            ZoneKinds(listens_trigger_on_stack.iter().fold(0, |z, k| z | k.0) & !crate::ability::ON_THE_BATTLEFIELD.0);
+        let any_listens_trigger_on_stack = listens_trigger_on_stack.iter().any(|z| z.0 != 0) || grants_trigger_on_stack.iter().any(|&g| g);
         let replaces: Vec<bool> = cards.iter().map(|c| !c.replacements.is_empty() || !c.preventions.is_empty()).collect();
         let any_replaces = replaces.iter().any(|&r| r);
         let mana_replaces: Vec<bool> =
@@ -5347,7 +5936,6 @@ impl CardTable {
         let block_rules: Vec<bool> =
             cards.iter().map(|c| !c.block_rules.is_empty() || !c.landwalk_exceptions.is_empty() || !c.blocker_limits.is_empty() || !c.block_capacities.is_empty() || !c.additional_blocks.is_empty()).collect();
         let attack_rules: Vec<bool> = cards.iter().map(|c| !c.attack_rules.is_empty()).collect();
-        let attack_alone_rules: Vec<bool> = cards.iter().map(|c| !c.attack_alone_rules.is_empty()).collect();
         let goads: Vec<bool> = cards.iter().map(|c| !c.goads.is_empty()).collect();
         let targeting_rules: Vec<bool> = cards.iter().map(|c| !c.targeting_rules.is_empty()).collect();
         let player_keywords: Vec<bool> = cards.iter().map(|c| !c.player_keywords.is_empty() || !c.player_protection.is_empty()).collect();
@@ -5398,6 +5986,9 @@ impl CardTable {
         let cloaked = CardId(
             cards.iter().position(|c| std::ptr::eq(*c, &crate::intrinsic::CLOAKED)).expect("the cloaked values") as u16,
         );
+        let morphed = CardId(
+            cards.iter().position(|c| std::ptr::eq(*c, &crate::intrinsic::MORPHED)).expect("the morphed values") as u16,
+        );
         let no_characteristics = CardId(
             cards.iter().position(|c| std::ptr::eq(*c, &crate::intrinsic::NO_CHARACTERISTICS)).expect("no characteristics") as u16,
         );
@@ -5435,13 +6026,20 @@ impl CardTable {
             hand_visibility,
             grants_play_rules,
             any_granted_play_rules,
+            grants_additional_triggers,
+            any_granted_additional_triggers,
+            grants_ways,
+            any_granted_ways,
+            listens_trigger_on_stack,
+            grants_trigger_on_stack,
+            trigger_on_stack_elsewhere,
+            any_listens_trigger_on_stack,
             replaces,
             any_replaces,
             mana_replaces,
             any_cast_limit,
             block_rules,
             attack_rules,
-            attack_alone_rules,
             goads,
             targeting_rules,
             player_keywords,
@@ -5462,6 +6060,7 @@ impl CardTable {
             intrinsic,
             face_down,
             cloaked,
+            morphed,
             no_characteristics,
             undercity,
             backs: Vec::new(),
@@ -5613,6 +6212,7 @@ impl CardTable {
         match how {
             FaceDown::Manifested => self.face_down,
             FaceDown::Cloaked => self.cloaked,
+            FaceDown::Bare => self.morphed,
         }
     }
 
@@ -5641,6 +6241,13 @@ impl CardTable {
     /// (CR 707.2, 708.2a, 712.3). The printed card of a transformed permanent is its front.
     pub fn current(&self, obj: &Obj) -> CardId {
         obj.copied_card().unwrap_or_else(|| self.face(obj.card, obj.transformed))
+    }
+
+    /// Whether `obj` is an emblem (CR 114): an object in the command zone with no types (CR 114.3), all of whose abilities
+    /// function there (CR 113.6p, 114.4). Anything else there is a card - a commander - whose abilities function there only
+    /// where they say so (CR 113.6b: eminence), the others on the battlefield alone (CR 113.6).
+    pub fn is_emblem(&self, obj: &Obj) -> bool {
+        obj.zone.is(ZoneKind::Command) && self.get(self.current(obj)).types == TypeSet::NONE
     }
 
     /// Every definition an object has rules from now: the one it has (`current`), then, for a merged permanent - or a copy of
@@ -5814,7 +6421,7 @@ impl CardTable {
     #[inline]
     pub fn looks_back(&self, ability: AbilityRef, event: &Event, seen_by_all: bool) -> bool {
         match event {
-            Event::ZoneChange { .. } => looks_back(self.zone_words(ability), event, seen_by_all),
+            Event::ZoneChange { .. } | Event::ControlChanged { .. } => looks_back(self.zone_words(ability), event, seen_by_all),
             _ => looks_back(ZoneWords::default(), event, false),
         }
     }
@@ -5849,7 +6456,17 @@ impl CardTable {
         match self.ability(ability) {
             AbilityDef::Activated(a) => a.modal,
             AbilityDef::Triggered(t) => t.modal,
-            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => None,
+            AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => None,
+        }
+    }
+
+    /// The way of casting cards a `Grant`'s ability names: a permanent's static way, printed or given
+    /// (`CardDef::permanent_way`), or a resolved ability's `lasting_ways` entry.
+    pub fn way_of(&self, way: AbilityRef) -> Option<&'static GrantedWay> {
+        let def = self.get(way.card);
+        match way.as_lasting_way() {
+            Some(k) => def.lasting_ways.get(k),
+            None => def.permanent_way(way),
         }
     }
 
@@ -5858,7 +6475,7 @@ impl CardTable {
     pub fn cost_choice_of(&self, ability: AbilityRef) -> &'static [ExtraCost] {
         match self.ability(ability) {
             AbilityDef::Activated(a) => a.cost_choice,
-            AbilityDef::Triggered(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) => &[],
+            AbilityDef::Triggered(_) | AbilityDef::Static(_) | AbilityDef::PlayRule(_) | AbilityDef::RegenerationBan(_) | AbilityDef::BlockAllowance(_) | AbilityDef::BandsWithOthers(_) | AbilityDef::TriggersAgain(_) | AbilityDef::GrantedWay(_) => &[],
         }
     }
 
@@ -5956,6 +6573,7 @@ fn miracle_resolves(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
             affordable: Vec::new(),
             additional_cost: false,
             repeat: false,
+            pawprints: Vec::new(),
         };
         match g.ask(item.controller, ask)? {
             Answer::Modes(chosen) => ways[chosen.first().copied().unwrap_or(0) as usize % ways.len()],
@@ -5998,13 +6616,21 @@ mod tests {
     /// is read, and "from anywhere other than ..." is about leaving the zones it doesn't name.
     #[test]
     fn zone_words_read_the_trigger_condition_only() {
-        let w = |from_anywhere, leaves_graveyard| ZoneWords { from_anywhere, leaves_graveyard };
+        let w = |from_anywhere, leaves_graveyard| ZoneWords { from_anywhere, leaves_graveyard, control_lost: false };
+        let lost = ZoneWords { from_anywhere: false, leaves_graveyard: false, control_lost: true };
         assert_eq!(zone_words("Whenever another card is put into a graveyard from anywhere, exile that card."), w(true, false));
         assert_eq!(zone_words("Whenever an artifact, creature, or enchantment card is put into a graveyard from anywhere, draw a card."), w(true, false));
         assert_eq!(zone_words("Whenever one or more cards leave your graveyard, put a +1/+1 counter on target creature you control."), w(false, true));
         assert_eq!(zone_words("When this creature enters, choose target permanent card in your graveyard that was put there from anywhere this turn."), w(false, false));
         assert_eq!(zone_words("When this creature enters from anywhere other than a graveyard or exile, roll a 20-sided die."), w(false, false));
         assert_eq!(zone_words("When this creature leaves the battlefield, return the exiled card to its owner's graveyard."), w(false, false));
+        // CR 603.10d: losing control, or an opponent gaining control from you, but not any other gaining of control.
+        assert_eq!(zone_words("When you lose control of this artifact, destroy it."), lost);
+        assert_eq!(zone_words("Whenever an opponent gains control of a permanent from you, you create a Treasure token."), lost);
+        assert_eq!(zone_words("Whenever you gain control of a creature, draw a card."), w(false, false));
+        assert_eq!(zone_words("Whenever an opponent gains control of a permanent, you draw a card from you."), w(false, false));
+        // "From you" alone is not a gain of control.
+        assert_eq!(zone_words("Whenever an opponent takes a card from you, you draw a card."), w(false, false));
     }
 
     /// CR 609.7a: the forms Oracle text refers to its own object by, read from the words (`names_its_source`).

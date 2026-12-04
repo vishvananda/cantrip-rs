@@ -51,22 +51,24 @@ pub struct Giver {
     pub by: Acquired,
     /// Exact generating ability's acquisition, separate from CR607 linked grouping and layer ordering.
     pub activation: Acquired,
-    pub origin: ObjectId,
+    /// The lending of another object's ability it is (`Chars::grant_ability_lent`), which `acquired` and `activation` name
+    /// too: `Lent::NONE` for one no donor lent.
+    pub lent: Lent,
     pub static_grant: bool,
 }
 
 impl Giver {
-    pub const NONE: Giver = Giver { object: ObjectId::NONE, acquired: Acquired::OWN, from: ObjectId::NONE, by: Acquired::OWN, activation: Acquired::OWN, origin: ObjectId::NONE, static_grant: false };
+    pub const NONE: Giver = Giver { object: ObjectId::NONE, acquired: Acquired::OWN, from: ObjectId::NONE, by: Acquired::OWN, activation: Acquired::OWN, lent: Lent::NONE, static_grant: false };
 
     /// The giver `object`'s effect `acquired` is, which put the ability there.
     const fn entry(object: ObjectId, acquired: Acquired) -> Giver {
-        Giver { object, acquired, from: object, by: acquired, activation: acquired, origin: ObjectId::NONE, static_grant: false }
+        Giver { object, acquired, from: object, by: acquired, activation: acquired, lent: Lent::NONE, static_grant: false }
     }
 
     /// The giver of a resolved effect that gave an object an ability (`EffectKind::AddAbility`): its source, as the effect's
     /// entry gives it (`GEntry::giver`).
     fn of_effect(e: &ContinuousEffect) -> Giver {
-        Giver::entry(e.source, Acquired { by: AcquiredBy::Grant, stamp: e.timestamp, part: 0 })
+        Giver::entry(e.source, Acquired { by: AcquiredBy::Grant, stamp: e.timestamp, part: 0, lent: Lent::NONE })
     }
 }
 
@@ -81,7 +83,8 @@ fn own_text(cards: &CardTable, chars: &Chars, ability: AbilityRef) -> bool {
 /// text `holder` has, as `ability_givers` counts it (`acquired`).
 fn given_ability(cards: &CardTable, state: &GameState, holder: ObjectId, ability: AbilityRef, giver: Giver) -> Linked {
     let text = cards.linked_card(ability.card);
-    let own = giver.object == ObjectId::NONE || (giver.object == holder && text == cards.linked_to(state, holder).text);
+    // One another object lent is that lending's, even of a card of the same name as `holder`'s (CR 607.5).
+    let own = giver.object == ObjectId::NONE || (giver.object == holder && !giver.lent.is_some() && text == cards.linked_to(state, holder).text);
     let acquired = if own { state.copy_acquired(holder) } else { giver.acquired };
     Linked { object: holder, text, acquired }
 }
@@ -107,6 +110,23 @@ pub fn ability_givers(cards: &CardTable, state: &GameState, log: &[Record], id: 
     let _ = chars_before(cards, state, log, id, Layer::PtDefine);
     drop(watch);
     GIVERS.with(|g| g.get())
+}
+
+/// The other object whose effect gave `by.object` the ability `by` names (CR 113.2c, 613.1f, 607.5): of its abilities now,
+/// the one of `by`'s text acquired as `by` was (`given_ability`), and its giver (`ability_givers`) - an Equipment for the
+/// ability it gives the creature, the source of the resolved spell or ability that granted it. None for an ability of the
+/// object's own text or of its own effect, or one it no longer has. Worked out only when asked (`Query::ability_giver`).
+pub fn ability_giver(cards: &CardTable, state: &GameState, log: &[Record], by: Linked) -> Option<ObjectId> {
+    let holder = by.object;
+    let chars = chars(cards, state, log, holder);
+    let givers = ability_givers(cards, state, log, holder);
+    chars
+        .abilities
+        .iter()
+        .zip(givers)
+        .find(|(a, giver)| a.is_some_and(|a| cards.linked_card(a.card) == by.text) && giver.acquired == by.acquired)
+        .map(|(_, giver)| giver.object)
+        .filter(|&giver| giver != ObjectId::NONE && giver != holder)
 }
 
 /// Whether an object could now have an ability by anything but its own text (CR 607.5): a copy effect applied to a permanent
@@ -162,7 +182,8 @@ pub fn instance(cards: &CardTable, state: &GameState, log: &[Record], id: Object
         let giver = givers.as_ref().map_or(Giver::NONE, |g| g[at]);
         AbilityAcquisition {
             acquired: if giver.from == ObjectId::NONE { text } else { giver.activation },
-            origin: giver.origin,
+            origin: giver.lent.donor,
+            granter: giver.object,
             ordinal: 0,
             static_grant: giver.static_grant,
         }
@@ -249,16 +270,16 @@ fn watched_givers(id: ObjectId) -> Option<[Giver; cantrip_state::MAX_ABILITIES]>
 fn watching_givers(cards: &CardTable, id: ObjectId, giver: Giver, chars: &mut Chars, f: impl FnOnce(&mut Chars)) {
     let Some(givers) = watched_givers(id) else { return f(chars) };
     let before = chars.abilities;
-    // The donor of each ability there so far, as the earlier entries noted it; then what this entry lent.
-    let origins: [ObjectId; cantrip_state::MAX_ABILITIES] = std::array::from_fn(|slot| if before[slot].is_some() { givers[slot].origin } else { ObjectId::NONE });
+    // The lending of each ability there so far, as the earlier entries noted it; then what this entry lent.
+    let origins: [Lent; cantrip_state::MAX_ABILITIES] = std::array::from_fn(|slot| if before[slot].is_some() { givers[slot].lent } else { Lent::NONE });
     let at = &*chars as *const Chars as usize;
     let lent = cantrip_api::noting_lent(at, || f(chars));
     let mut now = origins;
     for (slot, ability) in chars.abilities.iter().enumerate() {
-        if ability.is_none() || *ability != before[slot] { now[slot] = ObjectId::NONE; }
+        if ability.is_none() || *ability != before[slot] { now[slot] = Lent::NONE; }
     }
-    for (slot, origin) in lent {
-        now[slot] = origin;
+    for (slot, lending) in lent {
+        now[slot] = lending;
     }
     let mut after = givers;
     // An ability that left a slot and is now in another was moved (the abilities kept by "loses all abilities except mana
@@ -275,10 +296,12 @@ fn watching_givers(cards: &CardTable, id: ObjectId, giver: Giver, chars: &mut Ch
                 now[slot] = origins[from];
                 givers[from]
             }
-            None if giver.object == id && ability.is_some_and(|a| own_text(cards, chars, a)) => Giver { from: giver.from, by: giver.by, activation: giver.activation, static_grant: giver.static_grant, ..Giver::NONE },
-            None => giver,
+            None if giver.object == id && !now[slot].is_some() && ability.is_some_and(|a| own_text(cards, chars, a)) => Giver { from: giver.from, by: giver.by, activation: giver.activation, static_grant: giver.static_grant, ..Giver::NONE },
+            // One another object lent is that lending's acquisition (CR 607.5): linked only to the abilities the same
+            // lending gave, not to another donor's of the same name, nor to the same donor's lent before and lent again.
+            None => Giver { acquired: Acquired { lent: now[slot], ..giver.acquired }, activation: Acquired { lent: now[slot], ..giver.activation }, ..giver },
         };
-        after[slot].origin = now[slot];
+        after[slot].lent = now[slot];
     }
     GIVERS.with(|g| g.set(after));
 }
@@ -585,7 +608,7 @@ fn cross_check(cards: &CardTable, state: &GameState, log: &[Record], o: &ObjCtx,
         return;
     }
     CHECKING.with(|c| c.set(true));
-    let fresh = Pass::new(PassKey { epoch: state.chars_epoch, judged: state.judged_face_up.get(), judged_as: state.judged_as.get() }, state.epoch);
+    let fresh = Pass::new(PassKey::of(state), state.epoch);
     let again = before(&Ctx { cards, state, log, pass: &fresh }, o, layers, false).chars;
     CHECKING.with(|c| c.set(false));
     assert!(again == *kept, "the layers' pass kept other characteristics for {:?} than a pass of its own works out", o.id);
@@ -624,9 +647,9 @@ struct ObjCtx<'a> {
     room: bool,
     spell: bool,
     on_battlefield: bool,
-    /// A card in exile, read as itself (CR 400.7): no continuous effect reaches one there but a resolved effect's grant of an
-    /// ability (CR 113.6b, 613.1f), which is all that is applied to it.
-    in_exile: bool,
+    /// A card in exile or a graveyard, read as itself (CR 400.7): no continuous effect reaches one there but a resolved
+    /// effect's grant of an ability (CR 113.6b, 613.1f), which is all that is applied to it.
+    in_exile_or_graveyard: bool,
     has_counters: bool,
     has_hone: bool,
 }
@@ -710,7 +733,7 @@ fn object<'a>(cards: &CardTable, state: &'a GameState, id: ObjectId) -> Object<'
     let sources = crate::merge::sources(state, copy);
     // A copy effect that doesn't copy color leaves the colors of the values beneath it (CR 707.9c, 613.2a).
     let kept_colors = copy.filter(|c| c.color_uncopied()).map(|c| values_colors(cards, state, id, Some(c), u32::MAX));
-    let o = ObjCtx { id, obj, card, def, copy, kept_colors, sources, room, spell, on_battlefield: false, in_exile: false, has_counters: false, has_hone: false };
+    let o = ObjCtx { id, obj, card, def, copy, kept_colors, sources, room, spell, on_battlefield: false, in_exile_or_graveyard: false, has_counters: false, has_hone: false };
     // An object that has ceased to be itself - changed zones or ceased to exist - is as it last was (CR 400.7, 608.2h,
     // 603.10).
     if let Some(last) = state.last_known(id) {
@@ -719,16 +742,16 @@ fn object<'a>(cards: &CardTable, state: &'a GameState, id: ObjectId) -> Object<'
     // A phased-out permanent keeps its counters and the effects on it (CR 702.26d, 702.26f), so it is worked out as it is on
     // the battlefield, though no rule asks while it is phased out: what it shows, and what it is again as it phases in.
     let on_battlefield = (obj.zone.is(ZoneKind::Battlefield) || obj.zone.is(ZoneKind::PhasedOut)) && obj.became.is_none();
-    // A card in exile is as its card is, but for an ability an effect gave it there (CR 113.6b, 613.1f: Q, Stacking the
-    // Deck's; `given_in_exile`). The effects list holds only what is live, so the grant ends with its duration, and an object
-    // that has become another (CR 400.7) is read as it last was, before any of this (`last_known`), so nothing follows a card
-    // across zones.
-    let in_exile = obj.zone.is(ZoneKind::Exile) && obj.became.is_none();
-    let granted_in_exile = in_exile && state.effects.iter().any(|e| e.affected == id && given_in_exile(&e.kind));
+    // A card in exile or a graveyard is as its card is, but for an ability an effect gave it there (CR 113.6b, 613.1f: Q,
+    // Stacking the Deck's; Cursecloth Wrappings' embalm; `given_off_the_battlefield`). The effects list holds only what is live,
+    // so the grant ends with its duration, and an object that has become another (CR 400.7) is read as it last was, before
+    // any of this (`last_known`), so nothing follows a card across zones.
+    let in_exile_or_graveyard = (obj.zone.is(ZoneKind::Exile) || obj.zone.is(ZoneKind::Graveyard)) && obj.became.is_none();
+    let granted_off_the_battlefield = in_exile_or_graveyard && state.effects.iter().any(|e| e.affected == id && given_off_the_battlefield(&e.kind));
     // What could apply at all, found once: most objects have no effects, no statics touch them, and no counters.
     // A spell's text can be changed too (CR 612.1: "target spell or permanent").
     // The effects on a card do not follow it to the stack (CR 400.7): a card judged as a spell has none.
-    let has_effects = (on_battlefield || spell || granted_in_exile) && judged_as.is_none() && state.effects.iter().any(|e| e.affected == id);
+    let has_effects = (on_battlefield || spell || granted_off_the_battlefield) && judged_as.is_none() && state.effects.iter().any(|e| e.affected == id);
     // P/T counters also modify creature cards in other zones (CR 122.1a). A hypothetical spell is a new object, not
     // the card whose counters these are; departed objects use their last-known characteristics above.
     let has_counters = judged_as.is_none() && obj.became.is_none() && obj.has_counters();
@@ -749,12 +772,13 @@ fn object<'a>(cards: &CardTable, state: &'a GameState, id: ObjectId) -> Object<'
             return Object::Bare(card, true);
         }
     }
-    Object::Full(ObjCtx { on_battlefield, in_exile, has_counters, has_hone, ..o })
+    Object::Full(ObjCtx { on_battlefield, in_exile_or_graveyard, has_counters, has_hone, ..o })
 }
 
-/// The effects that apply to a card in exile: an ability an effect gave it there (CR 113.6b, 613.1f) - one written out (Q,
-/// Stacking the Deck's) or a keyword (Delay's and Epochrasite's "it gains suspend", CR 702.62a).
-fn given_in_exile(kind: &EffectKind) -> bool {
+/// The effects that apply to a card in exile or a graveyard: an ability an effect gave it there (CR 113.6b, 613.1f) - one
+/// written out (Q, Stacking the Deck's, Cursecloth Wrappings' embalm) or a
+/// keyword (Delay's and Epochrasite's "it gains suspend", CR 702.62a).
+fn given_off_the_battlefield(kind: &EffectKind) -> bool {
     matches!(kind, EffectKind::AddAbility(_) | EffectKind::AddKeywords(_))
 }
 
@@ -854,6 +878,16 @@ struct PassKey {
     epoch: u64,
     judged: Option<ObjectId>,
     judged_as: Option<(ObjectId, CardId)>,
+    /// The permanent being judged as it would exist on the battlefield as it enters (`GameState::judged_entering`), which
+    /// devotion does not count there: what is worked out for that question is kept apart.
+    entering: Option<ObjectId>,
+}
+
+impl PassKey {
+    /// The key of a pass made for `state` as it stands now.
+    fn of(state: &GameState) -> PassKey {
+        PassKey { epoch: state.chars_epoch, judged: state.judged_face_up.get(), judged_as: state.judged_as.get(), entering: state.judged_entering.get() }
+    }
 }
 
 /// An object's characteristics at a point of the layers, with the parts of effects (CR 613.6) that began to apply to it.
@@ -899,7 +933,7 @@ pub(crate) fn verifying() -> bool {
 /// The pass for this position and history, made if there is none.
 fn pass(cards: &CardTable, state: &GameState, log: &[Record]) -> std::rc::Rc<Pass> {
     let _ = cards;
-    let key = PassKey { epoch: state.chars_epoch, judged: state.judged_face_up.get(), judged_as: state.judged_as.get() };
+    let key = PassKey::of(state);
     {
         let cache = state.layer_pass.0.borrow();
         for kept in cache.iter().rev() {
@@ -1136,6 +1170,10 @@ fn own_statics(cx: &Ctx, o: &ObjCtx, layer: Layer, chars: &mut Chars) {
                 chars.power = Some(power);
                 chars.toughness = Some(toughness);
             }
+        } else if layer == Layer::Type {
+            let (types, subtypes) = (chars.types, chars.subtypes);
+            (st.apply)(&view.as_text(by), o.id, chars);
+            subtypes_follow_types(types, subtypes, chars);
         } else {
             (st.apply)(&view.as_text(by), o.id, chars);
         }
@@ -1290,9 +1328,15 @@ fn static_sources<'a>(cards: &CardTable, state: &'a GameState) -> std::cell::Ref
                 made.targeting.push(source);
             }
         }
-        // An emblem's static abilities function in the command zone (CR 114.4).
+        // An emblem's static abilities function in the command zone (CR 113.6p, 114.4), as a permanent's do on the battlefield.
+        // A card there (a commander) has only those that say they function there (`StaticDef::from`, CR 113.6b); its others
+        // function on the battlefield alone (CR 113.6), so one with none of the command zone's is no source.
         for &source in state.zone(Zone::COMMAND) {
-            note(&mut made.list, source, ZoneKind::Battlefield);
+            if cards.is_emblem(state.obj(source)) {
+                note(&mut made.list, source, ZoneKind::Battlefield);
+            } else if statics_of(cards, state, source).any(|s| s.from == ZoneKind::Command) {
+                note(&mut made.list, source, ZoneKind::Command);
+            }
         }
         if cards.graveyard_statics {
             for p in state.seats() {
@@ -1397,21 +1441,32 @@ fn initial(cards: &CardTable, card: CardId, copy: Option<&Copiable>) -> Chars {
     };
     // "Except it's legendary" or "except it isn't legendary" (CR 707.9b).
     let legendary = copy.and_then(|c| c.legendary_stated()).unwrap_or(def.supertypes.legendary);
+    // "Except it's red in addition to its other colors" (CR 707.9d, `Copiable::with_color`): a card's other colors are its mana
+    // cost's, its color indicator and color-defining abilities left behind; a token's are what the text that made it gave it
+    // (CR 111.4, 707.2), no indicator.
+    let colors = match copy {
+        Some(c) if c.colors_added() => {
+            let others = if !def.oracle { words.colors(def.colors()) } else if no_cost { ColorSet::NONE } else { def.cost.colors() };
+            c.colors.map(|added| ColorSet(others.0 | added.0))
+        }
+        _ => colors,
+    };
     // "Except it's a 5/5 black Demon" (CR 707.9b, 205.1a): the types and subtypes the exception states, instead of the
     // card's; an instant or sorcery stays one, with its spell types. Changeling, which defines the subtypes it replaced,
     // is not copied (CR 707.9d), though an exception may give it again.
     let stated = copy.is_some_and(|c| c.types_stated());
-    let (types, subtypes) = if stated {
+    let (types, kept) = if stated {
         let spell = TypeSet(def.types.0 & TypeSet::of(&[CardType::Instant, CardType::Sorcery]).0);
         let spell_types = if spell.0 != 0 {
             def.subtypes.iter().filter(|s| !s.is_creature_type()).fold(SubtypeSet::NONE, SubtypeSet::with)
         } else {
             SubtypeSet::NONE
         };
-        (TypeSet(spell.0 | extra_types.0), spell_types.union(extra_subtypes))
+        (TypeSet(spell.0 | extra_types.0), spell_types)
     } else {
-        (TypeSet(def.types.0 | extra_types.0), words.subtypes(def.subtypes).union(extra_subtypes))
+        (TypeSet(def.types.0 | extra_types.0), words.subtypes(def.subtypes))
     };
+    let subtypes = kept.union(extra_subtypes);
     let printed_keywords = def.printed_keywords();
     let printed_keywords = if copy.is_some_and(|c| c.excluded_cdas().contains(CdaExclusions::TYPES)) {
         Keywords(printed_keywords.0 & !Keywords::of(&[Keyword::Changeling]).0)
@@ -1472,6 +1527,10 @@ fn initial(cards: &CardTable, card: CardId, copy: Option<&Copiable>) -> Chars {
         lost_all: false,
         text_lost: false,
     };
+    // CR 205.3d, 707.9b: an exception's subtype that corresponds to none of the copy's card types is not gained, and is
+    // not part of its copiable values: a Glasspool Mimic that copies a crewed Vehicle is no Shapeshifter Rogue, even once
+    // it is crewed itself (its ruling).
+    subtypes_follow_types(types, kept, &mut chars);
     changeling(&mut chars);
     chars
 }
@@ -1514,8 +1573,11 @@ fn doors(cards: &CardTable, card: CardId, unlocked: u8, copy: Option<&Copiable>,
             _ => def.name,
         };
     }
-    if copy.is_none_or(|c| c.colors.is_none()) {
-        chars.colors = def.room_cost(unlocked).colors();
+    match copy.and_then(|c| c.colors.map(|colors| (colors, c.colors_added()))) {
+        None => chars.colors = def.room_cost(unlocked).colors(),
+        // A Room's mana cost is its unlocked doors' (CR 709.5): the colors an "in addition" exception adds join those.
+        Some((added, true)) => chars.colors = ColorSet(def.room_cost(unlocked).colors().0 | added.0),
+        Some((_, false)) => {}
     }
     let mut abilities = [None; MAX_ABILITIES];
     let mut n = 0;
@@ -1693,11 +1755,137 @@ enum GKind {
     /// A static ability `holder` was given that affects other objects (CR 613.1f, 613.7a). `ability` is the ability, where
     /// it was given in this very layer (layer 6): it applies only once `holder` has it.
     Given { holder: ObjectId, st: &'static StaticDef, ability: Option<AbilityRef>, by: Linked },
-    /// A resolved spell's or ability's (CR 611.2), which names the object; a keyword counter's (CR 122.1b, 613.7c).
-    Effect(ContinuousEffect),
+    /// A resolved spell's or ability's (CR 611.2), which names the object; a keyword counter's (CR 122.1b, 613.7c). The
+    /// effect's parts in this layer on that object (`Parts`: one instruction's changes, `Game::effect_scope`), the first
+    /// made of which it is.
+    Effect(ContinuousEffect, Parts),
     /// A static ability `holder` was granted that applies to it alone (CR 613.7a), with it as its source; `ability` as for
     /// `Given`.
     Granted { holder: ObjectId, st: &'static StaticDef, ability: Option<AbilityRef>, by: Linked },
+}
+
+/// Where the parts of one resolved effect in a layer are among the game's effects (`GameState::effects`): from index `at`
+/// on, the `n` effects with its timestamp, source and object that apply in the layer (CR 613.6, 613.7b: the changes one
+/// instruction makes, `Game::effect_scope`). One part, the effect itself, for an effect made alone and for a keyword
+/// counter's. `guarded`: a part does something only to an object that has something (`part_applies`); `off`: a part is given
+/// a card in exile or a graveyard (`given_off_the_battlefield`).
+#[derive(Clone, Copy)]
+struct Parts {
+    at: u32,
+    n: u32,
+    guarded: bool,
+    off: bool,
+}
+
+impl Parts {
+    const ONE: Parts = Parts { at: 0, n: 1, guarded: false, off: false };
+}
+
+/// Whether `b` is a part of the effect `a` is a part of: made with its timestamp (CR 613.7b), by the same source, on the
+/// same object. Two effects made apart never share a timestamp.
+fn one_effect(a: &ContinuousEffect, b: &ContinuousEffect) -> bool {
+    a.timestamp == b.timestamp && a.source == b.source && a.affected == b.affected
+}
+
+/// Whether a resolved effect's change of `kind` does something to an object with `chars`: a text change only where its word
+/// is (CR 612.1, 612.2), "all creature types" and a set creature type only on a creature or a Kindred, an added subtype only
+/// on an object with a card type it corresponds to (CR 205.3d: a "Spider Hero in addition to its other types" only while
+/// it is a creature or a Kindred), a set land type only on a land (CR 305.7). Every other change does what it says to
+/// whatever it is applied to.
+fn part_applies(kind: &EffectKind, chars: &Chars) -> bool {
+    match *kind {
+        EffectKind::ChangeText { from: Word::Subtype(from), .. } => {
+            (chars.subtypes.has(from) && !(from.is_creature_type() && chars.keywords.has(Keyword::Changeling)))
+                || Keyword::landwalk(from).is_some_and(|walk| chars.keywords.matches(walk))
+        }
+        EffectKind::ChangeText { from: Word::Color(from), .. } => chars.hexproof_from.colors().has(from) || chars.protection.has(from),
+        EffectKind::AddAllCreatureTypes | EffectKind::SetCreatureType(_) => chars.is(CardType::Creature) || chars.is(CardType::Kindred),
+        EffectKind::AddSubtype(s) => s.card_types().0 & chars.types.0 != 0,
+        EffectKind::SetLandType(_) => chars.is(CardType::Land),
+        _ => true,
+    }
+}
+
+/// Whether what a change of `kind` does depends on the object it is applied to (`part_applies`).
+fn guarded(kind: &EffectKind) -> bool {
+    matches!(
+        kind,
+        EffectKind::ChangeText { .. }
+            | EffectKind::AddAllCreatureTypes
+            | EffectKind::SetCreatureType(_)
+            | EffectKind::AddSubtype(_)
+            | EffectKind::SetLandType(_)
+    )
+}
+
+/// Where a change comes among the parts of one effect in its layer (CR 613.6). One effect's parts are simultaneous: "becomes
+/// a green Elk creature" makes the object a creature and an Elk at once, not in the order the card's code wrote them. So
+/// they apply by what each does, not by the order made: first what sets the card types (dropping the subtypes of the types
+/// lost, CR 205.1a); then what takes away (supertypes, subtypes, abilities, keywords) or sets the colors; then what adds card
+/// types or supertypes; then what sets a family of subtypes, judged on the types the effect made (CR 205.3d: an Elk only if
+/// it is now a creature); last what adds. The parts of one rank are in the order made, and commute in everything a printed
+/// effect does (two adds; two removals; a creature type and a land type set): only two settings of one characteristic in
+/// one effect - which no effect prints - or the order of two abilities granted together would tell the order apart.
+fn part_rank(kind: &EffectKind) -> u8 {
+    match kind {
+        EffectKind::SetTypes(_) => 0,
+        EffectKind::LoseSupertypes(_)
+        | EffectKind::LoseAllCreatureTypes
+        | EffectKind::LoseSubtypesOf(_)
+        | EffectKind::LoseAllAbilities
+        | EffectKind::LoseKeywords(_)
+        | EffectKind::LoseBandsWithOthers
+        | EffectKind::LoseEnchant(_)
+        | EffectKind::SetColors(_) => 1,
+        EffectKind::AddTypes(_) | EffectKind::AddSupertypes(_) => 2,
+        EffectKind::SetCreatureType(_) | EffectKind::SetLandType(_) => 3,
+        _ => 4,
+    }
+}
+const PART_RANKS: u8 = 5;
+
+/// The parts of the effect `e` is the first of (`Parts`) in `layer`, from the game's effects, in the order made.
+fn parts_of<'s>(state: &'s GameState, e: ContinuousEffect, parts: Parts, layer: Layer) -> impl Iterator<Item = &'s ContinuousEffect> + 's {
+    let from = state.effects.get(parts.at as usize..).unwrap_or(&[]);
+    from.iter().filter(move |p| one_effect(&e, p) && effect_layer(p.kind) == Some(layer)).take(parts.n as usize)
+}
+
+/// Whether a part of one effect does something to an object in its zone (`given_off_the_battlefield`) with `chars`, as the
+/// parts before it left it (`part_applies`).
+fn part_applies_to(o: &ObjCtx, part: &ContinuousEffect, chars: &Chars) -> bool {
+    (o.on_battlefield || o.spell || given_off_the_battlefield(&part.kind)) && part_applies(&part.kind, chars)
+}
+
+/// Applies the parts of one effect in `layer` to an object (CR 613.6), by rank (`part_rank`): each part that does something
+/// to it as the parts before it left it (`part_applies_to`).
+fn apply_parts(cards: &CardTable, state: &GameState, o: &ObjCtx, e: ContinuousEffect, parts: Parts, layer: Layer, chars: &mut Chars) {
+    for rank in 0..PART_RANKS {
+        for part in parts_of(state, e, parts, layer).filter(|p| part_rank(&p.kind) == rank) {
+            if part_applies_to(o, part, chars) {
+                apply_effect(cards, part, layer, chars);
+            }
+        }
+    }
+}
+
+/// Whether one effect's parts in `layer` apply differently to an object as it is (`here`) and as another effect would leave
+/// it (`there`): the dependency system's question of an effect of several parts (CR 613.8a: applying the other changes what
+/// a part applies to), each part judged where it comes in the effect, on the object as the effect's parts before it left it.
+fn parts_apply_differently(cards: &CardTable, state: &GameState, o: &ObjCtx, e: ContinuousEffect, parts: Parts, layer: Layer, here: &Chars, there: &Chars) -> bool {
+    let (mut here, mut there) = (*here, *there);
+    for rank in 0..PART_RANKS {
+        for part in parts_of(state, e, parts, layer).filter(|p| part_rank(&p.kind) == rank) {
+            let (on_here, on_there) = (part_applies_to(o, part, &here), part_applies_to(o, part, &there));
+            if on_here != on_there {
+                return true;
+            }
+            if on_here {
+                apply_effect(cards, part, layer, &mut here);
+                apply_effect(cards, part, layer, &mut there);
+            }
+        }
+    }
+    false
 }
 
 impl GEntry {
@@ -1705,14 +1893,14 @@ impl GEntry {
     fn text(&self) -> &'static str {
         match self.kind {
             GKind::Static { st, .. } | GKind::Given { st, .. } | GKind::Granted { st, .. } | GKind::Retained { st, .. } => st.text,
-            GKind::Effect(_) => "a resolved effect",
+            GKind::Effect(..) => "a resolved effect",
         }
     }
 
     /// The object whose effect it is, and the effect, for the abilities' givers (`ability_givers`): its timestamp (CR 613.7),
     /// and for a static ability, which of its source's static abilities it is, so two are two effects (CR 607.5).
     fn giver(&self, cards: &CardTable, state: &GameState) -> Giver {
-        let grant = |part: usize| Acquired { by: AcquiredBy::Grant, stamp: self.timestamp, part: u8::try_from(part).unwrap_or(u8::MAX) };
+        let grant = |part: usize| Acquired { by: AcquiredBy::Grant, stamp: self.timestamp, part: u8::try_from(part).unwrap_or(u8::MAX), lent: Lent::NONE };
         let part_of = |source: ObjectId, st: &'static StaticDef| {
             statics_of(cards, state, source).position(|s| std::ptr::eq(s, st)).unwrap_or(0)
         };
@@ -1730,22 +1918,24 @@ impl GEntry {
                 Giver { activation, static_grant: true, ..Giver::entry(source, by) }
             }
             GKind::Given { holder, st, .. } | GKind::Granted { holder, st, .. } => Giver { static_grant: true, ..Giver::entry(holder, grant(part_of(holder, st))) },
-            GKind::Effect(e) => Giver::entry(e.source, grant(0)),
+            GKind::Effect(e, _) => Giver::entry(e.source, grant(0)),
         }
     }
 
     /// Whether another effect could change whether it applies to an object or what it does there (CR 613.8a(b)), which is
     /// what the dependency system judges: a static ability's reach and effect ("other creatures", "each land", "+1/+1 for
     /// each artifact"), and the resolved effects that do something only to an object that has something - a text change,
-    /// only where its word is (CR 612.1); "all creature types" and a creature type set, only to a creature or Kindred (CR
-    /// 205.3d). Every other resolved effect names the objects it applies to (CR 611.2c) and does the same to each whatever
-    /// was done before it. Every static ability is judged - a later part of an effect too, which applies to the set its first
-    /// part did (CR 613.6) but may do what other objects decide, and an ability granted an object, to it alone.
+    /// only where its word is (CR 612.1); "all creature types", a creature type set and a subtype added, only to an object
+    /// of a card type it corresponds to (CR 205.3d). Every other resolved effect names the objects it applies to (CR
+    /// 611.2c) and does the same to each whatever was done before it. Every static ability is judged - a later part of an
+    /// effect too, which applies to the set its first part did (CR 613.6) but may do what other objects decide, and an
+    /// ability granted an object, to it alone. A resolved effect of several parts in the layer is judged if any part is
+    /// (`Parts::guarded`).
     fn dependent(&self) -> bool {
         match self.kind {
             // A later part applies to the set its first part did (CR 613.6), but what it does may still depend on others.
             GKind::Static { .. } | GKind::Given { .. } | GKind::Granted { .. } | GKind::Retained { .. } => true,
-            GKind::Effect(e) => matches!(e.kind, EffectKind::ChangeText { .. } | EffectKind::AddAllCreatureTypes | EffectKind::SetCreatureType(_)),
+            GKind::Effect(e, parts) => if parts.n > 1 { parts.guarded } else { guarded(&e.kind) },
         }
     }
 }
@@ -1868,8 +2058,32 @@ fn collect_entries(cx: &Ctx, li: usize) -> Vec<GEntry> {
             }
         }
     }
-    for e in state.effects.iter().filter(|e| effect_layer(e.kind) == Some(layer)) {
-        entries.push(GEntry { kind: GKind::Effect(*e), timestamp: e.timestamp, seq: 2 });
+    // The parts of one effect in this layer on one object are one entry (CR 613.6, 613.8b: an effect that depends on it
+    // waits for all of it): the effects made with one timestamp by one source (`one_effect`, `Game::effect_scope`), which
+    // are among the entries
+    // this loop has pushed under that timestamp.
+    let resolved = entries.len();
+    for (i, e) in state.effects.iter().enumerate().filter(|(_, e)| effect_layer(e.kind) == Some(layer)) {
+        let part_of = entries[resolved..]
+            .iter_mut()
+            .rev()
+            .take_while(|entry| entry.timestamp == e.timestamp)
+            .find_map(|entry| match &mut entry.kind {
+                GKind::Effect(first, parts) if one_effect(first, e) => Some(parts),
+                _ => None,
+            });
+        match part_of {
+            Some(parts) => {
+                parts.n += 1;
+                parts.guarded |= guarded(&e.kind);
+                parts.off |= given_off_the_battlefield(&e.kind);
+            }
+            None => {
+                let at = u32::try_from(i).unwrap_or(u32::MAX);
+                let parts = Parts { at, n: 1, guarded: guarded(&e.kind), off: given_off_the_battlefield(&e.kind) };
+                entries.push(GEntry { kind: GKind::Effect(*e, parts), timestamp: e.timestamp, seq: 2 });
+            }
+        }
     }
     for e in &state.effects {
         if let Some((st, first, binding)) = retained_static(cards, e)
@@ -1889,7 +2103,7 @@ fn collect_entries(cx: &Ctx, li: usize) -> Vec<GEntry> {
                     let mut fx = Vec::new();
                     keyword_counters(state, id, obj, &mut fx);
                     for e in fx {
-                        entries.push(GEntry { kind: GKind::Effect(e), timestamp: e.timestamp, seq: 2 });
+                        entries.push(GEntry { kind: GKind::Effect(e, Parts::ONE), timestamp: e.timestamp, seq: 2 });
                     }
                 }
             }
@@ -1988,24 +2202,15 @@ fn applies(view: &View, o: &ObjCtx, entry: &GEntry, snap: &Snap) -> bool {
                 && ability.is_none_or(|a| view.chars(holder).abilities.contains(&Some(a)))
                 && (st.affects)(&View { asking: Some(by), ..*view }, holder, id, &snap.chars)
         }
-        GKind::Effect(e) => {
+        // One part alone: where its zone and the object admit it (`part_applies`).
+        GKind::Effect(e, parts) if parts.n <= 1 => {
             e.affected == id
-                && (o.on_battlefield || o.spell || (o.in_exile && given_in_exile(&e.kind)))
-                && match e.kind {
-                    EffectKind::ChangeText { from: Word::Subtype(from), .. } => {
-                        let chars = &snap.chars;
-                        (chars.subtypes.has(from) && !(from.is_creature_type() && chars.keywords.has(Keyword::Changeling)))
-                            || Keyword::landwalk(from).is_some_and(|walk| chars.keywords.matches(walk))
-                    }
-                    EffectKind::ChangeText { from: Word::Color(from), .. } => {
-                        snap.chars.hexproof_from.colors().has(from) || snap.chars.protection.has(from)
-                    }
-                    EffectKind::AddAllCreatureTypes | EffectKind::SetCreatureType(_) => {
-                        snap.chars.is(CardType::Creature) || snap.chars.is(CardType::Kindred)
-                    }
-                    _ => true,
-                }
+                && (o.on_battlefield || o.spell || (o.in_exile_or_graveyard && given_off_the_battlefield(&e.kind)))
+                && part_applies(&e.kind, &snap.chars)
         }
+        // Several: to its object, where its zone admits any part; each part is judged where it comes in the effect
+        // (`apply_parts`), and the dependency system asks of every part (`parts_apply_differently`).
+        GKind::Effect(e, parts) => e.affected == id && (o.on_battlefield || o.spell || (o.in_exile_or_graveyard && parts.off)),
         GKind::Granted { holder, ability, .. } => holder == id && ability.is_none_or(|a| snap.chars.abilities.contains(&Some(a))),
     }
 }
@@ -2045,13 +2250,72 @@ fn strippers_present(cards: &CardTable, state: &GameState) -> bool {
         || (state.statics_seen && abilities_may_be_lost(cards, state))
 }
 
-/// What `entry` does to the object, which it applies to.
-fn apply_raw(view: &View, layer: Layer, id: ObjectId, entry: &GEntry, chars: &mut Chars) {
+/// What `entry` does to the object, which it applies to: what it says (`apply_written`), and in layer 4 what that leaves of
+/// the object's subtypes (`subtypes_follow_types`).
+fn apply_raw(view: &View, layer: Layer, o: &ObjCtx, entry: &GEntry, chars: &mut Chars) {
+    if layer != Layer::Type {
+        return apply_written(view, layer, o, entry, chars);
+    }
+    let (types, subtypes) = (chars.types, chars.subtypes);
+    apply_written(view, layer, o, entry, chars);
+    subtypes_follow_types(types, subtypes, chars);
+}
+
+/// The subtypes an object's card types allow, the one place the layers decide it (CR 205.3d, 205.1a), asked after each
+/// change of layer 4 (`apply_raw`, `own_statics`) and of a copy effect's exceptions (`initial`), with `types` and
+/// `subtypes` what the object had before the change. CR 205.3d: "An object can't gain a subtype that doesn't correspond
+/// to one of that object's types": a subtype the change gave that no card type of the object's corresponds to is not
+/// gained. CR 205.1a: "If an object's card type is removed, the subtypes correlated with that card type will remain if
+/// they are also the subtypes of a card type the object currently has; otherwise, they are also removed for the entire
+/// time the object's card type is removed": the change that takes a card type takes those subtypes. What the change left
+/// alone stays. Kept step by step as the layer applies, the layer-4 result keeps it whatever the order of the effects; a
+/// later effect that gives the card type back does not give back what was removed, and an effect that adds a subtype
+/// waits for one that gives it the card type, by dependency (CR 613.8a: `part_applies`, `Judge::depends`). An effect that
+/// takes a card type waits for nothing by it: what it takes with the type, it takes from whatever came before it (CR 613.7).
+fn subtypes_follow_types(types: TypeSet, subtypes: SubtypeSet, chars: &mut Chars) {
+    let lost = TypeSet(types.0 & !chars.types.0);
+    let gained = chars.subtypes.minus(subtypes);
+    if lost.0 == 0 && gained.is_empty() {
+        return;
+    }
+    let lost_with = if lost.0 == 0 { SubtypeSet::NONE } else { subtypes_of(lost) };
+    chars.subtypes = chars.subtypes.minus(gained.union(lost_with).minus(subtypes_of(chars.types)));
+}
+
+/// Every subtype that corresponds to one of `types` (CR 205.3d, 205.3g-q), by `Subtype::card_types`, gathered once per card
+/// type.
+fn subtypes_of(types: TypeSet) -> SubtypeSet {
+    static OF: std::sync::OnceLock<[SubtypeSet; 16]> = std::sync::OnceLock::new();
+    let of = OF.get_or_init(|| {
+        let mut of = [SubtypeSet::NONE; 16];
+        for s in Subtype::ALL {
+            for t in CardType::ALL {
+                if s.card_types().has(t) {
+                    of[t as usize] = of[t as usize].with(s);
+                }
+            }
+        }
+        of
+    });
+    let mut all = SubtypeSet::NONE;
+    let mut bits = types.0;
+    while bits != 0 {
+        all = all.union(of[bits.trailing_zeros() as usize]);
+        bits &= bits - 1;
+    }
+    all
+}
+
+/// What `entry` says it does to the object, which it applies to.
+fn apply_written(view: &View, layer: Layer, o: &ObjCtx, entry: &GEntry, chars: &mut Chars) {
+    let id = o.id;
     match entry.kind {
         GKind::Retained { effect, st, binding, .. } => apply_static(st, &view.as_text(binding.by), effect.source, id, chars),
         GKind::Static { source, st, by, .. } => apply_static(st, &view.as_text(by), source, id, chars),
         GKind::Given { holder, st, by, .. } => apply_static(st, &View { asking: Some(by), ..*view }, holder, id, chars),
-        GKind::Effect(e) => apply_effect(view.cards, &e, layer, chars),
+        GKind::Effect(e, parts) if parts.n <= 1 => apply_effect(view.cards, &e, layer, chars),
+        // Every part of one effect in this layer, together (CR 613.6).
+        GKind::Effect(e, parts) => apply_parts(view.cards, view.state, o, e, parts, layer, chars),
         GKind::Granted { st, by, .. } => (st.apply)(&View { asking: Some(by), ..*view }, id, chars),
     }
 }
@@ -2066,9 +2330,9 @@ fn apply_entry(cx: &Ctx, o: &ObjCtx, entry: &GEntry, stage: &Stage, snap: &mut S
     let layer = LAYERS[stage.li];
     let text_lost = snap.chars.text_lost;
     if watch {
-        watching_givers(cx.cards, o.id, entry.giver(cx.cards, cx.state), &mut snap.chars, |chars| apply_raw(&view, layer, o.id, entry, chars));
+        watching_givers(cx.cards, o.id, entry.giver(cx.cards, cx.state), &mut snap.chars, |chars| apply_raw(&view, layer, o, entry, chars));
     } else {
-        apply_raw(&view, layer, o.id, entry, &mut snap.chars);
+        apply_raw(&view, layer, o, entry, &mut snap.chars);
     }
     // A land whose own ability sets its own land subtypes ("this land is the chosen type": Multiversal Passage) keeps that
     // ability applying, and loses no rules text to it: it is another's effect that takes a land's text (CR 305.7).
@@ -2105,7 +2369,7 @@ fn candidates(cx: &Ctx, entry: &GEntry) -> Vec<ObjectId> {
             })
             .collect(),
         GKind::Static { .. } | GKind::Given { .. } | GKind::Retained { .. } => state.battlefield().to_vec(),
-        GKind::Effect(e) => vec![e.affected],
+        GKind::Effect(e, _) => vec![e.affected],
         GKind::Granted { holder, .. } => vec![holder],
     }
 }
@@ -2340,7 +2604,7 @@ impl<'a> Judge<'a> {
             let applies = applies(&view, o, entry, &here);
             let mut did = here.chars;
             if applies {
-                apply_raw(&view, LAYERS[self.li], o.id, entry, &mut did);
+                apply_raw(&view, LAYERS[self.li], o, entry, &mut did);
             }
             (applies, did)
         };
@@ -2482,15 +2746,24 @@ impl<'a> Judge<'a> {
                 return true;
             }
             if is {
+                // An effect of several parts: whether each part applies, judged where it comes in the effect, is what it
+                // applies to (CR 613.8a), part by part.
+                if let GKind::Effect(e, parts) = entry.kind
+                    && parts.n > 1
+                    && parts.guarded
+                    && parts_apply_differently(self.cx.cards, self.cx.state, &o, e, parts, layer, &v.here.chars, &there.chars)
+                {
+                    return true;
+                }
                 let mut does = v.here.chars;
-                apply_raw(&view_b, layer, v.id, entry, &mut does);
+                apply_raw(&view_b, layer, &o, entry, &mut does);
                 // The contract of a static ability's `apply` (`StaticApply`): it reads no value from the object it is given
                 // except to guard, so what it does is judged on the object as it stands. Checked on a scratch copy, never
                 // kept: applied to the object as `b` left it too, each field must come out the same, or change the same
                 // way, or be untouched.
                 if verifying() && on_it && there.chars != v.here.chars {
                     let mut after = there.chars;
-                    apply_raw(&view_b, layer, v.id, entry, &mut after);
+                    apply_raw(&view_b, layer, &o, entry, &mut after);
                     if let Some(field) = takes_from_its_object(&v.here.chars, &does, &there.chars, &after, false) {
                         panic!(
                             "an effect of layer {:?} ({}) read its object's {field} through its `chars` and not `view.chars(id)`",
@@ -2501,6 +2774,23 @@ impl<'a> Judge<'a> {
                 }
                 if does != v.did {
                     return true;
+                }
+                // CR 613.8a, 205.3d: a subtype a change of layer 4 gives is gained only by an object of a card type it
+                // corresponds to (`subtypes_follow_types`), which `b` can change: `a` depends on `b` if, applied to the
+                // object as `b` leaves it, it would gain a subtype that it cannot gain here, or the other way round
+                // ("equipped creature is a Wizard" on a Vehicle that a crew effect makes a creature) - what it does
+                // there. The subtypes `a` takes with a card type it takes (CR 205.1a) are no such question: `a` takes the
+                // type whatever `b` gave, and that the object as `b` leaves it has more to lose is `a` overwriting `b`,
+                // which timestamps order (CR 613.7: Kitesail Larcenist's Treasure, then Donatello's Robot creature).
+                if layer == Layer::Type && on_it && there.chars.types != v.here.chars.types {
+                    let not_gained = |c: &Chars| {
+                        let mut written = *c;
+                        apply_written(&view_b, layer, &o, entry, &mut written);
+                        written.subtypes.minus(c.subtypes).minus(subtypes_of(written.types))
+                    };
+                    if not_gained(&v.here.chars) != not_gained(&there.chars) {
+                        return true;
+                    }
                 }
             }
         }
@@ -2913,19 +3203,73 @@ pub fn apply_contract_check(cards: &'static CardTable) -> ApplyContract {
     ApplyContract { breaches, inert }
 }
 
-/// Whether an object could now have a play rule it was given (`AbilityDef::PlayRule`, CR 613.1f): a resolved effect gave one,
-/// or a static ability whose card lists one to give functions (or a granted static ability could give one). The guard of
+/// Whether an object could now have a play rule it was given (`AbilityDef::PlayRule`, CR 613.1f). The guard of
 /// `actions::each_play_rule`'s look at what each permanent has: with none, only printed play rules are read.
 pub(crate) fn play_rules_given_possible(cards: &CardTable, state: &GameState) -> bool {
-    cards.any_granted_play_rules
-        && (state.effects.iter().any(|e| matches!(e.kind, EffectKind::AddAbility(a) if a.is_delayed() && matches!(cards.ability(a), AbilityDef::PlayRule(_))))
-            || (state.statics_seen && {
-                let found = static_sources(cards, state);
-                !found.granted.is_empty()
-                    || found.list.iter().any(|&(source, _, _)| {
-                        cards.texts(state, state.obj(source)).any(|card| cards.ability_statics[card.0 as usize] && cards.grants_play_rules[card.0 as usize])
-                    })
-            }))
+    cards.any_granted_play_rules && given_possible(cards, state, &cards.grants_play_rules, |a| matches!(a, AbilityDef::PlayRule(_)))
+}
+
+/// Whether an object could now have a rule it was given that makes abilities trigger again (`AbilityDef::TriggersAgain`, CR
+/// 603.2d, 613.1f). The guard of `settle::TriggerStatics::additional`'s look at what each permanent has: with none, only
+/// printed rules are read.
+pub(crate) fn trigger_rules_given_possible(cards: &CardTable, state: &GameState) -> bool {
+    cards.any_granted_additional_triggers && given_possible(cards, state, &cards.grants_additional_triggers, |a| matches!(a, AbilityDef::TriggersAgain(_)))
+}
+
+/// Whether an object could now have a way of casting cards it was given (`AbilityDef::GrantedWay`, CR 613.1f). The guard of
+/// `actions::granted_ways_of`'s look at what each permanent has: with none, only printed ways are read.
+pub(crate) fn ways_given_possible(cards: &CardTable, state: &GameState) -> bool {
+    cards.any_granted_ways && given_possible(cards, state, &cards.grants_ways, |a| matches!(a, AbilityDef::GrantedWay(_)))
+}
+
+/// Whether an ability in the game could now trigger on a triggered ability being put on the stack (`Event::TriggerOnStack`,
+/// CR 603.2, 603.3b): the guard of that event, which is emitted and recorded only while one could, so a game with none (nearly
+/// every one) neither records it nor looks for what it triggers. Read of the game state as it is, so it follows undo and redo
+/// and every way an ability comes and goes: an object on the battlefield (a phased-out one is not there, CR 702.26b) or in the
+/// command zone whose texts print one (`CardTable::texts`: a copy has the copied card's, a face-down permanent none, CR 707.2,
+/// 708.2), a card in another zone it functions in (CR 113.6), a delayed one waiting for an event (CR 603.7), or one an effect
+/// gave or a static ability could give (CR 613.1f). An object that has lost its abilities (CR 613.1f) still counts here, which
+/// costs only a look for triggers that finds none. Firebender Ascension's is about the ability going on the stack now; no ability asks the history for earlier ones.
+pub(crate) fn trigger_on_stack_listened(cards: &CardTable, state: &GameState) -> bool {
+    if !cards.any_listens_trigger_on_stack {
+        return false;
+    }
+    let listens = |a: &AbilityDef| matches!(a, AbilityDef::Triggered(t) if t.listens.intersects(EventMask::TRIGGER_ON_STACK));
+    let zones = |c: CardId| cards.listens_trigger_on_stack[c.0 as usize];
+    let prints = |id: &ObjectId| cards.texts(state, state.obj(*id)).any(|c| zones(c).0 != 0);
+    let prints_here = |id: &ObjectId| {
+        let obj = state.obj(*id);
+        cards.texts(state, obj).any(|c| zones(c).contains(obj.zone.kind()))
+    };
+    let elsewhere = cards.trigger_on_stack_elsewhere;
+    state.battlefield().iter().any(prints)
+        || state.zone(Zone::COMMAND).iter().any(prints)
+        || (elsewhere.0 != 0
+            && state
+                .seats()
+                .flat_map(|p| [Zone::hand(p), Zone::graveyard(p), Zone::exile(p), Zone::library(p)])
+                .chain(std::iter::once(Zone::STACK))
+                .filter(|z| elsewhere.contains(z.kind()))
+                .any(|z| state.zone(z).iter().any(prints_here)))
+        || state.delayed.iter().any(|d| d.when.is_event() && listens(cards.ability(d.ability)))
+        || state.effects.iter().any(|e| matches!(e.kind, EffectKind::AddAbility(a) if listens(cards.ability(a))))
+        || given_possible(cards, state, &cards.grants_trigger_on_stack, |a| {
+            matches!(a, AbilityDef::Triggered(t) if t.listens.intersects(EventMask::TRIGGER_ON_STACK))
+        })
+}
+
+/// Whether an object could now have one of the abilities of kind `kind` a card lists to give (`CardDef::delayed`, CR
+/// 613.1f): a resolved effect gave one, or a static ability whose card (`grants`) lists one to give functions, or a granted
+/// static ability could give one.
+fn given_possible(cards: &CardTable, state: &GameState, grants: &[bool], kind: fn(&AbilityDef) -> bool) -> bool {
+    state.effects.iter().any(|e| matches!(e.kind, EffectKind::AddAbility(a) if a.is_delayed() && kind(cards.ability(a))))
+        || (state.statics_seen && {
+            let found = static_sources(cards, state);
+            !found.granted.is_empty()
+                || found.list.iter().any(|&(source, _, _)| {
+                    cards.texts(state, state.obj(source)).any(|card| cards.ability_statics[card.0 as usize] && grants[card.0 as usize])
+                })
+        })
 }
 
 /// Whether a static ability that could give an object an ability functions anywhere now (CR 613.1f): one of layer 6 that
@@ -2958,11 +3302,20 @@ enum Control {
 /// (`Marks::control_base`). A source whose controller has left the game gives them nothing (CR 800.4a), and none applies to
 /// its own source.
 pub fn control_order(cards: &CardTable, state: &GameState, log: &[Record]) -> Vec<(ObjectId, PlayerId, bool)> {
+    control_order_holding(cards, state, log, &[])
+}
+
+/// `control_order` with the permanents of `held` kept by the player beside each, whom no effect moves them from (CR 101.2: a
+/// change of control that can't happen, `ops::control_settled`): each is controlled by that player from the start, no
+/// effect applies to it, and what reads its controller - an effect whose source it is - reads that player. Each is reported
+/// as it stands, with the mark of an effect's control it has now.
+pub fn control_order_holding(cards: &CardTable, state: &GameState, log: &[Record], held: &[(ObjectId, PlayerId)]) -> Vec<(ObjectId, PlayerId, bool)> {
     let objects: Vec<ObjectId> =
         state.battlefield().iter().chain(state.zone(Zone::PHASED_OUT)).copied().filter(|&id| live(state, id)).collect();
+    let holder = |id: ObjectId| held.iter().find(|&&(of, _)| of == id).map(|&(_, by)| by);
     let base = |id: ObjectId| {
         let o = state.obj(id);
-        o.marks.control_base.unwrap_or(o.controller)
+        holder(id).unwrap_or(o.marks.control_base.unwrap_or(o.controller))
     };
     let mut entries: Vec<(u32, u8, Control)> = Vec::new();
     if state.statics_seen {
@@ -2993,6 +3346,7 @@ pub fn control_order(cards: &CardTable, state: &GameState, log: &[Record]) -> Ve
     // What an effect does with the controllers as they stand: each object it applies to, and who gets it.
     let reach = |c: &Control, controllers: &std::collections::HashMap<ObjectId, PlayerId, Quick>| -> Vec<(ObjectId, PlayerId)> {
         match *c {
+            Control::Effect { affected, .. } if holder(affected).is_some() => Vec::new(),
             Control::Effect { affected, to } => vec![(affected, to)],
             Control::Static { source, st, by } => {
                 let who = controllers.get(&source).copied().unwrap_or(state.obj(source).controller);
@@ -3007,6 +3361,7 @@ pub fn control_order(cards: &CardTable, state: &GameState, log: &[Record]) -> Ve
                     // reaches it; it keeps its controller and the resolved effects on it.
                     .filter(|&id| {
                         id != source
+                            && holder(id).is_none()
                             && state.obj(id).zone.is(ZoneKind::Battlefield)
                             && firsts.get(&id).is_some_and(|first| (st.affects)(&view, source, id, first))
                     })
@@ -3055,7 +3410,13 @@ pub fn control_order(cards: &CardTable, state: &GameState, log: &[Record]) -> Ve
         }
         remaining.remove(next);
     }
-    objects.iter().map(|&id| (id, controllers[&id], affected.contains(&id))).collect()
+    objects
+        .iter()
+        .map(|&id| match holder(id) {
+            Some(by) => (id, by, state.obj(id).marks.control_base.is_some()),
+            None => (id, controllers[&id], affected.contains(&id)),
+        })
+        .collect()
 }
 
 /// The layer a resolved effect of this kind applies in (CR 613.1), as `apply_effect` applies it; none for an effect that
@@ -3195,27 +3556,20 @@ fn apply_effect(cards: &CardTable, effect: &ContinuousEffect, layer: Layer, char
             (Layer::Type, EffectKind::LoseAllCreatureTypes) => {
                 chars.subtypes = chars.subtypes.iter().filter(|t| !t.is_creature_type()).fold(SubtypeSet::NONE, SubtypeSet::with);
             }
-            // CR 205.3d: creature types belong to creatures and Kindreds.
-            (Layer::Type, EffectKind::AddAllCreatureTypes) => {
-                if chars.is(CardType::Creature) || chars.is(CardType::Kindred) {
-                    chars.subtypes = chars.subtypes.union(SubtypeSet::CREATURE_TYPES);
-                }
-            }
+            // CR 205.3d: creature types belong to creatures and Kindreds, which `part_applies` and `subtypes_follow_types` see to.
+            (Layer::Type, EffectKind::AddAllCreatureTypes) => chars.subtypes = chars.subtypes.union(SubtypeSet::CREATURE_TYPES),
             // CR 205.1a: a creature type that is set replaces every creature type, and no other subtype.
             // CR 205.3d: the type set is had only by a creature or a Kindred (Turn to Frog's ruling: a God that stops being a
-            // creature is a blue enchantment, no Frog).
+            // creature is a blue enchantment, no Frog), which `part_applies` and `subtypes_follow_types` see to.
             (Layer::Type, EffectKind::SetCreatureType(s)) => {
                 let kept = chars.subtypes.iter().filter(|t| !t.is_creature_type()).fold(SubtypeSet::NONE, SubtypeSet::with);
-                let creature = chars.is(CardType::Creature) || chars.is(CardType::Kindred);
-                chars.subtypes = if creature { kept.with(s) } else { kept };
+                chars.subtypes = kept.with(s);
             }
-            // CR 205.1a, 613.1d: set types replace every card type but an instant's or sorcery's, which it keeps; a subtype
-            // stays if it belongs to a card type the object still has, and goes with the types it lost.
+            // CR 205.1a, 613.1d: set types replace every card type but an instant's or sorcery's, which it keeps; the
+            // subtypes of the types it took go with them unless a type it kept shares them (`subtypes_follow_types`).
             (Layer::Type, EffectKind::SetTypes(types)) => {
                 let spell = TypeSet(chars.types.0 & TypeSet::of(&[CardType::Instant, CardType::Sorcery]).0);
                 chars.types = TypeSet(types.0 | spell.0);
-                let kept = chars.types;
-                chars.subtypes = chars.subtypes.iter().filter(|s| s.card_types().0 & kept.0 != 0).fold(SubtypeSet::NONE, SubtypeSet::with);
             }
             // CR 205.1a: the subtypes of one card type's set go, to be replaced.
             (Layer::Type, EffectKind::LoseSubtypesOf(t)) => {
@@ -3536,12 +3890,6 @@ fn targeting_forbidden(cards: &CardTable, state: &GameState, log: &[Record], for
     })
 }
 
-/// Whether a static ability of a permanent on the battlefield says `host` can't be enchanted by the Aura `aura`
-/// (`TargetingRuleKind::NoOtherAuras`, CR 303.4): "Enchanted land can't be enchanted by other Auras" names `host` and its
-/// source is not `aura`. What an Aura entering (CR 303.4f, 303.4i: an Aura spell resolving included), moving (CR 303.4j) or
-/// attached (CR 303.4c, 704.5m) is judged by. Not what an Aura spell may target: that is its enchant ability's alone
-/// (CR 303.4a, 115.1b, 702.5a), so another Aura spell may target the permanent, and is put into its owner's graveyard as it
-/// resolves (CR 303.4i). Nothing when no permanent has a targeting rule.
 /// Whether a static ability of the permanent `source` applies to any of `others` (CR 604.1, 613): what taking `source` away
 /// could change about them. Judged on each as it is now; a permanent that has lost all its abilities has none.
 pub fn statics_reach(cards: &CardTable, state: &GameState, log: &[Record], source: ObjectId, others: &[ObjectId]) -> bool {
@@ -3564,12 +3912,24 @@ fn statics_apply(cards: &CardTable, state: &GameState, log: &[Record], source: O
         return false;
     }
     defs.any(|def| {
+        // A characteristic-defining ability applies to its own object, which is all it applies to (CR 604.3).
+        if itself && def.own {
+            return true;
+        }
         let view = View::new(cards, state, log, def.layer);
         others.iter().any(|&other| (itself || other != source) && (def.affects)(&view, source, other, &chars(cards, state, log, other)))
     })
 }
 
-pub fn enchanting_forbidden(cards: &CardTable, state: &GameState, log: &[Record], host: ObjectId, aura: ObjectId) -> bool {
+/// Whether a static ability of a permanent on the battlefield says `host` can't be enchanted by the Aura `aura` (CR 303.4),
+/// as it would become attached (`attaching`: entering, CR 303.4f, 303.4i, an Aura spell resolving included; moving, CR
+/// 303.4j) or as it is attached (CR 303.4c, 704.5m): "Enchanted land can't be enchanted by other Auras"
+/// (`TargetingRuleKind::NoOtherAuras`) names `host` and its source is not `aura`, either way; "can't be enchanted. This
+/// effect doesn't remove Auras already attached" (`TargetingRuleKind::NoNewAuras`) names `host`, only as it would become
+/// attached. Not what an Aura spell may target: that is its enchant ability's alone (CR 303.4a, 115.1b, 702.5a), so the Aura
+/// spell may target the permanent, and is put into its owner's graveyard as it resolves (CR 303.4i). Nothing when no
+/// permanent has a targeting rule.
+pub fn enchanting_forbidden(cards: &CardTable, state: &GameState, log: &[Record], host: ObjectId, aura: ObjectId, attaching: bool) -> bool {
     let sources: Vec<ObjectId> = {
         let found = static_sources(cards, state);
         if found.targeting.is_empty() {
@@ -3579,11 +3939,14 @@ pub fn enchanting_forbidden(cards: &CardTable, state: &GameState, log: &[Record]
     };
     let view = View::new(cards, state, log, Layer::Ability);
     sources.into_iter().any(|source| {
-        source != aura
-            && cards
-                .texts(state, state.obj(source))
-                .flat_map(|c| cards.get(c).targeting_rules)
-                .any(|r| matches!(r.kind, TargetingRuleKind::NoOtherAuras) && (r.applies)(&view, source, host))
+        cards.texts(state, state.obj(source)).flat_map(|c| cards.get(c).targeting_rules).any(|r| {
+            let forbids = match r.kind {
+                TargetingRuleKind::NoOtherAuras => source != aura,
+                TargetingRuleKind::NoNewAuras => attaching,
+                TargetingRuleKind::IgnoreHexproof | TargetingRuleKind::SuppressWard | TargetingRuleKind::Forbid(_) => false,
+            };
+            forbids && (r.applies)(&view, source, host)
+        })
             // A permanent that has lost all its abilities has no static abilities (CR 613.1f).
             && !lost_all_abilities(cards, state, log, source)
     })
@@ -4220,6 +4583,232 @@ mod tests {
             let woods = chars(&cards, &state, &[], ids[2]);
             assert!(!woods.is(CardType::Creature) && !woods.has_subtype(Subtype::Saproling), "{names:?}");
         }
+    }
+
+    // --- One effect of several parts in a layer (CR 613.6, 613.8b): `Parts`, `apply_parts`, `parts_apply_differently`.
+
+    fn add_merfolk(_: &dyn LayerQuery, _: ObjectId, c: &mut Chars) {
+        c.subtypes = c.subtypes.with(Subtype::Merfolk);
+    }
+
+    /// Arcane Adaptation's shape, naming Merfolk: "creatures are Merfolk in addition to their other types".
+    static ADAPTER: CardDef = CardDef {
+        name: "Adapter",
+        types: TypeSet::of(&[CardType::Enchantment]),
+        statics: &[static_ability(Layer::Type, creature, add_merfolk, "")],
+        ..CardDef::BLANK
+    };
+
+    /// `object`'s characteristics once one resolved effect of `parts` (one timestamp, one source, made in that order) applies
+    /// to it, on a battlefield of `names` (in that timestamp order) at a timestamp after theirs, with `later` resolved effects
+    /// made after it, each an effect of its own.
+    fn after_one_effect(cards: &CardTable, names: &[&str], object: usize, parts: &[EffectKind], later: &[EffectKind]) -> Chars {
+        let (mut state, ids) = battlefield(cards, names);
+        let one = |timestamp, kind| ContinuousEffect { affected: ids[object], timestamp, ..effect(0, kind) };
+        for &kind in parts {
+            state.effect_push(one(100, kind));
+        }
+        for (k, &kind) in later.iter().enumerate() {
+            state.effect_push(one(200 + k as u32, kind));
+        }
+        chars(cards, &state, &[], ids[object])
+    }
+
+    /// Every order of `kinds`.
+    fn orders(kinds: &[EffectKind]) -> Vec<Vec<EffectKind>> {
+        if kinds.len() <= 1 {
+            return vec![kinds.to_vec()];
+        }
+        let mut all = Vec::new();
+        for (k, &first) in kinds.iter().enumerate() {
+            let rest: Vec<EffectKind> = kinds.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, &kind)| kind).collect();
+            for mut tail in orders(&rest) {
+                tail.insert(0, first);
+                all.push(tail);
+            }
+        }
+        all
+    }
+
+    /// CR 613.6, 613.8a-b: Oko, Thief of Crowns' "becomes a green Elk creature" on a noncreature artifact is one effect,
+    /// which an earlier "creatures are Merfolk" depends on and waits for, whole: the Relic is a creature and an Elk Merfolk,
+    /// no longer an artifact. Its parts are simultaneous, so the order its code made them in changes nothing - neither in
+    /// the parts that set the card type, take the creature types and add Elk, nor in the parts that set the card type and
+    /// set the creature type (Elk only on a creature: judged on the type the effect itself makes).
+    #[test]
+    fn the_parts_of_one_effect_apply_alike_in_every_order_they_were_made() {
+        let cards = CardTable::new([&ADAPTER, &RELIC]);
+        let elk = Subtype::Elk;
+        let made = [
+            vec![EffectKind::SetTypes(types(&[CardType::Creature])), EffectKind::LoseAllCreatureTypes, EffectKind::AddSubtype(elk)],
+            vec![EffectKind::SetCreatureType(elk), EffectKind::SetTypes(types(&[CardType::Creature]))],
+        ];
+        for kinds in made {
+            for order in orders(&kinds) {
+                let relic = after_one_effect(&cards, &["Adapter", "Relic"], 1, &order, &[]);
+                assert_eq!(relic.types, types(&[CardType::Creature]), "{order:?}");
+                assert_eq!(relic.subtypes, SubtypeSet::of(&[Subtype::Elk, Subtype::Merfolk]), "{order:?}");
+            }
+        }
+    }
+
+    /// CR 613.8a-b: one effect whose part "its creature type becomes Elk" does something only to a creature depends on a
+    /// later effect that makes the object one, though another part, made first, does not: it waits for it, and the Relic is a
+    /// legendary Elk.
+    #[test]
+    fn one_effect_waits_for_a_later_effect_that_changes_what_one_of_its_parts_applies_to() {
+        let cards = CardTable::new([&RELIC]);
+        let legendary = Supertypes { basic: false, legendary: true, snow: false, world: false };
+        for parts in orders(&[EffectKind::AddSupertypes(legendary), EffectKind::SetCreatureType(Subtype::Elk)]) {
+            let relic = after_one_effect(&cards, &["Relic"], 0, &parts, &[EffectKind::AddTypes(types(&[CardType::Creature]))]);
+            assert!(relic.supertypes.legendary, "{parts:?}");
+            assert_eq!(relic.subtypes, SubtypeSet::of(&[Subtype::Elk]), "{parts:?}");
+        }
+    }
+
+    /// CR 613.8b: one effect of several parts in a dependency loop applies in timestamp order with the other member. On a
+    /// Forest land, "it loses its land types and its creature type becomes Elk" and Limb ("Forests and Saprolings are
+    /// Saproling creatures and Forest lands") depend on each other: Limb makes it a creature, which the Elk part applies to,
+    /// and the effect takes the Forest type Limb applies to. Limb, the earlier, applies first, and the land is an Elk
+    /// creature; made before Limb, the effect applies first, and Limb then does not apply to a land that is no Forest.
+    #[test]
+    fn one_effect_in_a_dependency_loop_applies_in_timestamp_order() {
+        let cards = CardTable::new([&LIMB, &WOODS]);
+        let parts = [EffectKind::LoseSubtypesOf(CardType::Land), EffectKind::SetCreatureType(Subtype::Elk)];
+        let woods = after_one_effect(&cards, &["Limb", "Woods"], 1, &parts, &[]);
+        assert_eq!(woods.types, types(&[CardType::Creature, CardType::Land]));
+        assert_eq!(woods.subtypes, SubtypeSet::of(&[Subtype::Elk]));
+        // The effect earlier than Limb: its timestamp before Limb's.
+        let (mut state, ids) = battlefield(&cards, &["Woods", "Limb"]);
+        state.update_obj(ids[1], |o| o.timestamp = 300);
+        for kind in parts {
+            state.effect_push(ContinuousEffect { affected: ids[0], timestamp: 100, ..effect(0, kind) });
+        }
+        let woods = chars(&cards, &state, &[], ids[0]);
+        assert_eq!(woods.types, types(&[CardType::Land]));
+        assert_eq!(woods.subtypes, SubtypeSet::NONE);
+    }
+
+    // --- An object's subtypes follow its card types (CR 205.3d, 205.1a: `subtypes_follow_types`).
+
+    fn any_other(_: &dyn LayerQuery, source: ObjectId, id: ObjectId, _: &Chars) -> bool {
+        id != source
+    }
+    fn add_wizard(_: &dyn LayerQuery, _: ObjectId, c: &mut Chars) {
+        c.subtypes = c.subtypes.with(Subtype::Wizard);
+    }
+    fn not_a_creature(_: &dyn LayerQuery, _: ObjectId, c: &mut Chars) {
+        c.types = TypeSet(c.types.0 & !TypeSet::of(&[CardType::Creature]).0);
+    }
+    /// "Other permanents are Wizards in addition to their other types", what it reaches judged on no card type.
+    static WIZARDS: CardDef = CardDef {
+        name: "Wizards",
+        types: TypeSet::of(&[CardType::Enchantment]),
+        statics: &[static_ability(Layer::Type, any_other, add_wizard, "")],
+        ..CardDef::BLANK
+    };
+    /// "Other permanents aren't creatures": it takes the card type alone, and leaves the subtypes to the rules.
+    static UNMAKER: CardDef = CardDef {
+        name: "Unmaker",
+        types: TypeSet::of(&[CardType::Enchantment]),
+        statics: &[static_ability(Layer::Type, any_other, not_a_creature, "")],
+        ..CardDef::BLANK
+    };
+    static ELF: CardDef =
+        CardDef { name: "Elf", types: TypeSet::of(&[CardType::Creature]), subtypes: SubtypeSet::of(&[Subtype::Elf]), ..CardDef::BLANK };
+    static KINDRED_ELF: CardDef = CardDef {
+        name: "Kindred Elf",
+        types: TypeSet::of(&[CardType::Kindred, CardType::Creature]),
+        subtypes: SubtypeSet::of(&[Subtype::Elf]),
+        ..CardDef::BLANK
+    };
+
+    /// `object`'s characteristics on a battlefield of `names` (in that timestamp order), once each resolved effect of
+    /// `effects`, an effect of its own and later than them all, applies to it in turn.
+    fn after_effects(cards: &CardTable, names: &[&str], object: usize, effects: &[EffectKind]) -> Chars {
+        let (mut state, ids) = battlefield(cards, names);
+        for (k, &kind) in effects.iter().enumerate() {
+            state.effect_push(ContinuousEffect { affected: ids[object], timestamp: 100 + k as u32, ..effect(0, kind) });
+        }
+        chars(cards, &state, &[], ids[object])
+    }
+
+    /// CR 205.3d, 613.8a: "becomes a Spider Hero in addition to its other types" gives a noncreature artifact nothing; it
+    /// waits for a later effect that makes it a creature (a Vehicle crewed again) and gives it then; a later effect that
+    /// sets its card types to artifact takes them (CR 205.1a). An artifact type is gained by an artifact.
+    #[test]
+    fn a_subtype_is_gained_only_by_an_object_of_a_card_type_it_belongs_to() {
+        let cards = CardTable::new([&RELIC]);
+        let creature = EffectKind::AddTypes(types(&[CardType::Creature]));
+        let (spider, hero) = (EffectKind::AddSubtype(Subtype::Spider), EffectKind::AddSubtype(Subtype::Hero));
+        assert_eq!(after_effects(&cards, &["Relic"], 0, &[spider, hero]).subtypes, SubtypeSet::NONE);
+        let crewed = after_effects(&cards, &["Relic"], 0, &[spider, hero, creature]);
+        assert_eq!(crewed.subtypes, SubtypeSet::of(&[Subtype::Spider, Subtype::Hero]));
+        let set = after_effects(&cards, &["Relic"], 0, &[creature, spider, EffectKind::SetTypes(types(&[CardType::Artifact]))]);
+        assert_eq!((set.types, set.subtypes), (types(&[CardType::Artifact]), SubtypeSet::NONE));
+        let equipment = after_effects(&cards, &["Relic"], 0, &[EffectKind::AddSubtype(Subtype::Equipment)]);
+        assert_eq!(equipment.subtypes, SubtypeSet::of(&[Subtype::Equipment]));
+    }
+
+    /// CR 205.1a: a creature that stops being one loses its creature types, unless a card type it still has shares them
+    /// (a Kindred keeps them). A later effect that makes it a creature again gives back no creature type the earlier one
+    /// took (Rex Nebula's ruling: "becoming crewed will not cause it to regain those subtypes").
+    #[test]
+    fn a_card_type_lost_takes_its_subtypes_unless_another_type_has_them() {
+        let cards = CardTable::new([&UNMAKER, &ELF, &KINDRED_ELF]);
+        let elf = after_effects(&cards, &["Elf", "Unmaker"], 0, &[]);
+        assert_eq!((elf.types, elf.subtypes), (TypeSet::NONE, SubtypeSet::NONE));
+        let kindred = after_effects(&cards, &["Kindred Elf", "Unmaker"], 0, &[]);
+        assert_eq!((kindred.types, kindred.subtypes), (types(&[CardType::Kindred]), SubtypeSet::of(&[Subtype::Elf])));
+        let again = after_effects(&cards, &["Elf", "Unmaker"], 0, &[EffectKind::AddTypes(types(&[CardType::Creature]))]);
+        assert_eq!((again.types, again.subtypes), (types(&[CardType::Creature]), SubtypeSet::NONE));
+    }
+
+    /// "This artifact is a Wizard": a characteristic-defining ability that gives a subtype of no card type it has.
+    static WIZARD_RELIC: CardDef = CardDef {
+        name: "Wizard Relic",
+        types: TypeSet::of(&[CardType::Artifact]),
+        statics: &[characteristic_defining(Layer::Type, add_wizard, "")],
+        ..CardDef::BLANK
+    };
+
+    /// CR 205.3d, 613.8a: a static ability that makes other permanents Wizards, whatever their card types, gives a
+    /// noncreature artifact nothing, and depends on a later effect that makes it a creature - applying that effect changes
+    /// what the ability does to it - so it waits for it, and the artifact creature is a Wizard. A characteristic-defining
+    /// ability (CR 604.3, 613.3) gives a noncreature artifact no Wizard either.
+    #[test]
+    fn a_static_ability_that_adds_a_subtype_waits_for_the_effect_that_gives_its_card_type() {
+        let cards = CardTable::new([&WIZARDS, &RELIC, &WIZARD_RELIC]);
+        assert_eq!(after_effects(&cards, &["Relic", "Wizards"], 0, &[]).subtypes, SubtypeSet::NONE);
+        let crewed = after_effects(&cards, &["Relic", "Wizards"], 0, &[EffectKind::AddTypes(types(&[CardType::Creature]))]);
+        assert_eq!(crewed.subtypes, SubtypeSet::of(&[Subtype::Wizard]));
+        assert_eq!(after_effects(&cards, &["Wizard Relic"], 0, &[]).subtypes, SubtypeSet::NONE);
+    }
+
+    /// CR 613.7, 613.8a, 205.1a: an effect that takes a card type does not depend on a later effect that gives the object
+    /// that type and a subtype of it - it takes the type whatever came before it, and that there is then more to take is it
+    /// overwriting the later effect, not depending on it - so they apply in timestamp order, and the later one stands. "Other
+    /// permanents aren't creatures", then "becomes a Robot creature in addition to its other types" (Donatello's), make an
+    /// artifact a Robot artifact creature; "becomes a Treasure artifact and loses all other card types" (Kitesail
+    /// Larcenist's) on an Elf, then the Robot creature, an artifact creature, Robot Treasure, with no Elf (CR 205.1a: the
+    /// later effect that gives the creature type back gives back no creature type the earlier took).
+    #[test]
+    fn an_effect_that_takes_a_card_type_and_a_later_one_that_gives_it_with_a_subtype_apply_in_timestamp_order() {
+        let cards = CardTable::new([&UNMAKER, &RELIC, &ELF]);
+        let robot = [EffectKind::AddTypes(types(&[CardType::Creature])), EffectKind::AddSubtype(Subtype::Robot)];
+        let relic = after_one_effect(&cards, &["Relic", "Unmaker"], 0, &robot, &[]);
+        assert_eq!((relic.types, relic.subtypes), (types(&[CardType::Artifact, CardType::Creature]), SubtypeSet::of(&[Subtype::Robot])));
+        let (mut state, ids) = battlefield(&cards, &["Elf"]);
+        let treasure =
+            [EffectKind::SetTypes(types(&[CardType::Artifact])), EffectKind::LoseSubtypesOf(CardType::Artifact), EffectKind::AddSubtype(Subtype::Treasure)];
+        for (timestamp, parts) in [(100, &treasure[..]), (200, &robot[..])] {
+            for &kind in parts {
+                state.effect_push(ContinuousEffect { affected: ids[0], timestamp, ..effect(0, kind) });
+            }
+        }
+        let elf = chars(&cards, &state, &[], ids[0]);
+        assert_eq!(elf.types, types(&[CardType::Artifact, CardType::Creature]));
+        assert_eq!(elf.subtypes, SubtypeSet::of(&[Subtype::Robot, Subtype::Treasure]));
     }
 
     // --- The contract of `apply` (what it does is judged on the object as it stands), and its check.

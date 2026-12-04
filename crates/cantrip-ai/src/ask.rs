@@ -47,7 +47,7 @@ pub(crate) fn option_obs(o: &ActionOption, refs: &HashMap<ObjectId, u32>) -> Opt
             .source
             .map_or(Ref::None, |s| target_ref(Target::Object(s), refs)),
         index: o.index,
-        targets_required: u8::try_from(o.targets_required).unwrap_or(u8::MAX),
+        targets_required: o.targets_required,
         targets_optional: o.targets_optional,
         target_candidates,
         color_choices: o.color_choices.0,
@@ -81,7 +81,7 @@ fn options(
 /// A `Purpose` by name: its variant, and for a question its verb.
 pub(crate) fn purpose_name(p: &Purpose) -> String {
     // A worded question is the same question whatever damage it is about.
-    if let Purpose::Ask(q) | Purpose::AskDamage(q, _) = p {
+    if let Purpose::Ask(q) | Purpose::AskDamage(q, _) | Purpose::AskMove(q, _) = p {
         return format!("Ask:{}", q.verb);
     }
     let debug = format!("{p:?}");
@@ -99,6 +99,7 @@ fn label_name(game: &Game, l: &Label) -> String {
         Label::Mode(a, n) => format!("Mode:{}:{}:{n}", name(a.card), a.index),
         Label::Extra(c, n) => format!("Extra:{}:{n}", name(c)),
         Label::AbilityExtra(a, n) => format!("AbilityExtra:{}:{}:{n}", name(a.card), a.index),
+        Label::WayExtra(a, n) => format!("WayExtra:{}:{}:{n}", name(a.card), a.index),
         Label::Face(c) => format!("Face:{}", name(c)),
         Label::Miracle(m) => format!("Miracle:{}:{}:{}", name(m.card), name(m.granter), m.index),
         ref other => format!("{other:?}"),
@@ -249,7 +250,7 @@ mod worded_label_tests {
         let labels = vec![Label::Card(card, 1), Label::Option(card, 0), Label::Option(card, 0).with_words(words), Label::Option(card, 0).with_words(changed)];
         let request = Request { id: 1, player: PlayerId(0), may_cancel: false,
             kind: RequestKind::ChooseModes { source, modes: labels, eligible: vec![0, 2, 3], count: 1,
-                at_most: 0, affordable: vec![3, 0], additional_cost: false, repeat: false } };
+                at_most: 0, affordable: vec![3, 0], additional_cost: false, repeat: false, pawprints: Vec::new() } };
         let (ask, _) = ask_of(&game, &request, &HashMap::from([(source, 0)]));
         let AskKind::ChooseModes { labels, eligible, affordable, count, .. } = ask.kind else { panic!("modes") };
         assert_eq!(labels[0], "Card:Observation Choices:1");
@@ -319,7 +320,7 @@ fn tallied(part: &select::Part) -> Option<u32> {
 /// that fails to find, CR 701.19b), and the most of a running total of mana value where a part keeps one. The rest of the
 /// rule - what a card already chosen rules out, "as many as can" - is the validator's: an answer it refuses is one the
 /// caller backtracks from (`Rejection::global`).
-fn selection(game: &Game, request: &Request, rule: &Selection) -> (Vec<Target>, u8, bool, Option<u32>) {
+fn selection(game: &Game, request: &Request, rule: &Selection) -> (Vec<Target>, u32, bool, Option<u32>) {
     let eligible: Vec<Target> = first_choices(game, request).into_iter().map(Target::Object).collect();
     let none_complete = selection_verdict(game, request, &[]).is_some_and(|(_, v)| v.complete);
     let (count, up_to) = match rule.count {
@@ -328,7 +329,7 @@ fn selection(game: &Game, request: &Request, rule: &Selection) -> (Vec<Target>, 
         cantrip_engine::Count::AnyNumber => (count_u32(eligible.len()), true),
     };
     let most = rule.parts().find_map(tallied);
-    (eligible, u8::try_from(count).unwrap_or(u8::MAX), up_to, most)
+    (eligible, count, up_to, most)
 }
 
 /// What a name must be (`NameKind`) as the ask's number: 0 any, 1 nonland, 2 land, 3 any other kind.
@@ -432,10 +433,18 @@ pub(crate) fn ask_of(
                     CostPaymentKind::Library => CostPaymentKindObs::Library,
                     CostPaymentKind::CommitHelpers => CostPaymentKindObs::CommitHelpers,
                     CostPaymentKind::Choose => CostPaymentKindObs::Choose,
+                    // The model's input has a place for each kind of the observation: a reveal is read as the choice it makes of a
+                    // type, not given a place of its own, which would change what every trained model reads.
+                    CostPaymentKind::Reveal => CostPaymentKindObs::Choose,
                 },
             }).collect() }
         }
         RequestKind::Priority { options: os } => AskKind::Priority {
+            options: options(os, refs, &mut perms),
+        },
+        // A mana ability a resolving effect has the player activate (CR 117.2e, Drain Power) is a choice among activations,
+        // as a priority's is: observed as one, so that what every trained model reads is unchanged.
+        RequestKind::ActivateManaAbility { options: os, .. } => AskKind::Priority {
             options: options(os, refs, &mut perms),
         },
         RequestKind::PayCosts {
@@ -491,7 +500,7 @@ pub(crate) fn ask_of(
                 subject: r(*subject),
                 total: cost_obs(total),
                 remaining: cost_obs(remaining),
-                life: u8::try_from(*life).unwrap_or(u8::MAX),
+                life: *life,
                 life_payable: *life_payable,
                 verb: question.verb.to_string(),
                 options: options(os, refs, &mut perms),
@@ -536,8 +545,8 @@ pub(crate) fn ask_of(
                 purpose: purpose_name(purpose),
                 candidates,
                 optional: *optional,
-                least: u8::try_from(*least).unwrap_or(u8::MAX),
-                count: u8::try_from(*count).unwrap_or(u8::MAX),
+                least: *least,
+                count: *count,
                 any_number: *any_number,
                 slot_player: slot_player.map(|p| p.0),
                 total,
@@ -552,6 +561,7 @@ pub(crate) fn ask_of(
             affordable,
             additional_cost,
             repeat,
+            pawprints,
         } => {
             source = r(*s);
             AskKind::ChooseModes {
@@ -562,6 +572,7 @@ pub(crate) fn ask_of(
                 affordable: affordable.clone(),
                 additional_cost: *additional_cost,
                 repeat: *repeat,
+                pawprints: pawprints.clone(),
             }
         }
         RequestKind::ChooseColors {
@@ -618,13 +629,14 @@ pub(crate) fn ask_of(
                     affordable: Vec::new(),
                     additional_cost: false,
                     repeat: false,
+                    pawprints: Vec::new(),
                 }
             }
         }
         RequestKind::May { source: s, purpose } => {
             source = r(*s);
             let verb = match purpose {
-                Purpose::Ask(q) | Purpose::AskDamage(q, _) => q.verb.to_string(),
+                Purpose::Ask(q) | Purpose::AskDamage(q, _) | Purpose::AskMove(q, _) => q.verb.to_string(),
                 _ => String::new(),
             };
             AskKind::May {
@@ -690,8 +702,8 @@ pub(crate) fn ask_of(
             source = r(*s);
             AskKind::Craft {
                 cards: rs(cards),
-                minimum: u8::try_from(*minimum).unwrap_or(u8::MAX),
-                maximum: u8::try_from(*maximum).unwrap_or(u8::MAX),
+                minimum: *minimum,
+                maximum: *maximum,
             }
         }
         RequestKind::RemoveCounters {
@@ -730,7 +742,7 @@ pub(crate) fn ask_of(
             AskKind::ChooseDividedTargets {
                 candidates,
                 total: *total,
-                max_targets: u8::try_from(*max_targets).unwrap_or(u8::MAX),
+                max_targets: *max_targets,
                 optional: *optional,
             }
         }
@@ -743,24 +755,17 @@ pub(crate) fn ask_of(
             costs,
             can_pay,
         } => {
-            // The most creatures that may attack each defender (CR 508.1c), as `AttackRules::limits` has them: u8::MAX where
-            // nothing caps it. A cap of 255 or more reads as u8::MAX, "no cap", for the AI's mask only; the validator still
-            // judges the declaration against the real cap.
-            let cap = |at: Target| {
-                requirements
-                    .limits
-                    .iter()
-                    .find(|l| l.0 == at)
-                    .map_or(u8::MAX, |l| u8::try_from(l.1).unwrap_or(u8::MAX))
-            };
-            let mut capped: Vec<(Ref, u8)> = players
+            // The most creatures that may attack each defender (CR 508.1c), as `AttackRules::limits` has them: u32::MAX where
+            // nothing caps it.
+            let cap = |at: Target| requirements.limits.iter().find(|l| l.0 == at).map_or(u32::MAX, |l| l.1);
+            let mut capped: Vec<(Ref, u32)> = players
                 .iter()
                 .map(|&p| (Ref::Player(p.0), cap(Target::Player(p))))
                 .chain(planeswalkers.iter().chain(battles).map(|&id| (r(id), cap(Target::Object(id)))))
                 .collect();
             capped.sort();
             let defenders: Vec<Ref> = capped.iter().map(|d| d.0).collect();
-            let max_attackers: Vec<u8> = capped.iter().map(|d| d.1).collect();
+            let max_attackers: Vec<u32> = capped.iter().map(|d| d.1).collect();
             // What each attack obeys of the requirements (CR 508.1d), by the engine's own count.
             let targets: Vec<Target> = players
                 .iter()
@@ -790,8 +795,6 @@ pub(crate) fn ask_of(
             // CR 508.1c: the attacks a restriction forbids.
             let mut barred: Vec<(Ref, Ref)> = requirements.barred.iter().map(|&(a, d)| (r(a), t(d))).collect();
             barred.sort();
-            // CR 508.1c: the creatures forbidden to attack alone.
-            let alone = rs(&requirements.alone_barred);
             // CR 508.1h-j, 118.3: the permanents attacks cost, which a declaration must be able to pay.
             let mut sacrifices: Vec<AttackSacrificeObs> = requirements
                 .sacrifices
@@ -813,7 +816,6 @@ pub(crate) fn ask_of(
                 can_pay: *can_pay,
                 max_attackers,
                 barred,
-                alone,
                 sacrifices,
                 groups: groups_obs(&requirements.groups),
             }
@@ -845,11 +847,11 @@ pub(crate) fn ask_of(
             requirements,
         } => {
             // The fewest and most creatures that may block each attacker (CR 702.111b, 509.1b), as the host's prompt reads them.
-            let mut limits: Vec<(Ref, u8, u8)> = attackers
+            let mut limits: Vec<(Ref, u32, u32)> = attackers
                 .iter()
                 .map(|&a| {
                     let (least, most) = requirements.limits_of(a);
-                    (r(a), u8::try_from(least).unwrap_or(u8::MAX), u8::try_from(most).unwrap_or(u8::MAX))
+                    (r(a), least, most)
                 })
                 .collect();
             limits.sort();
@@ -877,7 +879,7 @@ pub(crate) fn ask_of(
                 attackers,
                 allowed: pairs(allowed),
                 required: pairs(&required),
-                most: u8::try_from(requirements.most).unwrap_or(u8::MAX),
+                most: requirements.most,
                 min_blockers,
                 max_blockers,
                 capacities,
@@ -885,7 +887,7 @@ pub(crate) fn ask_of(
             }
         }
         RequestKind::DiscardToHandSize { count, hand } => AskKind::DiscardToHandSize {
-            count: u8::try_from(*count).unwrap_or(u8::MAX),
+            count: *count,
             hand: rs(hand),
         },
         RequestKind::Mulligan { mulligans } => AskKind::Mulligan {
@@ -958,6 +960,7 @@ pub(crate) fn ask_of(
             turn,
             counters,
             draw,
+            mana: _,
         } => {
             let mut all: Vec<((Ref, String), usize)> = sources
                 .iter()

@@ -37,7 +37,7 @@ public static class Program
         }
 
         string root = FindRoot();
-        Parallelism = Math.Clamp(Number(args, "--parallel", Parallelism), 1, 64);
+        Parallelism = Math.Clamp(Number(args, "--parallel", Parallelism), 1, 256);
         try
         {
             Format = HostAndPlay.FormatFrom(args);
@@ -51,6 +51,27 @@ public static class Program
         Match.NoteHeuristics = args.Contains("--note-heuristic");
         ExploreDuel = Real(args, "--explore", 0);
         PairingsFile = Text(args, "--pairings", string.Empty);
+        ResultsFile = Text(args, "--results", string.Empty);
+        try
+        {
+            OnlyGames = GamesListed(Text(args, "--only-games", string.Empty));
+        }
+        catch (FormatException error)
+        {
+            Console.Error.WriteLine($"--only-games: {error.Message}");
+            return 2;
+        }
+        PairingsKeepDecks = args.Contains("--pairings-keep-decks");
+        RecordPairs = args.Contains("--ai-record-pairs");
+        try
+        {
+            GameIds = GameIdsListed(Text(args, "--game-ids", string.Empty));
+        }
+        catch (FormatException error)
+        {
+            Console.Error.WriteLine($"--game-ids: {error.Message}");
+            return 2;
+        }
 
         // --hosts N: games dealt among N native hosts of their own rather than all sent to the one shared host. Not with
         // --ai-record, whose recording is the shared host's.
@@ -105,12 +126,135 @@ public static class Program
 
     /// <summary>
     /// <c>--pairings FILE</c>: a matchup a line, <c>first:second</c> by deck name among <c>--decks</c> (as the generation
-    /// driver writes them, by metagame share); each pair of games the next line, its decks swapping seats with the
-    /// players.
+    /// driver writes them, by metagame share); each pair of games the next line. The pair is a true duplicate: both
+    /// games deal <c>first</c> to seat 1 and <c>second</c> to seat 2 from the same shuffle, and the players exchange
+    /// seats, so each plays each side of the same deal and the deal cancels within the pair (<see cref="Pentanomial"/>).
     /// </summary>
-    private static string PairingsFile { get; set; } = string.Empty;
+    internal static string PairingsFile { get; set; } = string.Empty;
 
-    private static List<(DeckList, DeckList)> Pairings { get; set; } = [];
+    /// <summary>
+    /// <c>--results FILE</c>: a duel writes one line a game there (tab-separated, a header first): the game's number in
+    /// the run, its pair, its shuffle, A's seat, the seats' decks, the winning seat (0 a draw, - unfinished), A's
+    /// points, who started and the turns. A game's number with the run's own --seed, seats and decks plays it again
+    /// (<c>--game N</c>, or <c>--only-games</c>), so any result can be looked at afterwards.
+    /// </summary>
+    internal static string ResultsFile { get; set; } = string.Empty;
+
+    /// <summary>
+    /// <c>--only-games LIST</c>: a duel plays only these games of the run (numbers as <c>--results</c> writes them, comma
+    /// separated, or a file of them one a line), each with the shuffle and the seating it had: some games of an earlier
+    /// run again, with other seats or budgets.
+    /// </summary>
+    internal static int[]? OnlyGames { get; set; }
+
+    /// <summary>
+    /// <c>--game-ids FILE</c> (lines <c>game id</c>): each listed game played on a lane of its own, its native host's id
+    /// for the game made <c>id</c> by dealing and closing <c>id - 1</c> empty games there first (<see cref="Lane.AdvanceTo"/>).
+    /// A searching neural seat's search seed is made from that id (the AI host's <c>AiStart</c>: the table's game id and
+    /// the request's), and a lane's host numbers its games from 1 in the order it deals them, so in a run with lanes reused
+    /// game after game a game's id is how many games its lane had played before it: replaying such a game exactly needs
+    /// the id it had.
+    /// </summary>
+    internal static Dictionary<int, int>? GameIds { get; set; }
+
+    /// <summary>
+    /// <c>--ai-record-pairs</c>: a recorded self-duel keeps each pair of games one shuffle (the players exchanged), rather
+    /// than taking <c>--each-shuffle</c> on its own: for recording the two games of each pair, whose seats play differently.
+    /// </summary>
+    internal static bool RecordPairs { get; set; }
+
+    internal static Dictionary<int, int>? GameIdsListed(string path)
+    {
+        if (path.Length == 0)
+        {
+            return null;
+        }
+
+        var ids = new Dictionary<int, int>();
+        foreach (string line in File.ReadAllLines(path))
+        {
+            string[] words = line.Split([' ', '	', ','], StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0 || words[0].StartsWith('#'))
+            {
+                continue;
+            }
+
+            if (words.Length != 2
+                || !int.TryParse(words[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int game) || game < 0
+                || !int.TryParse(words[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int id) || id < 1)
+            {
+                throw new FormatException($"'{line}' is no 'game id' line (a game number, and an id from 1)");
+            }
+
+            ids[game] = id;
+        }
+
+        return ids.Count > 0 ? ids : throw new FormatException("no games");
+    }
+
+    private static readonly object ResultsGate = new();
+
+    internal static int[]? GamesListed(string list)
+    {
+        if (list.Length == 0)
+        {
+            return null;
+        }
+
+        string text = File.Exists(list) ? File.ReadAllText(list) : list;
+        int[] games = text.Split([',', '\n', '\r', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(word => int.TryParse(word, NumberStyles.Integer, CultureInfo.InvariantCulture, out int game) && game >= 0
+                ? game
+                : throw new FormatException($"'{word}' is no game number"))
+            .Distinct()
+            .Order()
+            .ToArray();
+        return games.Length > 0 ? games : throw new FormatException("no game numbers");
+    }
+
+    /// <summary>A game's result line (<c>--results</c>; its columns <see cref="GrantRun.Columns"/>).</summary>
+    internal static string ResultRow(int game, ulong shuffle, int seatOfA, IReadOnlyList<DeckList> seated, MatchResult result)
+    {
+        string winner = result.Finished ? result.Winner.ToString(CultureInfo.InvariantCulture) : "-";
+        string points = !result.Finished ? "-" : result.Winner == 0 ? "0.5" : result.Winner == seatOfA ? "1" : "0";
+        return string.Join('\t',
+            game.ToString(CultureInfo.InvariantCulture),
+            (EachShuffle ? game : game / 2).ToString(CultureInfo.InvariantCulture),
+            shuffle.ToString(CultureInfo.InvariantCulture),
+            seatOfA.ToString(CultureInfo.InvariantCulture),
+            seated[0].Name,
+            seated[1].Name,
+            winner,
+            points,
+            result.Starter.ToString(CultureInfo.InvariantCulture),
+            result.Turns.ToString(CultureInfo.InvariantCulture));
+    }
+
+    private static void WriteResult(string line)
+    {
+        if (ResultsFile.Length == 0)
+        {
+            return;
+        }
+
+        lock (ResultsGate)
+        {
+            if (!File.Exists(ResultsFile))
+            {
+                File.WriteAllText(ResultsFile, GrantRun.Columns + "\n");
+            }
+
+            File.AppendAllText(ResultsFile, line + "\n");
+        }
+    }
+
+    /// <summary>
+    /// <c>--pairings-keep-decks</c>: the old pairing, in which each player keeps its deck when the seats swap, so the
+    /// second game of a pair deals the decks the other way round and is not the first with the players exchanged.
+    /// </summary>
+    internal static bool PairingsKeepDecks { get; set; }
+
+    internal static List<(DeckList, DeckList)> Pairings { get; set; } = [];
 
     /// <summary><c>--explore P</c> in a duel: a tactical seat's share of decisions drawn at random, so its games differ.</summary>
     private static double ExploreDuel { get; set; }
@@ -131,11 +275,21 @@ public static class Program
     /// <summary>Every answer the neural seats of a run made, with what it cost.</summary>
     private static ConcurrentBag<NeuralAnswer> NeuralAnswers { get; } = [];
 
+    /// <summary>
+    /// The run's <c>--seed</c>, which a neural seat's search seeds are made from with its game's number in the run
+    /// (<see cref="NeuralPlay.SearchSeedFor"/>): a game's searches are the same whichever lane plays it, at any
+    /// <c>--parallel</c>, so a game is played again from its number alone (<c>--only-games</c>).
+    /// </summary>
+    internal static ulong RunSeed { get; set; }
+
     /// <summary>The shuffle game number <paramref name="game"/> of a run is dealt from.</summary>
     internal static ulong Shuffle(ulong seed, int game) => seed + (ulong)(EachShuffle ? game : game / 2);
 
     /// <summary>Games played at once: one per core unless <c>--parallel</c> says fewer.</summary>
     private static int Parallelism { get; set; } = Math.Clamp(Environment.ProcessorCount, 1, 32);
+
+    /// <summary>Games played at once (<see cref="Parallelism"/>), as a grant run's status reports its lanes.</summary>
+    internal static int Lanes => Parallelism;
 
     private static int Unknown(string command)
     {
@@ -145,27 +299,95 @@ public static class Program
 
     // --- duel ----------------------------------------------------------------------------------------------------------
 
+    /// <summary>
+    /// <c>duel</c>: two seats against each other. With <c>--grant FILE --out DIR</c> it plays a distributed duel's part
+    /// (<see cref="GrantRun"/>); <c>--recover --out DIR</c> closes what such a part left open; <c>--print-header</c>
+    /// prints the header its results carry and plays nothing; <c>--summarize FILE</c> plays nothing and writes the
+    /// duel's summary from a results file (<c>--results</c>'s, or a distributed duel's merged), its rows in order as if
+    /// they had just been played: the same lines a duel writes at its end, its sequential stops replayed over the rows.
+    /// </summary>
     private static int Duel(string root, string[] args)
     {
+        if (args.Contains("--recover"))
+        {
+            string output = Text(args, "--out", string.Empty);
+            if (output.Length == 0)
+            {
+                Console.Error.WriteLine("--recover needs --out DIR, the run's results directory.");
+                return 2;
+            }
+
+            Console.WriteLine($"Recovered {GrantRun.Recover(output)} results in {output}.");
+            return 0;
+        }
+
         string a = Text(args, "--a", "tactical");
         string b = Text(args, "--b", "random");
         int games = Number(args, "--games", 400);
         ulong seed = (ulong)Number(args, "--seed", Random.Shared.Next(1, 1_000_000_000));
         List<DeckList> decks = Decks(root, args);
 
-        Console.WriteLine($"{a} against {b}, {games} games, {(Versus.Count > 0 ? $"{a} with {decks.Count} decks against {b} with {Versus.Count}" : Named(decks))}, shuffles from {seed}.");
-        Console.WriteLine("Seats swapped every other game, so each plays first as often as the other and each plays each deck.");
-
-        // --cards N: which cards each seat won with, the N it did worst and best by.
-        int cards = Number(args, "--cards", 0);
-
         // --ai-record DIR: the host records every game that ends as AI training shards (docs/ai-player-plan.md, "Data").
-        bool recording = Record(root, args, a, b);
-        if (recording && a == b)
+        bool recordingAsked = Text(args, "--ai-record", string.Empty).Length > 0;
+        if (recordingAsked && a == b && !RecordPairs)
         {
             EachShuffle = true;
         }
 
+        string header = GrantRun.Header(a, b, games, seed, decks, PairingsFile, EachShuffle, Mirrors, SeatModels(a, b));
+        if (args.Contains("--print-header"))
+        {
+            Console.WriteLine(header);
+            return 0;
+        }
+
+        // --sprt: stop once the sequential test has its verdict, --games the most it may take (docs/ai-player-plan.md, "Serving and measuring").
+        // --sprt-paired: the same by pair, the pentanomial GSPRT. --interval-stop: stop once the paired interval
+        // excludes a half. Whichever says first stops the duel.
+        var stops = new Stops(args.Contains("--sprt"), args.Contains("--sprt-paired"), args.Contains("--interval-stop"));
+        Tally.SprtH0 = Real(args, "--sprt-h0", Tally.SprtH0);
+        Tally.SprtH1 = Real(args, "--sprt-h1", Tally.SprtH1);
+        Tally.Alpha = Real(args, "--sprt-alpha", Tally.Alpha);
+        Tally.Beta = Real(args, "--sprt-beta", Tally.Beta);
+        Tally.IntervalZ = Real(args, "--interval-z", Tally.IntervalZ);
+        Tally.IntervalMinPairs = Number(args, "--interval-min-pairs", Tally.IntervalMinPairs);
+        Tally.IntervalMinDecisive = Number(args, "--interval-min-decisive", Tally.IntervalMinDecisive);
+        if (!(Tally.SprtH0 > 0 && Tally.SprtH1 > Tally.SprtH0 && Tally.SprtH1 < 1))
+        {
+            Console.Error.WriteLine("--sprt-h0 and --sprt-h1 are A's share under H0 and H1, 0 < H0 < H1 < 1.");
+            return 2;
+        }
+
+        if (!(Tally.Alpha is > 0 and < 0.5 && Tally.Beta is > 0 and < 0.5 && Tally.IntervalZ > 0))
+        {
+            Console.Error.WriteLine("--sprt-alpha and --sprt-beta are between 0 and 0.5, --interval-z above 0.");
+            return 2;
+        }
+
+        string dealt = Versus.Count > 0 ? $"{a} with {decks.Count} decks against {b} with {Versus.Count}"
+            : PairingsFile.Length > 0 ? $"{decks.Count} decks in the pairings of {Path.GetFileName(PairingsFile)}{(PairingsKeepDecks ? ", each deck kept by its player" : ", each pair one deal")}"
+            : Named(decks);
+        Console.WriteLine($"{a} against {b}, {games} games, {dealt}, shuffles from {seed}.");
+        Console.WriteLine("Seats swapped every other game, so each plays first as often as the other and each plays each deck.");
+
+        string summarize = Text(args, "--summarize", string.Empty);
+        if (summarize.Length > 0)
+        {
+            return Summarize(summarize, a, b, header, stops, double.Parse(Text(args, "--elapsed", "0"), CultureInfo.InvariantCulture));
+        }
+
+        GrantRun? grant = GrantRun.From(args, games, header);
+        if (grant is not null && stops.Any)
+        {
+            Console.Error.WriteLine("A grant run plays what it is granted: a distributed duel's sequential stop is its driver's (no --sprt, --sprt-paired or --interval-stop with --grant).");
+            return 2;
+        }
+
+        // --cards N: which cards each seat won with, the N it did worst and best by.
+        int cards = Number(args, "--cards", 0);
+
+        // With a grant, the recordings go into the run's replay directory, under --ai-record's name.
+        bool recording = Record(root, args, a, b, grant?.ReplayPart);
         if (recording)
         {
             NativeHostProcess.SharedArguments = [.. NativeHostProcess.SharedArguments, "--ai-record-seeds", $"{seed}..{Shuffle(seed, games - 1) + 1}"];
@@ -173,21 +395,15 @@ public static class Program
         }
 
         var clock = Stopwatch.StartNew();
-        // --sprt: stop once the sequential test has its verdict, --games the most it may take (docs/ai-player-plan.md, "Serving and measuring").
-        bool sprt = args.Contains("--sprt");
-        Tally.SprtH1 = Real(args, "--sprt-h1", Tally.SprtH1);
-        if (!(Tally.SprtH1 > Tally.SprtH0 && Tally.SprtH1 < 1))
-        {
-            Console.Error.WriteLine($"--sprt-h1 is A's share under H1, above {Tally.SprtH0} and below 1.");
-            return 2;
-        }
-
-        Tally tally = Play(root, decks, games, seed, Maker(root, a), Maker(root, b, b: true), sample: false, out _, hands: cards > 0, sprt: sprt);
+        grant?.Start();
+        Tally tally = Play(root, decks, games, seed, Maker(root, a), Maker(root, b, b: true), sample: false, out _, hands: cards > 0, stops: stops, grant: grant);
         tally.Write(a, b, clock.Elapsed);
-        if (sprt)
+        if (stops.Sprt)
         {
             Console.WriteLine(tally.SprtLine(a, b));
         }
+
+        tally.WritePaired(a, stops);
 
         tally.WriteSplits(a, b, NeuralAnswers);
 
@@ -203,6 +419,84 @@ public static class Program
             tally.WriteCards(a, b, cards, Number(args, "--least", 60));
         }
 
+        // A grant run's games that did not finish are its driver's to count (each is played again elsewhere once).
+        if (grant is not null)
+        {
+            return grant.Finish();
+        }
+
+        return tally.Failures.IsEmpty ? 0 : 1;
+    }
+
+    /// <summary>The models a duel's neural seats play: <c>--model</c>, and <c>--model-b</c> and <c>--model-c</c> when given.</summary>
+    private static List<string> SeatModels(string a, string b)
+    {
+        if (NeuralSeat.Parse(a) is null && NeuralSeat.Parse(b) is null)
+        {
+            return [];
+        }
+
+        return [Neural.Model, .. Neural.ModelB.Length > 0 ? [Neural.ModelB] : (string[])[], .. Neural.ModelC.Length > 0 ? [Neural.ModelC] : (string[])[]];
+    }
+
+    /// <summary>
+    /// <c>--summarize FILE</c>: the duel's summary from its results, each row counted in the file's order as the duel
+    /// counts a game as it ends, its sequential stops looked at after each (<see cref="Tally.CheckStops"/>), and the same
+    /// lines written (the time an answer took aside, which no results file holds). A file whose header line is not this
+    /// duel's is refused. Returns 1 when a game did not finish, as the duel does.
+    /// </summary>
+    internal static int Summarize(string path, string a, string b, string header, Stops stops, double seconds)
+    {
+        var tally = new Tally();
+        foreach (string line in File.ReadLines(path))
+        {
+            if (line.StartsWith("# ", StringComparison.Ordinal))
+            {
+                if (line[2..] != header)
+                {
+                    Console.Error.WriteLine($"{path} is the results of another duel: its header is {line[2..]}, this duel's {header}.");
+                    return 2;
+                }
+
+                continue;
+            }
+
+            if (line.Length == 0 || line == GrantRun.Columns)
+            {
+                continue;
+            }
+
+            string[] f = line.Split('\t');
+            int Number(int k) => int.Parse(f[k], NumberStyles.Integer, CultureInfo.InvariantCulture);
+            if (f.Length < 10)
+            {
+                Console.Error.WriteLine($"{path}: not a result line: {line}");
+                return 2;
+            }
+
+            if (f[6] == "-")
+            {
+                tally.CountFailure(Number(0), $"did not finish [game {f[0]}: {f[4]} / {f[5]}]");
+            }
+            else
+            {
+                tally.Count(Number(0), Number(3), [f[4], f[5]], Number(6), Number(8), Number(9));
+            }
+
+            if (stops.Any)
+            {
+                tally.CheckStops(stops);
+            }
+        }
+
+        tally.Write(a, b, TimeSpan.FromSeconds(seconds), answers: false);
+        if (stops.Sprt)
+        {
+            Console.WriteLine(tally.SprtLine(a, b));
+        }
+
+        tally.WritePaired(a, stops);
+        tally.WriteSplits(a, b, []);
         return tally.Failures.IsEmpty ? 0 : 1;
     }
 
@@ -211,12 +505,18 @@ public static class Program
     /// <c>--ai-record-games N</c>, <c>--ai-record-mb N</c>): starts the shared host recording the games that end as
     /// training shards, its header naming the seats that played and the shuffles. False when not asked for.
     /// </summary>
-    private static bool Record(string root, string[] args, string a, string b)
+    private static bool Record(string root, string[] args, string a, string b, string? within = null)
     {
         string directory = Text(args, "--ai-record", string.Empty);
         if (directory.Length == 0)
         {
             return false;
+        }
+
+        if (within is not null)
+        {
+            directory = Path.Combine(within, directory);
+            Directory.CreateDirectory(directory);
         }
 
         string model = Path.Combine(root, "dotnet", "src", "Cantrip.Client", "Tactics", "tactical-model.txt");
@@ -598,7 +898,7 @@ public static class Program
     // --- Playing -------------------------------------------------------------------------------------------------------
 
     /// <summary>Who won a run of games between two ways of playing, A and B.</summary>
-    private sealed class Tally
+    internal sealed class Tally
     {
         public int WinsA;
         public int WinsB;
@@ -640,7 +940,127 @@ public static class Program
 
         public ConcurrentQueue<string> Failures { get; } = [];
 
+        /// <summary>The games by pair, A's points in each (<see cref="PairTally"/>); written under <see cref="Gate"/>.</summary>
+        public PairTally Pairs { get; } = new();
+
         public int Finished => WinsA + WinsB + Draws;
+
+        /// <summary>
+        /// A game that finished, counted: the winning seat (0 a draw), A's seat, the seats' decks (seat 1 first), who
+        /// started and its turns. What a duel counts of each game as it ends and what <c>--summarize</c> counts of each
+        /// result line, the one code for both.
+        /// </summary>
+        public void Count(int game, int seatOfA, IReadOnlyList<string> decks, int winner, int starter, int turns)
+        {
+            lock (Gate)
+            {
+                if (winner == 0)
+                {
+                    Draws++;
+                }
+                else
+                {
+                    if (winner == seatOfA)
+                    {
+                        WinsA++;
+                    }
+                    else
+                    {
+                        WinsB++;
+                    }
+
+                    Decided++;
+                    if (winner == starter)
+                    {
+                        PlayWins++;
+                    }
+                }
+
+                Turns += turns;
+                Pairs.Add(game, winner == 0 ? 0.5 : winner == seatOfA ? 1 : 0);
+                int seatA = seatOfA - 1;
+                int seatB = 1 - seatA;
+                if (winner != 0)
+                {
+                    bool won = winner == seatOfA;
+                    int turn = starter == seatOfA ? 0 : 1;
+                    GamesBySeat[seatA]++;
+                    WinsBySeat[seatA] += won ? 1 : 0;
+                    GamesByTurn[turn]++;
+                    WinsByTurn[turn] += won ? 1 : 0;
+                    string pair = $"{decks[seatA]} vs {decks[seatB]}";
+                    if (!ByPair.TryGetValue(pair, out int[]? counts))
+                    {
+                        ByPair[pair] = counts = new int[2];
+                    }
+
+                    counts[0] += won ? 1 : 0;
+                    counts[1]++;
+                }
+            }
+        }
+
+        /// <summary>A game that did not finish: its failure kept, its pair never counted.</summary>
+        public void CountFailure(int game, string failure)
+        {
+            Failures.Enqueue(failure);
+            lock (Gate)
+            {
+                Pairs.Fail(game);
+            }
+        }
+
+        /// <summary>
+        /// The sequential tests looked at after a game is counted: true when one has just reached its verdict, which
+        /// stops the duel (the first to reach one; the games in play finish and are counted after). Between verdicts a
+        /// progress line every 20 games.
+        /// </summary>
+        public bool CheckStops(Stops stops)
+        {
+            lock (Gate)
+            {
+                bool stopped = StoppedAt > 0 || PairedStoppedAt > 0 || IntervalStoppedAt > 0;
+                if (stops.Sprt && !stopped && Verdict != 0)
+                {
+                    StoppedAt = Finished;
+                    StoppedLlr = Llr;
+                    Console.WriteLine($"SPRT verdict after {Finished} games: LLR {Llr:N3} ({WinsA} to {WinsB}, {Draws} drawn).");
+                    return true;
+                }
+
+                if (stops.PairedSprt && !stopped && PairedVerdict != 0)
+                {
+                    PairedStoppedAt = Pairs.Pairs;
+                    PairedStoppedLlr = PairedLlr;
+                    Console.WriteLine(
+                        $"Paired SPRT verdict after {Pairs.Pairs} pairs: LLR {PairedLlr.ToString("0.000", CultureInfo.InvariantCulture)} " +
+                        $"(pairs {Pairs.CountsText}).");
+                    return true;
+                }
+
+                if (stops.Interval && !stopped && IntervalVerdict != 0)
+                {
+                    (double share, double margin) = Pairs.Interval(IntervalZ);
+                    IntervalStoppedAt = Pairs.Pairs;
+                    IntervalStoppedShare = share;
+                    IntervalStoppedMargin = margin;
+                    IntervalStoppedWay = IntervalVerdict;
+                    Console.WriteLine($"Interval stop after {Pairs.Pairs} pairs: {share:P1} +/- {margin:P1} (pairs {Pairs.CountsText}).");
+                    return true;
+                }
+
+                if (Finished % 20 == 0)
+                {
+                    string paired = stops.PairedSprt || stops.Interval
+                        ? $"; pairs {Pairs.CountsText}, paired {Pairs.Interval().Share:P1}" +
+                          (stops.PairedSprt ? $", paired LLR {PairedLlr.ToString("0.000", CultureInfo.InvariantCulture)}" : string.Empty)
+                        : string.Empty;
+                    Console.WriteLine($"  {Finished} games: {WinsA} to {WinsB}, {Draws} drawn, LLR {Llr:N3}{paired}");
+                }
+
+                return false;
+            }
+        }
 
         /// <summary>
         /// The sequential probability ratio test's log-likelihood ratio of A's games so far, H1 (A wins 55%) against H0
@@ -657,15 +1077,67 @@ public static class Program
             }
         }
 
-        public const double SprtH0 = 0.5;
-        /// <summary>A's share under H1: 55% unless --sprt-h1 says otherwise.</summary>
+        /// <summary>A's share under H0: 50% unless --sprt-h0 says otherwise (both SPRTs).</summary>
+        public static double SprtH0 = 0.5;
+
+        /// <summary>A's share under H1: 55% unless --sprt-h1 says otherwise (both SPRTs).</summary>
         public static double SprtH1 = 0.55;
 
-        /// <summary>Wald's bound for alpha = beta = 0.05: ln((1 - beta) / alpha) = ln 19.</summary>
-        public static readonly double SprtBound = Math.Log(19);
+        /// <summary>The SPRTs' error rates: 0.05 each unless --sprt-alpha and --sprt-beta say otherwise.</summary>
+        public static double Alpha = 0.05;
+
+        public static double Beta = 0.05;
+
+        /// <summary>
+        /// The unpaired SPRT's bound, ln((1 - beta) / alpha) (Wald): ln 19 at alpha = beta = 0.05, when the lower bound
+        /// is its negative.
+        /// </summary>
+        public static double SprtBound => Pentanomial.Bounds(Alpha, Beta).Upper;
 
         /// <summary>The SPRT's verdict so far: +1 H1 (A is the better by 55%), -1 H0 (it is not), 0 not yet.</summary>
-        public int Verdict => Llr >= SprtBound ? 1 : Llr <= -SprtBound ? -1 : 0;
+        public int Verdict => Llr >= SprtBound ? 1 : Llr <= Pentanomial.Bounds(Alpha, Beta).Lower ? -1 : 0;
+
+        /// <summary>The paired SPRT's log-likelihood ratio (the pentanomial GSPRT, <see cref="Pentanomial.Llr"/>).</summary>
+        public double PairedLlr => Pentanomial.Llr(Pairs.Counts, SprtH0, SprtH1);
+
+        /// <summary>The paired SPRT's verdict so far: +1 H1, -1 H0, 0 not yet.</summary>
+        public int PairedVerdict
+        {
+            get
+            {
+                (double lower, double upper) = Pentanomial.Bounds(Alpha, Beta);
+                double llr = PairedLlr;
+                return llr >= upper ? 1 : llr <= lower ? -1 : 0;
+            }
+        }
+
+        /// <summary>The pairs counted when the paired SPRT first had its verdict, and its LLR then; zero before.</summary>
+        public long PairedStoppedAt;
+
+        public double PairedStoppedLlr;
+
+        /// <summary>
+        /// The interval stop's z (2.58, a 99% interval: the duel looks after every pair, which a fixed-sample 95%
+        /// interval does not allow for), the pairs it waits for before it may stop, and the pairs that did not split
+        /// 1-1 it waits for (<see cref="Pentanomial.IntervalVerdict"/>).
+        /// </summary>
+        public static double IntervalZ = 2.58;
+
+        public static int IntervalMinPairs = 100;
+
+        public static int IntervalMinDecisive = 30;
+
+        /// <summary>The interval stop's verdict so far (<see cref="Pentanomial.IntervalVerdict"/>): +1, -1, or 0.</summary>
+        public int IntervalVerdict => Pentanomial.IntervalVerdict(Pairs.Counts, IntervalZ, IntervalMinPairs, IntervalMinDecisive);
+
+        /// <summary>The pairs counted when the interval stop fired, the share and margin then, and which way; zero before.</summary>
+        public long IntervalStoppedAt;
+
+        public double IntervalStoppedShare;
+
+        public double IntervalStoppedMargin;
+
+        public int IntervalStoppedWay;
 
         /// <summary>The games that had finished when the SPRT first reached a verdict, and the LLR then; zero before.</summary>
         public int StoppedAt;
@@ -673,10 +1145,56 @@ public static class Program
         public double StoppedLlr;
 
         public string SprtLine(string a, string b) =>
-            $"SPRT (H0 {SprtH0:P0}, H1 {SprtH1:P0}, alpha = beta = 0.05, bounds +/-{SprtBound:N3}): LLR {Llr:N3} after {Finished} games; " +
+            $"SPRT (H0 {SprtH0:P0}, H1 {SprtH1:P0}, {(Alpha == Beta ? $"alpha = beta = {Alpha:0.###}" : $"alpha = {Alpha:0.###}, beta = {Beta:0.###}")}, " +
+            $"bounds {(Alpha == Beta ? $"+/-{SprtBound:N3}" : $"{Pentanomial.Bounds(Alpha, Beta).Lower:N3}/{SprtBound:N3}")}): LLR {Llr:N3} after {Finished} games; " +
             (StoppedAt > 0
                 ? $"{(StoppedLlr > 0 ? $"H1 accepted, {a} is the better" : $"H0 accepted, {a} is not the better by {SprtH1:P0}")} at game {StoppedAt} (LLR {StoppedLlr:N3}; games already in play finished after)."
                 : Verdict != 0 ? $"{(Verdict > 0 ? "H1" : "H0")} by the end." : "no verdict within the games played.");
+
+        /// <summary>
+        /// The duel by pair: the five counts of the pentanomial, the paired share with its interval, and the paired
+        /// tests that ran. Printed after the unpaired lines, which stay as they were for what reads them
+        /// (<c>generation.py</c>'s <c>parse_gate</c> reads both):
+        /// <code>
+        /// Pairs by A's points in a pair (0 / 0.5 / 1 / 1.5 / 2): 12 / 30 / 2900 / 40 / 18; 3000 pairs, 0 incomplete; 96.7 % split 1-1.
+        /// Paired: A scored 50.6 % +/- 0.3 % by pair (95 %, pentanomial); the pairing's variance is 0.07 of the unpaired.
+        /// Paired SPRT (pentanomial GSPRT, H0 50.0 %, H1 52.0 %, alpha = 0.05, beta = 0.05, bounds -2.944/2.944): LLR 1.234 after 3000 pairs; no verdict within the games played.
+        /// Interval stop (the paired 1.96-sigma interval excludes 50 %, from 100 pairs): stopped at pair 812, A ahead (51.8 % +/- 1.7 %; ...).
+        /// </code>
+        /// </summary>
+        public void WritePaired(string a, Stops stops)
+        {
+            long pairs = Pairs.Pairs;
+            (double share, double margin) = Pairs.Interval();
+            string F(double x) => x.ToString("0.000", CultureInfo.InvariantCulture);
+            Console.WriteLine();
+            Console.WriteLine(
+                $"Pairs by {a}'s points in a pair (0 / 0.5 / 1 / 1.5 / 2): {Pairs.CountsText}; {pairs} pairs, {Pairs.Incomplete} incomplete; " +
+                $"{(pairs == 0 ? 0 : Pairs.Counts[2] / (double)pairs):P1} split 1-1.");
+            Console.WriteLine(
+                $"Paired: {a} scored {share:P1} +/- {margin:P1} by pair (95 %, pentanomial); " +
+                $"the pairing's variance is {Pentanomial.VarianceRatio(Pairs.Counts).ToString("0.00", CultureInfo.InvariantCulture)} of the unpaired.");
+
+            if (stops.PairedSprt)
+            {
+                (double lower, double upper) = Pentanomial.Bounds(Alpha, Beta);
+                Console.WriteLine(
+                    $"Paired SPRT (pentanomial GSPRT, H0 {SprtH0:P1}, H1 {SprtH1:P1}, alpha = {Alpha:0.###}, beta = {Beta:0.###}, bounds {F(lower)}/{F(upper)}): " +
+                    $"LLR {F(PairedLlr)} after {pairs} pairs; " +
+                    (PairedStoppedAt > 0
+                        ? $"{(PairedStoppedLlr > 0 ? $"H1 accepted, {a} is the better" : $"H0 accepted, {a} is not the better by {SprtH1:P1}")} at pair {PairedStoppedAt} (LLR {F(PairedStoppedLlr)}; games already in play finished after)."
+                        : PairedVerdict != 0 ? $"{(PairedVerdict > 0 ? "H1" : "H0")} by the end." : "no verdict within the games played."));
+            }
+
+            if (stops.Interval)
+            {
+                Console.WriteLine(
+                    $"Interval stop (the paired {IntervalZ.ToString("0.###", CultureInfo.InvariantCulture)}-sigma interval excludes 50 %, from {IntervalMinPairs} pairs, {IntervalMinDecisive} of them not split): " +
+                    (IntervalStoppedAt > 0
+                        ? $"stopped at pair {IntervalStoppedAt}, {a} {(IntervalStoppedWay > 0 ? "ahead" : "behind")} ({IntervalStoppedShare:P1} +/- {IntervalStoppedMargin:P1}; games already in play finished after)."
+                        : "no stop within the games played."));
+            }
+        }
 
         /// <summary>
         /// Whether A won by more than luck would give it: its share of the decided games is above a half by more than
@@ -791,7 +1309,8 @@ public static class Program
             return $"{At(0.5).ToString(format, CultureInfo.InvariantCulture)} / {At(0.95).ToString(format, CultureInfo.InvariantCulture)} / {sorted[^1].ToString(format, CultureInfo.InvariantCulture)}";
         }
 
-        public void Write(string a, string b, TimeSpan elapsed)
+        /// <summary>The result, the games and their time, and (with <paramref name="answers"/>) what an answer cost each seat.</summary>
+        public void Write(string a, string b, TimeSpan elapsed, bool answers = true)
         {
             Console.WriteLine();
             Console.WriteLine($"{a} beat {b} {Line()}.");
@@ -800,9 +1319,12 @@ public static class Program
                 $"{Turns / (double)Math.Max(Finished, 1):N1} turns a game; whoever played first won {PlayWins / (double)Math.Max(Decided, 1):P1}.");
 
             // What an answer costs, with the game's own work in the same call: the session runs inside the send.
-            Console.WriteLine(
-                $"An answer took {a} {ThinkingA / Math.Max(AnswersA, 1):N3} ms on average and {SlowestA:N1} ms at most; " +
-                $"{b} {ThinkingB / Math.Max(AnswersB, 1):N3} ms and {SlowestB:N1} ms.");
+            if (answers)
+            {
+                Console.WriteLine(
+                    $"An answer took {a} {ThinkingA / Math.Max(AnswersA, 1):N3} ms on average and {SlowestA:N1} ms at most; " +
+                    $"{b} {ThinkingB / Math.Max(AnswersB, 1):N3} ms and {SlowestB:N1} ms.");
+            }
 
             if (!Failures.IsEmpty)
             {
@@ -888,6 +1410,15 @@ public static class Program
         }
     }
 
+    /// <summary>
+    /// The sequential tests that may stop a duel: the unpaired SPRT (<c>--sprt</c>), the paired one (<c>--sprt-paired</c>),
+    /// and the paired interval's stop (<c>--interval-stop</c>). The first to reach a verdict stops it.
+    /// </summary>
+    internal readonly record struct Stops(bool Sprt, bool PairedSprt, bool Interval)
+    {
+        public bool Any => Sprt || PairedSprt || Interval;
+    }
+
     private static Tally Play(
         string root,
         IReadOnlyList<DeckList> decks,
@@ -898,8 +1429,10 @@ public static class Program
         bool sample,
         out List<Sample> samples,
         bool hands = false,
-        bool sprt = false)
+        Stops stops = default,
+        GrantRun? grant = null)
     {
+        RunSeed = seed;
         var tally = new Tally();
         var collected = new ConcurrentBag<Sample>();
         string content = Path.Combine(root, "content");
@@ -912,21 +1445,24 @@ public static class Program
         var made = new ConcurrentBag<Lane>();
         NeuralAnswers.Clear();
 
-        Parallel.For(0, games, new ParallelOptions { MaxDegreeOfParallelism = Parallelism }, (game, loop) =>
+        // One game, played and counted: true when a sequential test has just reached its verdict.
+        bool PlayOne(int game)
         {
-            // Once the SPRT has its verdict no new game starts; those in play finish and are counted.
-            if (sprt && loop.ShouldExitCurrentIteration)
-            {
-                return;
-            }
-
             // A sits in seat 1 on even games and seat 2 on odd ones, each pair dealt from the same shuffle; the decks
             // swap every second pair, so each way of playing has each deck in each seat.
             bool swapped = game % 2 == 1;
             (List<DeckList> seated, List<IAutoPlayer> players) = Seating(decks, game, a, b);
 
             Lane? lane = null;
-            if (neural && !lanes.TryTake(out lane))
+            int? gameId = GameIds is { } ids && ids.TryGetValue(game, out int id) ? id : null;
+            if (neural && gameId is int wanted)
+            {
+                // A game whose table id is given plays on a lane of its own, its host brought to that id.
+                lane = new Lane(root, Neural.Arguments, Neural.Echo);
+                made.Add(lane);
+                lane.AdvanceTo(wanted);
+            }
+            else if (neural && !lanes.TryTake(out lane))
             {
                 lane = new Lane(root, Neural.Arguments, Neural.Echo);
                 made.Add(lane);
@@ -941,7 +1477,7 @@ public static class Program
             {
                 // A lane whose AI host stalled is let go (its hosts stopped) rather than handed to the next game, which
                 // would wait behind the request it is still busy with; the next game makes a fresh lane.
-                if (lane is not null && lane.Usable)
+                if (lane is not null && lane.Usable && gameId is null)
                 {
                     lanes.Add(lane);
                 }
@@ -951,11 +1487,15 @@ public static class Program
                 }
             }
 
+            int seatOfA = swapped ? 2 : 1;
+            string row = ResultRow(game, Shuffle(seed, game), seatOfA, seated, result);
+            WriteResult(row);
+            grant?.Played(row, result.Finished);
             if (!result.Finished)
             {
                 // The game's number in the run, with the run's own seed, is what plays it again: watch --game.
-                tally.Failures.Enqueue($"{result.Failure} [game {game}: {seated[0].Name} / {seated[1].Name}]");
-                return;
+                tally.CountFailure(game, $"{result.Failure} [game {game}: {seated[0].Name} / {seated[1].Name}]");
+                return false;
             }
 
             foreach (Sample position in result.Samples)
@@ -963,45 +1503,12 @@ public static class Program
                 collected.Add(position with { Game = game });
             }
 
-            int seatOfA = swapped ? 2 : 1;
-            if (result.Winner == 0)
-            {
-                Interlocked.Increment(ref tally.Draws);
-            }
-            else
-            {
-                Interlocked.Increment(ref result.Winner == seatOfA ? ref tally.WinsA : ref tally.WinsB);
-                Interlocked.Increment(ref tally.Decided);
-                if (result.Winner == result.Starter)
-                {
-                    Interlocked.Increment(ref tally.PlayWins);
-                }
-            }
-
-            Interlocked.Add(ref tally.Turns, result.Turns);
+            tally.Count(game, seatOfA, [seated[0].Name, seated[1].Name], result.Winner, result.Starter, result.Turns);
 
             lock (tally.Gate)
             {
                 int seatA = seatOfA - 1;
                 int seatB = 1 - seatA;
-                if (result.Winner != 0)
-                {
-                    bool won = result.Winner == seatOfA;
-                    int turn = result.Starter == seatOfA ? 0 : 1;
-                    tally.GamesBySeat[seatA]++;
-                    tally.WinsBySeat[seatA] += won ? 1 : 0;
-                    tally.GamesByTurn[turn]++;
-                    tally.WinsByTurn[turn] += won ? 1 : 0;
-                    string pair = $"{seated[seatA].Name} vs {seated[seatB].Name}";
-                    if (!tally.ByPair.TryGetValue(pair, out int[]? counts))
-                    {
-                        tally.ByPair[pair] = counts = new int[2];
-                    }
-
-                    counts[0] += won ? 1 : 0;
-                    counts[1]++;
-                }
-
                 if (result.Times.Count == 2)
                 {
                     tally.TimesA.AddRange(result.Times[seatA]);
@@ -1035,29 +1542,54 @@ public static class Program
                 }
             }
 
-            if (sprt)
+            // The first test to reach its verdict stops the duel; the games in play finish and are counted.
+            return stops.Any && tally.CheckStops(stops);
+        }
+
+        if (grant is not null)
+        {
+            // A distributed duel's part: each lane takes the next granted game until the grant is ended and handed out
+            // (or the run is stopped).
+            Thread[] workers = [.. Enumerable.Range(0, Parallelism).Select(k => new Thread(() =>
             {
-                lock (tally.Gate)
+                while (grant.Next() is int game)
                 {
-                    if (tally.StoppedAt == 0 && tally.Verdict != 0)
-                    {
-                        tally.StoppedAt = tally.Finished;
-                        tally.StoppedLlr = tally.Llr;
-                        Console.WriteLine($"SPRT verdict after {tally.Finished} games: LLR {tally.Llr:N3} ({tally.WinsA} to {tally.WinsB}, {tally.Draws} drawn).");
-                        loop.Stop();
-                    }
-                    else if (tally.Finished % 20 == 0)
-                    {
-                        Console.WriteLine($"  {tally.Finished} games: {tally.WinsA} to {tally.WinsB}, {tally.Draws} drawn, LLR {tally.Llr:N3}");
-                    }
+                    PlayOne(game);
                 }
+            })
+            { Name = $"duel lane {k}" })];
+            foreach (Thread worker in workers)
+            {
+                worker.Start();
             }
 
-            if (Interlocked.Increment(ref done) % 100 == 0 && !Console.IsOutputRedirected)
+            foreach (Thread worker in workers)
             {
-                Console.Write($"\r{done} of {games}...    ");
+                worker.Join();
             }
-        });
+        }
+        else
+        {
+            int[] order = OnlyGames ?? Enumerable.Range(0, games).ToArray();
+            Parallel.For(0, order.Length, new ParallelOptions { MaxDegreeOfParallelism = Parallelism }, (index, loop) =>
+            {
+                // Once a sequential test has its verdict no new game starts; those in play finish and are counted.
+                if (stops.Any && loop.ShouldExitCurrentIteration)
+                {
+                    return;
+                }
+
+                if (PlayOne(order[index]))
+                {
+                    loop.Stop();
+                }
+
+                if (Interlocked.Increment(ref done) % 100 == 0 && !Console.IsOutputRedirected)
+                {
+                    Console.Write($"\r{done} of {order.Length}...    ");
+                }
+            });
+        }
 
         if (!Console.IsOutputRedirected)
         {
@@ -1103,7 +1635,11 @@ public static class Program
         if (Pairings.Count > 0)
         {
             (DeckList first, DeckList second) = Pairings[game / 2 % Pairings.Count];
-            return (swapped ? [second, first] : [first, second], swapped ? [b(game, 1), a(game, 2)] : [a(game, 1), b(game, 2)]);
+
+            // A true duplicate: the same decks in the same seats in both games of a pair, the players exchanged. With
+            // --pairings-keep-decks the decks move with the players, as before.
+            List<DeckList> dealt = PairingsKeepDecks && swapped ? [second, first] : [first, second];
+            return (dealt, swapped ? [b(game, 1), a(game, 2)] : [a(game, 1), b(game, 2)]);
         }
 
         if (Versus.Count > 0 && decks.Count > 0)
@@ -1142,7 +1678,7 @@ public static class Program
                 return (_, _) => new AutoPlayer();
             case var _ when NeuralSeat.Parse(name) is { } neural:
                 (string seatModel, string seatName) = Neural.For(neural.Name, b);
-                return (_, _) => new NeuralPlay(seatModel, neural.Mode, Neural.Deadline, NeuralAnswers, neural with { Name = seatName });
+                return (game, _) => new NeuralPlay(seatModel, neural.Mode, Neural.Deadline, NeuralAnswers, neural with { Name = seatName }) { Game = game };
             default:
                 // A frozen build of an earlier seat: champion, referee, champion:NAME.
                 if (Champion.Named(root, name) is { } champion)
@@ -1231,8 +1767,18 @@ public static class Program
     private static string Named(IReadOnlyList<DeckList> decks) =>
         decks.Count > 2 ? $"{decks.Count} decks, each a mirror" : string.Join(" vs ", decks.Select(deck => deck.Name));
 
+    /// <summary>
+    /// The repository's root: <c>CANTRIP_ROOT</c> when it is set (a worker's bundle, which holds the decks a duel names
+    /// and no repository: docs/ai-training.md, "Distributed duels"), else the first directory above this executable
+    /// with <c>content/mtg</c> and <c>decks</c>.
+    /// </summary>
     private static string FindRoot()
     {
+        if (Environment.GetEnvironmentVariable("CANTRIP_ROOT") is { Length: > 0 } configured)
+        {
+            return Path.GetFullPath(configured);
+        }
+
         DirectoryInfo? here = new(AppContext.BaseDirectory);
 
         while (here is not null)
@@ -1288,16 +1834,34 @@ public static class Program
             --games N           how many (default 400)
             --seed N            the first shuffle (default: a new one each run)
             --each-shuffle      every game its own shuffle, not each pair of games (on by itself for a recorded self-duel)
+            --results FILE      one line a game: its number, pair, shuffle, A's seat, decks, winner, A's points, starter,
+                                turns (a game's number with the run's --seed, seats and decks plays it again)
+            --only-games LIST   only these games of the run (comma separated, or a file one a line), each with its own
+                                shuffle and seating: an earlier run's games again, with other seats or budgets
+            --game-ids FILE     lines 'game id': each listed game on a lane of its own whose host gives it that table id,
+                                which a searching neural seat's search seed is made from (a lane numbers its games from 1)
             --hosts N           deal the games among N native hosts (default 1, the shared one): one host answers
                                 one request at a time, so this is what lets --parallel use the cores; not with --ai-record
             --cards N           which cards a seat won with: the N it did worst and best by, holding one against not
                                 (--least N: only cards held, and not held, in that many games; default 60)
             --ai-record DIR     the native host records every game that ends as AI training shards there
                                 (docs/ai-player-plan.md, "Data"); --ai-record-mode full|decklist|hidden (default full),
-                                --ai-record-threads N, --ai-record-games N and --ai-record-mb N are passed on to it
+                                --ai-record-threads N, --ai-record-games N and --ai-record-mb N are passed on to it;
+                                --ai-record-pairs keeps a recorded self-duel's pairs one shuffle each
             --sprt              stop once the sequential test says: H0 A wins 50%, H1 55%, alpha = beta = 0.05, a draw
                                 half a game each way; --games is then the most it may take; --sprt-h1 P another H1
-                                (0.52: about 3,700 games to a verdict at 50% or 52%, more between)
+                                (0.52: about 3,700 games to a verdict at 50% or 52%, more between), --sprt-h0 P another
+                                H0, --sprt-alpha X and --sprt-beta X the error rates (both SPRTs)
+            --sprt-paired       the same test by pair (games 2k and 2k+1, one shuffle, the players exchanged): the
+                                pentanomial GSPRT on A's points in each pair, 0 / 0.5 / 1 / 1.5 / 2, with the same
+                                --sprt-h0/-h1/-alpha/-beta; every duel prints the five counts and the paired share
+            --interval-stop     stop once the paired interval excludes 50% either way (--interval-z Z, default 2.58;
+                                --interval-min-pairs N before it may, default 100, and --interval-min-decisive N
+                                pairs not split 1-1, default 30)
+            --pairings FILE     a matchup a line, first:second by deck name among --decks, each pair of games the
+                                next: both games deal first to seat 1 and second to seat 2 from one shuffle, the
+                                players exchanged (a true duplicate); --pairings-keep-decks moves each deck with its
+                                player instead (the old pairing, not a duplicate)
             a neural seat       from cantrip-ai-host beside each worker's own native host (docs/ai-host.md):
                                 neural[:full|:decklist|:hidden][@N|@Nms] - the mode (Full by default), and a search of N
                                 simulations or N ms an answer (none: the network alone), so --a neural@64 --b neural is

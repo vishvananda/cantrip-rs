@@ -412,6 +412,10 @@ def write_scenario(card, what):
     """A scenario to start from: the card cast (or played) on turn 1 off free mana, or on its controller's turn off lands,
     and the pool checked empty right after; the rest is the author's (the write-game-script skill)."""
     name, stem = card["name"], file_stem(card["name"]).replace("_", "-")
+    # The card's name goes in front once: a name given with it already there is not doubled (two agents in one day
+    # got `pitiless-plunderer-pitiless-plunderer-...` and renamed the file by hand).
+    if what and what.startswith(stem + "-"):
+        what = what[len(stem) + 1:]
     slug = f"{stem}-{what}" if what else f"{stem}-todo"
     path = os.path.join(SCRIPTS, slug + ".cantrip")
     if os.path.exists(path):
@@ -462,6 +466,12 @@ def write_scenario(card, what):
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if args and " // " in args[0] and find_card(args[0]) is None:
+        # A double-faced card's content file is named for its front face: "Front // Back" means that card.
+        front = args[0].split(" // ")[0]
+        printed = scryfall.card(args[0])
+        if find_card(front) is not None or (printed and printed.get("layout") in ("transform", "modal_dfc")):
+            args[0] = front
     if "--scenario" in sys.argv:
         found = find_card(args[0]) if args else None
         if found is None:
@@ -499,7 +509,13 @@ def main():
 
     print("\n=== Scenarios naming it")
     pattern = re.compile(r"^\s*(?:\d+\s+)?" + re.escape(name) + r"(?:\s+x\d+)?\s*$", re.M | re.I)
-    for file in sorted(os.listdir(SCRIPTS)):
+    # One `git grep` names the few files that mention the card at all; opening every one of ~29,000 scenarios from
+    # Python took over a minute of each run (and many under load). Untracked files are searched too.
+    found = subprocess.run(["git", "grep", "-l", "-i", "-F", "--untracked", "-e", name, "--", "scenarios/*.cantrip"],
+                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    files = ([os.path.basename(line) for line in found.stdout.splitlines()] if found.returncode in (0, 1)
+             else os.listdir(SCRIPTS))
+    for file in sorted(files):
         if file.endswith(".cantrip") and pattern.search(open(os.path.join(SCRIPTS, file), encoding="utf-8-sig").read()):
             print(f"  scenarios/{file}")
 

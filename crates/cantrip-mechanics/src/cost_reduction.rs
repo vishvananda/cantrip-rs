@@ -1,6 +1,6 @@
 //! "This spell costs {1} less to cast for each ..." and "This ability costs {1} less to activate for each ..." where the card is not
 //! affinity (CR 702.41a is the keyword, and only the cards that print the word use `affinity`): a cost reduction (CR 601.2f, 118.7) that
-//! counts a pool of the caster's.
+//! counts a pool of the caster's, or what the turn's history holds.
 
 use cantrip_api::*;
 
@@ -11,13 +11,21 @@ pub fn for_each_instant_and_sorcery_in_your_graveyard(q: &dyn Query, _: ObjectId
     CostDelta::less(cards as u32)
 }
 
+/// "This spell costs {1} less to cast for each creature that attacked this turn" (CR 601.2f, 118.7a, 508.1): the creatures declared as
+/// attackers this turn, whoever controls them now (only the active player declares attackers, CR 506.2). A creature that attacked in
+/// two combats counts once, one put onto the battlefield attacking was never declared (CR 508.4), and one that has since left the
+/// battlefield still attacked. Counted as the cost is determined, and never off a colored symbol (CR 118.7a, which the core leaves
+/// in place). Rowdy Research and Witchstalker Frenzy print it.
+pub fn for_each_creature_that_attacked_this_turn(q: &dyn Query, _: ObjectId, _: PlayerId, _: Costed, _: &[Target]) -> CostDelta {
+    CostDelta::less(crate::history::creatures_attacked_with(q, q.state().turn.active) as u32)
+}
+
 /// "This spell costs {1} less to cast for each noncreature, nonland card in your graveyard" (CR 601.2f, 118.7a): counted as
 /// the cost is determined, the cards as they are in the caster's graveyard; a Kindred noncreature card counts. The reduction
 /// never takes off a colored symbol (CR 118.7a), which the core leaves in place. Serpent of the Pass and
 /// Ravenous Cosmozoan print it.
 pub fn for_each_noncreature_nonland_card_in_your_graveyard(q: &dyn Query, _: ObjectId, player: PlayerId, _: Costed, _: &[Target]) -> CostDelta {
-    let cards = q.state().zone(Zone::graveyard(player)).iter().filter(|&&id| !q.chars(id).is(CardType::Creature) && !q.chars(id).is(CardType::Land)).count();
-    CostDelta::less(cards as u32)
+    CostDelta::less(crate::noncreature_nonland_cards_in_graveyard(q, player) as u32)
 }
 
 /// "This spell costs {N} less to cast if you control a [subtype]" (CR 601.2f, 118.7a): judged once, as the total cost is
@@ -28,6 +36,14 @@ pub fn for_each_noncreature_nonland_card_in_your_graveyard(q: &dyn Query, _: Obj
 pub fn less_if_you_control_subtype<const N: u8, const TYPE: u16>(q: &dyn Query, source: ObjectId, player: PlayerId, _: Costed, _: &[Target]) -> CostDelta {
     let wanted = crate::lands::word(q, source, TYPE);
     if q.permanents_of(player).into_iter().any(|id| q.chars(id).has_subtype(wanted)) { CostDelta::less(N as u32) } else { CostDelta::NONE }
+}
+
+/// "This spell costs {N} less to cast if [its optional additional cost was paid]": "if it's bargained" (CR 702.166), "if evidence
+/// was collected" (CR 701.59) - judged as the total cost is determined, after the optional cost is announced (CR 601.2b, 601.2f,
+/// 118.7a), and generic mana only; the spell reads whether the cost was paid as it will on the stack. It changes no mana cost, so
+/// no mana value (CR 202.3). Ice Out ({1}), Johann's Stopgap ({2}) and Bite Down on Crime ({2}) print it.
+pub fn less_if_optional_cost_paid<const N: u32>(q: &dyn Query, source: ObjectId, _: PlayerId, _: Costed, _: &[Target]) -> CostDelta {
+    if q.obj(source).paid > 0 { CostDelta::less(N) } else { CostDelta::NONE }
 }
 
 /// "[Type] spells you cast cost {N} less to cast" (CR 601.2f, 118.7): Planar Gate
@@ -111,7 +127,20 @@ pub fn colored_spells_you_cast_cost_one_less<const COLOR: u8>(q: &dyn Query, sou
     if player == q.controller(source) && q.chars(spell).colors.has(q.words(source).color(Color::ALL[COLOR as usize])) { CostDelta::less(1) } else { CostDelta::NONE }
 }
 
-/// The const argument of `colored_spells_you_cast_cost_one_less`.
+/// "[Color] spells and [color] spells you cast cost {1} less to cast" (CR 601.2f, 118.7a): a spell of the source's controller that is
+/// either color, or both, costs {1} less once (the Familiars' ruling of 2022-12-08: a blue and red spell costs {1} less, not {2});
+/// the colors are read through the words of the source's text (CR 612). Nightscape Familiar (blue and red), Sunscape Familiar (green
+/// and blue), Stormscape Familiar (white and black), Thornscape Familiar (red and white) and Thunderscape Familiar (black and green)
+/// print it.
+pub fn either_color_spells_you_cast_cost_one_less<const A: u8, const B: u8>(q: &dyn Query, source: ObjectId, player: PlayerId, costed: Costed, targets: &[Target]) -> CostDelta {
+    let first = colored_spells_you_cast_cost_one_less::<A>(q, source, player, costed, targets);
+    if first != CostDelta::NONE {
+        return first;
+    }
+    colored_spells_you_cast_cost_one_less::<B>(q, source, player, costed, targets)
+}
+
+/// The const argument of `colored_spells_you_cast_cost_one_less` and `either_color_spells_you_cast_cost_one_less`.
 pub const fn color(color: Color) -> u8 {
     color as u8
 }

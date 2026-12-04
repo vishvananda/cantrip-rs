@@ -52,6 +52,13 @@ pub const fn equip_cost(cost: Cost, text: &'static str) -> AbilityDef {
     ability(cost, attach_to_target, text).sorcery_speed().targets(&[targets::CREATURE_YOU_CONTROL]).equip()
 }
 
+/// Equip whose cost is a choice between ways of paying it (CR 702.6a; 601.2b by way of 602.2b): "Equip—Pay {3} or discard a
+/// card" (Bloodthorn Flail) is one equip ability whose [cost] is one of `ways`, chosen as it is activated
+/// (`ActivatedDef::cost_choice`). A way may be mana (`cost("{3}")`), which is part of the total the cost changes meet.
+pub const fn equip_one_of(ways: &'static [ExtraCost], text: &'static str) -> AbilityDef {
+    equip_cost(Cost::NONE, text).pay_one_of(ways)
+}
+
 /// Equip [quality] [cost] (CR 702.6a): "[cost]: Attach this to target [quality] creature you control. Equip only as a sorcery."
 /// `creature` is the one target slot: the creature, its quality and "you control" included. Wrecking Ball Arm's "Equip legendary creature {3}" and
 /// Mjölnir's "Equip worthy {1}" print it.
@@ -256,14 +263,31 @@ pub fn exile_enchanted_creature(g: &mut dyn Game, item: &StackItem) -> Result<()
 }
 
 /// "Enchanted creature" / "equipped creature" as a rule of the source's own that is no ability of the creature (CR 113.1a,
-/// 301.5, 303.4): the `CardDef::untap_bans`, `cant_become_untapped`, `sacrifice_bans`, `face_up_bans` and
+/// 301.5, 303.4): the `CardDef::untap_bans`, `cant_become_untapped`, `sacrifice_bans`, `face_up_bans`, `suspect_bans` and
 /// `attacks_despite_defender` of an Aura or Equipment, true of exactly the permanent the source is attached to. It is no
 /// ability of that permanent, so the permanent
 /// losing all its abilities leaves the rule in force (CR 613.1f). Infinite Coursework's and Enchanted River's Grasp's
 /// "doesn't untap" (CR 502.3), Frozen in Ice's "can't become untapped" and Unable to Scream's "can't be turned face up"
-/// (CR 708.7), and Animate Wall's "enchanted Wall can attack as though it didn't have defender" (CR 702.3b), print it.
+/// (CR 708.7), Animate Wall's "enchanted Wall can attack as though it didn't have defender" (CR 702.3b), and Airtight Alibi's
+/// "can't become suspected" (CR 701.60), print it.
 pub fn attached_to_it(q: &dyn Query, asker: &Asker, affected: ObjectId) -> bool {
     q.obj(asker.source).attached_to == Some(affected)
+}
+
+/// "Enchanted permanent's activated abilities can't be activated" (CR 602.5, 605.1a) as a `CardDef::activation_rules` entry: every
+/// activated ability of the permanent this Aura is attached to - mana abilities too - whoever would activate it. The Aura's rule, not an
+/// ability of the permanent (CR 113.1a), so the permanent losing its abilities leaves it in force (CR 613.1f). Stuck in Summoner's
+/// Sanctum and Petrify print it.
+pub fn enchanted_permanent_cant_activate(q: &dyn Query, asker: &Asker, _: PlayerId, source: ObjectId, _: &ActivatedDef) -> bool {
+    !attached_to_it(q, asker, source)
+}
+
+/// "For as long as [this Equipment / that Aura] remains attached to it" (CR 611.2b) as a `Lasting` condition: the attachment is
+/// the object recorded as the effect's source (the handle the duration follows), still the same object on the battlefield and attached to the permanent the effect affects; one that has
+/// moved to another permanent, become unattached, or left (a new object, CR 400.7) ends it for good. Assimilation Aegis (its own
+/// Equipment) and Eriette the Beguiler (the Aura that set off its trigger) print it.
+pub fn source_remains_attached_to_it(q: &dyn Query, e: &ContinuousEffect) -> bool {
+    q.attached_to(e.source) == Some(e.affected)
 }
 
 /// "Activate only if enchanted land is untapped" (CR 602.5): a restriction on activating an Aura's ability, true while the
@@ -289,6 +313,17 @@ pub fn tap_attached(g: &mut dyn Game, item: &StackItem) -> Option<ObjectId> {
 pub fn put_counter_on_that_creature(g: &mut dyn Game, item: &StackItem, kind: CounterKind) -> Result<(), Suspend> {
     if let Some(creature) = item.subject.object() {
         g.add_counters(creature, kind, 1);
+    }
+    Ok(())
+}
+
+/// "Shuffle enchanted creature/permanent into its owner's library" as an effect of the Aura (CR 701.24, 303.4m, 608.2h): the permanent
+/// the Aura is attached to as the ability resolves goes into its owner's library, which is shuffled even if the permanent can't get
+/// there (CR 701.24c). If the Aura has left the battlefield by then, it is the permanent it was attached to as it left (CR 608.2h).
+/// Stay Hidden, Stay Silent and Dramatic Accusation print it.
+pub fn shuffle_enchanted_into_library(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
+    if let Some(permanent) = g.obj(item.object).attached_to {
+        g.put_into_library(&[permanent], LibraryPlace::ShuffledIn);
     }
     Ok(())
 }
@@ -361,6 +396,18 @@ pub fn living_weapon(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> 
         && g.is_on_battlefield(item.object)
     {
         g.attach(item.object, token);
+    }
+    Ok(())
+}
+
+/// "Create [a token], then attach this Equipment to it" (CR 701.3a, 701.3b, 608.2c): the token is made first, then the Equipment
+/// attaches to it if it is still on the battlefield as this resolves and the token is still there. Dwarven Shortsword (a 2/2 red
+/// Dwarf) and Kyoshi Battle Fan (a 1/1 white Ally) print it.
+pub fn create_a_token_then_attach_this(g: &mut dyn Game, item: &StackItem, token: &'static CardDef) -> Result<(), Suspend> {
+    let made = crate::tokens::create(g, item.controller, token, 1)?;
+    g.end_sentence();
+    if let Some(&made) = made.first() {
+        g.attach(item.object, made);
     }
     Ok(())
 }

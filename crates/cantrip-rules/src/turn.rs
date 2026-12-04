@@ -1,7 +1,7 @@
 //! The turn (CR 500-514): steps and their turn-based actions, combat, cleanup, and the priority round of each step.
 
 use cantrip_api::*;
-use cantrip_state::{Frame, FrameKind};
+use cantrip_state::{FixedShuffle, Frame, FrameKind, Turn};
 
 use crate::layers::{self, live, summoning_sick};
 use crate::{Cx, Flow, Game, R, Stop, actions, ops};
@@ -22,7 +22,11 @@ const BEGIN_ON_BATTLEFIELD: Question = Question::new(
 /// Shuffles a zone with the state's own generator (Fisher-Yates).
 pub fn shuffle(state: &mut GameState, zone: Zone) {
     let mut cards: Vec<ObjectId> = state.zone(zone).to_vec();
-    permute(state, &mut cards);
+    match state.take_fixed_shuffle() {
+        Some(FixedShuffle::Reverse) => cards.reverse(),
+        Some(FixedShuffle::Keep) => {}
+        None => permute(state, &mut cards),
+    }
     for &id in &cards {
         state.zone_remove(zone, id);
     }
@@ -51,6 +55,11 @@ pub(crate) fn shuffle_in(cx: &mut Cx, zone: Zone) {
         shuffle(cx.st(), zone);
         return;
     }
+    // A speculative resolution tries only the orders that what it goes on to do can tell apart (`speculate::shuffle`).
+    if cx.g.hypothetical_chance.as_ref().is_some_and(|c| c.probing.is_some()) {
+        crate::speculate::shuffle(cx, zone);
+        return;
+    }
     let mut cards = cx.s().zone(zone).to_vec();
     for i in (1..cards.len()).rev() {
         let j = cx.random_below(i as u32 + 1) as usize;
@@ -68,39 +77,99 @@ pub fn permute<T>(state: &mut GameState, items: &mut [T]) {
     }
 }
 
-/// Moves the game on to its next step, or its first turn, and puts that step's work on the agenda.
+/// Whether the step ending now ends the combat phase: its end of combat step, or whatever step of it an effect ended the turn
+/// or the combat phase in (CR 724.1d, 724.2d), or the only step of a scheduled combat phase.
+fn combat_ends(turn: &Turn) -> bool {
+    let ending = turn.step();
+    ending == Step::EndOfCombat
+        || ((turn.ending || turn.combat_ending || turn.phase_only_step.is_some())
+            && matches!(ending, Step::BeginCombat | Step::DeclareAttackers | Step::DeclareBlockers | Step::CombatDamage))
+}
+
+/// What the mana pools empty of as the step ending now ends (CR 500.5): the mana that lasts until the end of combat is lost
+/// as the combat phase ends, and the mana that lasts until end of turn as the cleanup step does (CR 106.4, 500.5a).
+fn mana_ending(turn: &Turn) -> ManaLasts {
+    if turn.step() == Step::Cleanup {
+        ManaLasts::Turn
+    } else if combat_ends(turn) {
+        ManaLasts::Combat
+    } else {
+        ManaLasts::Step
+    }
+}
+
+/// What empties the pools as the step ending now ends: for each player, the types a static ability or a resolved effect
+/// keeps (CR 500.5: Electro, Assaulting Battery; `static_rules::mana_kept`), and the effects that would turn the mana they
+/// lose into other mana instead (CR 614.1a: Ozai, the Phoenix King; `static_rules::mana_lost_becomes`), asked as the step ends.
+#[allow(clippy::type_complexity)]
+fn mana_emptying(game: &mut Game) -> (ManaLasts, Vec<(PlayerId, [bool; 6])>, Vec<(PlayerId, Mana, ObjectId)>) {
+    let ends = mana_ending(&game.state.turn);
+    let cx = Cx { g: game, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
+    (ends, crate::static_rules::mana_kept(&cx), crate::static_rules::mana_lost_becomes(&cx))
+}
+
+fn kept_of(kept: &[(PlayerId, [bool; 6])], player: PlayerId) -> [bool; 6] {
+    kept.iter().find(|&&(q, _)| q == player).map_or([false; 6], |&(_, k)| k)
+}
+
+/// Empties every player's pool as the step ends (CR 500.5), but for what `kept` keeps, the mana each would lose becoming
+/// what `becomes` names for them, if anything.
+fn empty_pools(s: &mut GameState, ends: ManaLasts, kept: &[(PlayerId, [bool; 6])], becomes: impl Fn(PlayerId) -> Option<Mana>) {
+    for p in s.seats().collect::<Vec<_>>() {
+        s.empty_mana_keeping(p, ends, kept_of(kept, p), becomes(p));
+    }
+    // "When that mana is spent" waits only while some of that mana is left (`DelayedWhen::ThatMana`).
+    s.drop_spent_mana_riders();
+}
+
+/// The players who choose which of several effects turns the mana they would lose as the step ends into other mana (CR
+/// 616.1), in APNAP order (CR 101.4): those still in the game with more than one such type and some mana to lose.
+fn mana_choosers(s: &GameState, ends: ManaLasts, kept: &[(PlayerId, [bool; 6])], becomes: &[(PlayerId, Mana, ObjectId)]) -> Vec<PlayerId> {
+    if becomes.len() < 2 {
+        return Vec::new();
+    }
+    s.apnap().filter(|&p| crate::static_rules::mana_lost_becomes_choice(becomes, p) && s.would_lose_mana(p, ends, kept_of(kept, p))).collect()
+}
+
+/// Moves the game on to its next step, or its first turn, and puts that step's work on the agenda. Mana empties as the step
+/// ends (CR 500.5); where a player chooses what their lost mana becomes (CR 616.1), that is a frame of its own
+/// (`FrameKind::EmptyMana`, `empty_mana_step`), which then moves the game on.
 pub fn next_step(game: &mut Game) {
+    if game.state.turn.number > 0 {
+        let (ends, kept, becomes) = mana_emptying(game);
+        if !mana_choosers(&game.state, ends, &kept, &becomes).is_empty() {
+            game.state.frame_push(Frame::new(FrameKind::EmptyMana));
+            return;
+        }
+        empty_pools(&mut game.state, ends, &kept, |p| crate::static_rules::only_mana_lost_becomes(&becomes, p));
+    }
+    advance(game);
+}
+
+/// The pools empty as the step ends (CR 500.5), each player who has more than one effect that would turn the mana they lose
+/// into other mana choosing which applies (CR 616.1), in APNAP order (CR 101.4); then the game moves on to the next step.
+/// Every question is asked before any pool empties, so a run replayed with its answers does the same.
+pub(crate) fn empty_mana_step(cx: &mut Cx) -> R<Flow> {
+    let (ends, kept, becomes) = mana_emptying(cx.g);
+    let mut chosen: Vec<(PlayerId, Mana)> = Vec::new();
+    for p in mana_choosers(cx.s(), ends, &kept, &becomes) {
+        if let Some(mana) = crate::static_rules::choose_mana_lost_becomes(cx, p, &becomes)? {
+            chosen.push((p, mana));
+        }
+    }
+    empty_pools(cx.st(), ends, &kept, |p| {
+        chosen.iter().find(|&&(q, _)| q == p).map(|&(_, m)| m).or_else(|| crate::static_rules::only_mana_lost_becomes(&becomes, p))
+    });
+    advance(cx.g);
+    Ok(Flow::Done)
+}
+
+/// Moves the game on to its next step, or its first turn, once the pools have emptied, and puts that step's work on the
+/// agenda.
+fn advance(game: &mut Game) {
     let turn = game.state.turn;
     let ending = turn.step();
-    // The combat phase ends with its end of combat step, or with whatever step of it an effect ended the turn or the
-    // combat phase in (CR 724.1d, 724.2d), or with the only step of a scheduled combat phase.
-    let combat_ends = ending == Step::EndOfCombat
-        || ((turn.ending || turn.combat_ending || turn.phase_only_step.is_some())
-            && matches!(ending, Step::BeginCombat | Step::DeclareAttackers | Step::DeclareBlockers | Step::CombatDamage));
-
-    // Mana empties as each step ends (CR 500.5), except the mana that lasts until the end of combat, which is lost as
-    // the combat phase ends, and the mana that lasts until end of turn, lost as the cleanup step does (CR 106.4, 500.5a).
-    if turn.number > 0 {
-        let ends = if ending == Step::Cleanup {
-            ManaLasts::Turn
-        } else if combat_ends {
-            ManaLasts::Combat
-        } else {
-            ManaLasts::Step
-        };
-        // Except what a static ability keeps (CR 500.5: Electro, Assaulting Battery), asked as the step ends.
-        let kept = {
-            let cx = Cx { g: &mut *game, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
-            crate::static_rules::mana_kept(&cx)
-        };
-        let s = &mut game.state;
-        for p in s.seats().collect::<Vec<_>>() {
-            let keep = kept.iter().find(|&&(q, _)| q == p).map_or([false; 6], |&(_, k)| k);
-            s.empty_mana_keeping(p, ends, keep);
-        }
-        // "When that mana is spent" waits only while some of that mana is left (`DelayedWhen::ThatMana`).
-        s.drop_spent_mana_riders();
-    }
+    let combat_ends = combat_ends(&turn);
     let main_seen = turn.scheduled && game.log.iter().rev().take_while(|r| r.turn == turn.number).any(|r| matches!(r.event, Event::StepBegan { step } if step.is_main()));
     // A duration through this step ends at its boundary, even when the step is ended early. Settle control before
     // the new step's beginning triggers inspect its permanents (CR 500.4, 611.2a).
@@ -112,10 +181,19 @@ pub fn next_step(game: &mut Game) {
     // CR 511.3, 724.1d, 724.2d: combat durations end before another combat begins.
     // Settle the effects ending at this boundary while event watchers still exist, just as at cleanup.
     if turn.number > 0 && combat_ends {
-        if game.state.effects.iter().any(|e| e.duration == Duration::EndOfCombat) {
-            game.state.effects_retain(|e| e.duration != Duration::EndOfCombat);
+        // So does "during that combat phase", with the phase it is about (`Duration::DuringCombatPhase`).
+        let ended = |e: &ContinuousEffect| e.duration == Duration::EndOfCombat || e.duration == Duration::DuringCombatPhase(turn.phase_id);
+        // The control of a player for this combat phase ends with it (CR 723.1, `take_controlled`): what it ends is recorded.
+        let controllers: Option<Vec<PlayerId>> = game.state.effects.iter()
+            .any(|e| ended(e) && matches!(e.kind, EffectKind::ControlsPlayer(_)))
+            .then(|| (0..game.state.players.len()).map(|i| game.state.player_controller(PlayerId(i as u8))).collect());
+        if game.state.effects.iter().any(ended) {
+            game.state.effects_retain(|e| !ended(e));
         }
         let mut cx = Cx { g: game, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
+        if let Some(controllers) = controllers {
+            ops::record_player_control(&mut cx, &controllers);
+        }
         expire_combat_watchers(&mut cx);
     }
     let s = &mut game.state;
@@ -209,6 +287,9 @@ pub fn next_step(game: &mut Game) {
         t.passes = 0;
         t.ending = false;
         t.combat_ending = false;
+        if combat_ends {
+            t.combat_began = false;
+        }
         t.cleanup_again = false;
     });
     if (turn.ending || number != turn.number) && !s.phase_schedule.is_empty() {
@@ -336,6 +417,8 @@ fn next_turn_taker(s: &mut GameState, after: PlayerId) -> PlayerId {
         // skipped turn ends here too, under the player who skipped it, but it is not their next turn, and the ability waits
         // for the first that isn't skipped (CR 614.10a).
         DelayedWhen::NextTurnStep { player, after, .. } => s.turn.active == player && s.player(player).turn_began > after,
+        // "Until the end of your next turn" ends with that turn, cleanup step and all (CR 514.2, 611.2a).
+        DelayedWhen::ThroughNextTurnOf { player, after } => s.turn.active == player && s.player(player).turn_began > after,
         DelayedWhen::WhenEvent => s.obj(d.watched()).became.is_some(),
         // These exact identities cannot leave again once all have changed zones. A phased-out object retains its
         // identity and remains watched (CR 702.26d); the creating source is independent of the watched group.
@@ -376,8 +459,10 @@ fn turn_would_have_begun(s: &mut GameState, p: PlayerId) {
     if s.effects.iter().any(waits) {
         s.effects_retain(|e| !waits(e));
     }
+    // A permission to play cards that lasts until their next turn too (`Expiry::UntilNextTurnOf`).
+    s.permissions_retain(|perm| perm.grant.expiry != Expiry::UntilNextTurnOf(p));
     for at in (0..s.delayed.len()).rev() {
-        if matches!(s.delayed[at].when, DelayedWhen::UntilNextTurnOf(q) | DelayedWhen::NextTurnStep { player: q, .. } if q == p)
+        if matches!(s.delayed[at].when, DelayedWhen::UntilNextTurnOf(q) | DelayedWhen::NextTurnStep { player: q, .. } | DelayedWhen::ThroughNextTurnOf { player: q, .. } if q == p)
             || matches!(s.delayed[at].when, DelayedWhen::StepOfNextTurn { of: Some(player), .. } if player == p) {
             s.delayed_remove(at);
         }
@@ -410,8 +495,9 @@ pub fn opening(cx: &mut Cx) -> R<Flow> {
     let order: Vec<PlayerId> = cx.s().apnap().collect();
     reveal_companions(cx, &order);
     if !dealt {
+        // CR 103.5: each player draws their starting hand size, seven unless a variant says otherwise.
         for &p in &order {
-            for _ in 0..7 {
+            for _ in 0..cx.s().player(p).starting_hand_size {
                 ops::draw(cx, p);
             }
         }
@@ -428,9 +514,10 @@ pub fn opening(cx: &mut Cx) -> R<Flow> {
         let mut redraw = Vec::new();
         for p in undecided {
             let mulligans = cx.s().player(p).mulligans;
-            // Seven counted mulligans and the player keeps (`docs/rules-exceptions.md` RX-6), putting all seven on the
-            // bottom as any keep does.
-            let answer = if counted_mulligans(cx.s(), mulligans) >= 7 {
+            // As many counted mulligans as the starting hand size and the player keeps: another would leave an opening
+            // hand of zero cards (CR 103.5; `docs/rules-exceptions.md` RX-6), and they put the whole hand on the bottom as
+            // any keep does.
+            let answer = if counted_mulligans(cx.s(), mulligans) >= cx.s().player(p).starting_hand_size {
                 Some(Answer::No)
             } else {
                 cx.ask_rule(p, RequestKind::Mulligan { mulligans })?
@@ -465,7 +552,7 @@ pub fn opening(cx: &mut Cx) -> R<Flow> {
                 ops::move_to(cx, id, Zone::library(p));
             }
             shuffle_library(cx, p);
-            for _ in 0..7 {
+            for _ in 0..cx.s().player(p).starting_hand_size {
                 ops::draw(cx, p);
             }
             cx.st().update_player(p, |pl| pl.mulligans += 1);
@@ -554,6 +641,12 @@ pub fn begin_step(cx: &mut Cx) -> R<Flow> {
         {
             return Ok(Flow::Done);
         }
+        // The first step of a combat phase that is not skipped begins it (CR 507.1, 723.1b): the player is controlled during it
+        // from here, its beginning-of-combat triggers included. A control made once it has begun waits for the next one.
+        if turn.step().phase() == Phase::Combat && !turn.combat_began {
+            cx.st().update_turn(|t| t.combat_began = true);
+            take_controlled_combat(cx, active);
+        }
         crate::settle::step_began(cx, turn.step());
     }
     match turn.step() {
@@ -591,13 +684,14 @@ pub fn begin_step(cx: &mut Cx) -> R<Flow> {
                 p.turn_began = number;
                 p.lands_played = 0;
             });
-            // How many turns a player has taken is asked of the history (`cantrip_mechanics::history::in_your_first_turns`).
-            // Whether it is an extra turn is part of its beginning (CR 500.7: "haven't begun an extra turn this game").
-            cx.record(Event::TurnBegan { player: active, extra: turn.extra != 0 });
-            // "Until your next turn" ends as that turn begins (CR 611.2b).
+            // "Until your next turn" ends as that turn begins (CR 611.2a: it lasts as long as it says).
             if cx.s().effects.iter().any(|e| e.duration == Duration::UntilNextTurnOf(active)) {
                 cx.st().effects_retain(|e| e.duration != Duration::UntilNextTurnOf(active));
                 ops::settle_lasting_and_control(cx);
+            }
+            // The same for a permission to play cards that lasts until then, whoever holds it (CR 611.2a).
+            if cx.s().permissions.iter().any(|p| p.grant.expiry == Expiry::UntilNextTurnOf(active)) {
+                cx.st().permissions_retain(|p| p.grant.expiry != Expiry::UntilNextTurnOf(active));
             }
             // The same for a delayed ability that lasts until then (CR 603.7b).
             for at in (0..cx.s().delayed.len()).rev() {
@@ -612,6 +706,12 @@ pub fn begin_step(cx: &mut Cx) -> R<Flow> {
                     cx.st().effect_set(at, effect);
                 }
             }
+            // The turn has begun, what ends as it begins ended: its record, with the board as it is at that moment, before the
+            // untap step's phasing and untapping (CR 502.1, 502.3; `Event::TurnBegan`). How many turns a player has taken is
+            // asked of the history (`cantrip_mechanics::history::in_your_first_turns`). Whether it is an extra turn is part
+            // of its beginning (CR 500.7: "haven't begun an extra turn this game").
+            let untapped_lands = untapped_lands_of(cx, active);
+            cx.record(Event::TurnBegan { player: active, extra: turn.extra != 0, untapped_lands });
             // The turn begins even when its first step is skipped (CR 500.11, 614.10a).
             // Turn-bound durations ended above; skipped untap-step deadlines, phasing, day/night, exert and untaps wait.
             if crate::static_rules::skips_step(cx, active, Step::Untap) {
@@ -647,6 +747,19 @@ pub fn begin_step(cx: &mut Cx) -> R<Flow> {
     Ok(Flow::Done)
 }
 
+/// How many untapped lands `player` controls now, by their characteristics now (CR 613): the count `Event::TurnBegan` keeps
+/// of the turn's first moment. Phased-out permanents are off the battlefield's list (CR 702.26b). Once a turn, so kept out of
+/// the turn's hot path.
+#[cold]
+#[inline(never)]
+fn untapped_lands_of(cx: &Cx, player: PlayerId) -> u32 {
+    let s = cx.s();
+    s.battlefield().iter().filter(|&&id| {
+        let obj = s.obj(id);
+        obj.controller == player && !obj.tapped && cx.chars(id).is(CardType::Land)
+    }).count() as u32
+}
+
 /// The turn `player` takes now is their "next turn" for every effect waiting to control them during it (CR 723.1, 723.1b: a
 /// skipped turn was not taken, and they wait on). Each becomes the control of the player for this turn, keeping the
 /// timestamp it was created with: the last created whose controller is still in the game is the one that works (723.1a,
@@ -655,25 +768,49 @@ pub fn begin_step(cx: &mut Cx) -> R<Flow> {
 /// that player takes an extra turn" (Emrakul, the Promised End) gives that turn now, the overwritten ones and those of a
 /// controller who has left too: the newest extra turn is taken first (CR 500.7), so it comes right after this one.
 fn take_controlled_turn(cx: &mut Cx, player: PlayerId) {
-    let waiting = |e: &ContinuousEffect| matches!(e.kind, EffectKind::ControlNextTurn { player: p, .. } if p == player);
+    let pending = take_controlled(cx, player, |w| matches!(w, ControlWindow::Turn { .. }), Duration::Indefinite);
+    for e in &pending {
+        if matches!(e.kind, EffectKind::ControlNext { window: ControlWindow::Turn { then_extra_turn: true }, .. }) {
+            cantrip_api::Game::add_extra_turn(cx, player);
+        }
+    }
+}
+
+/// The combat phase `player` takes now is their "next combat phase" for every effect waiting to control them during it
+/// (CR 723.1, 723.1b, Secret of Bloodbending's rulings: a skipped combat phase is not it, and neither is a phase after the
+/// first one a turn takes that is already controlled). Each becomes the control of the player until the combat phase ends
+/// (`Duration::EndOfCombat`, in `next_step`), timestamped as it was created: the newest works (723.1a), and an older one
+/// whose window is the turn resumes after it. Called as the first step of the phase to begin does, so a skipped beginning of
+/// combat step leaves the control for the steps after it.
+fn take_controlled_combat(cx: &mut Cx, player: PlayerId) {
+    let waiting = |e: &ContinuousEffect| matches!(e.kind, EffectKind::ControlNext { player: p, window: ControlWindow::CombatPhase } if p == player);
     if !cx.s().effects.iter().any(waiting) {
         return;
+    }
+    let controllers: Vec<PlayerId> = (0..cx.s().players.len()).map(|i| cx.s().player_controller(PlayerId(i as u8))).collect();
+    take_controlled(cx, player, |w| w == ControlWindow::CombatPhase, Duration::EndOfCombat);
+    ops::record_player_control(cx, &controllers);
+}
+
+/// Uses up every effect waiting to control `player` for a window `of` accepts, each whose controller is still in the game
+/// becoming the control of `player` (`EffectKind::ControlsPlayer`) for `duration`, with the timestamp it was created with
+/// (what a later one overwrites, CR 723.1a). One whose controller has left the game gives no control (CR 800.4a). Returns
+/// the effects used up.
+fn take_controlled(cx: &mut Cx, player: PlayerId, of: impl Fn(ControlWindow) -> bool, duration: Duration) -> Vec<ContinuousEffect> {
+    let waiting = |e: &ContinuousEffect| matches!(e.kind, EffectKind::ControlNext { player: p, window } if p == player && of(window));
+    if !cx.s().effects.iter().any(waiting) {
+        return Vec::new();
     }
     let pending: Vec<ContinuousEffect> = cx.s().effects.iter().copied().filter(waiting).collect();
     cx.st().effects_retain(|e| !waiting(e));
     for e in &pending {
         if cx.s().in_game(e.controller) {
-            // Created when the effect it comes from was: what a later one overwrites (CR 723.1a).
-            cx.st().effect_push(ContinuousEffect { kind: EffectKind::ControlsPlayer(player), ..*e });
-        }
-    }
-    for e in &pending {
-        if matches!(e.kind, EffectKind::ControlNextTurn { then_extra_turn: true, .. }) {
-            cantrip_api::Game::add_extra_turn(cx, player);
+            cx.st().effect_push(ContinuousEffect { kind: EffectKind::ControlsPlayer(player), duration, ..*e });
         }
     }
     // An effect that begins changes the game with no event (CR 603.8).
     cx.state_changed();
+    pending
 }
 
 /// Whether the active player skips their draw step, about to begin, by a permanent's "if you would begin your draw step,
@@ -755,12 +892,12 @@ fn skip_turn(cx: &mut Cx, player: PlayerId) -> R<bool> {
     };
     if !optional.is_empty() {
         let mut sources = vec![cx.s().effects[at].source];
-        let mut hints = vec![SKIP_NEXT_TURN_HINT];
+        let mut hints = vec![SKIP_NEXT_TURN_HINT.into()];
         for &(id, rule) in &optional {
             sources.push(id);
-            hints.push(rule.hint);
+            hints.push(rule.hint.into());
         }
-        let ask = RequestKind::ChooseReplacement { subject: None, life: None, sources, hints, damage: None, turn: true, counters: Vec::new(), draw: false };
+        let ask = RequestKind::ChooseReplacement { subject: None, life: None, sources, hints, damage: None, turn: true, counters: Vec::new(), draw: false, mana: false };
         if let Some(Answer::Index(i)) = cx.ask_rule(player, ask)?
             && i > 0
             && let Some(&(id, rule)) = optional.get(i as usize - 1)
@@ -962,8 +1099,9 @@ fn declare_attackers(cx: &mut Cx) -> R<()> {
                 // CR 508.1c, 113.1a: its own ability saying it can't attack, which losing its abilities takes.
                 && !chars.has(Keyword::CantAttack)
                 // CR 508.1c: a resolved rule about an open set that says it, or those who control it, can't attack this turn
-                // (`LastingRuleKind::CantAttack`: Peace in Our Time).
-                && crate::static_rules::lasting_rules_on(cx, cx.cards(), id, LastingRuleKind::CantAttack).next().is_none()
+                // (`LastingRuleKind::CantAttack`: Peace in Our Time), or during this combat phase (Bumi, Unleashed).
+                && !crate::static_rules::lasting_rules_on(cx, cx.cards(), id, LastingRuleKind::CantAttack)
+                    .any(|e| !matches!(e.duration, Duration::DuringCombatPhase(phase) if phase != cx.s().turn.phase_id))
                 && (!summoning_sick(cx.cards(), cx.s(), &cx.g.log, id)
                     || !attack_haste.get_or_init(|| crate::static_rules::attack_haste_sources(cx)).is_empty())
                 // CR 702.3b: defender, unless an effect or a static ability lets it attack as though it didn't have it
@@ -1012,6 +1150,13 @@ fn declare_attackers(cx: &mut Cx) -> R<()> {
     // CR 508.1d: the requirements, one for each ability, effect and player they come from, and the most of them a
     // declaration can obey without paying a cost to attack - a cost is never a requirement.
     let requirements = attack_rules(cx, &eligible, &targets, barred, &costs);
+    // CR 508.1: the creatures that could attack, as the game is now - some legal declaration that pays nothing has them
+    // (`AttackRules::free_attackers`) - recorded before anything is declared, so that taking a declaration back keeps them,
+    // and kept in the history for "creatures that couldn't attack" (Season of the Witch).
+    let could: Vec<Event> = requirements.free_attackers(&eligible, &targets, &costs).into_iter().map(|creature| Event::CouldAttack { creature }).collect();
+    if !could.is_empty() {
+        cx.record_batch(&could);
+    }
     let can_pay = if costs.is_empty() { 0 } else { actions::available(cx, active).most_unrestricted() };
     let mut kind = RequestKind::DeclareAttackers { eligible, players, planeswalkers, battles, requirements, costs, can_pay };
     // A declaration taken back is asked again saying so (`AttackRules::taken_back`).
@@ -1022,7 +1167,7 @@ fn declare_attackers(cx: &mut Cx) -> R<()> {
         // declared again.
         let mark = cx.s().mark();
         let log_mark = cx.g.log.len();
-        let since = crate::takeback::since(cx.g);
+        let since = crate::takeback::action_begins(cx.g);
         // An active player who has left declares nothing, and the turn goes on without them (CR 800.4j).
         let Some(Answer::Attack(attacks)) = cx.ask_rule(active, kind.clone())? else { return Ok(()) };
         // CR 508.1e: the bands among them, announced before they tap.
@@ -1039,7 +1184,7 @@ fn declare_attackers(cx: &mut Cx) -> R<()> {
                     && crate::static_rules::lasting_rules_on(cx, cx.cards(), id, LastingRuleKind::AttackingDoesntCauseTap).next().is_none()
             })
             .collect();
-        ops::tap_together(cx, &tapping);
+        ops::tap_together(cx, &tapping, active);
         // CR 508.1g: the optional costs to attack the active player chooses to pay.
         let options = choose_attack_options(cx, active, &attacks)?;
         let locked = crate::static_rules::lock_attack_costs(cx, &attacks);
@@ -1062,7 +1207,7 @@ fn declare_attackers(cx: &mut Cx) -> R<()> {
         if !total.is_zero() || !fixed.is_empty() {
             let source = locked.source.expect("a cost to attack has a source");
             match actions::pay_attack_costs(cx, active, source, total, &fixed, &locked.attackers) {
-                Ok(_) => {}
+                Ok(_) => crate::takeback::finished(cx.g, since),
                 Err(Stop::Cancel) => {
                     crate::takeback::take_back(cx, mark, log_mark, since);
                     taken_back(&mut kind);
@@ -1080,10 +1225,11 @@ fn declare_attackers(cx: &mut Cx) -> R<()> {
         }
         for o in options.iter().filter(|_| !scheduled_options) {
             match o.option {
-                AttackOption::Enlist => ops::tap(cx, o.tapped),
+                AttackOption::Enlist => ops::tap(cx, o.tapped, active),
                 AttackOption::Exert => ops::exert(cx, o.attacker, active),
             }
         }
+        crate::takeback::action_over(cx.g, since);
         break (attacks, bands, options);
     };
     let (attacks, bands, options) = attacks;
@@ -1260,7 +1406,7 @@ const BAND: Part = cantrip_api::select::part(&(crate::banding::selection as Sele
 /// horsemanship (CR 702.31b), fear (CR 702.36b), intimidate (CR 702.13b), skulk (CR 702.118b), landwalk (CR 702.14c),
 /// protection (CR 702.16f). Menace (CR 702.111b) is about the
 /// whole declaration, not a pair.
-fn can_block(cx: &Cx, blocker: ObjectId, attacker: ObjectId, rule_sources: &[ObjectId]) -> bool {
+pub(crate) fn can_block(cx: &Cx, blocker: ObjectId, attacker: ObjectId, rule_sources: &[ObjectId]) -> bool {
     let a = cx.chars(attacker);
     let b = cx.chars(blocker);
     if a.has(Keyword::CantBeBlocked) || b.has(Keyword::CantBlock) || b.has(Keyword::Decayed) || (b.has(Keyword::CanBlockOnlyCreaturesWithFlying) && !a.has(Keyword::Flying)) {
@@ -1279,7 +1425,7 @@ fn can_block(cx: &Cx, blocker: ObjectId, attacker: ObjectId, rule_sources: &[Obj
                 // This callback's source argument names the affected attacker,
                 // not the object which created the rule. Read its rule words
                 // through that argument, while characteristics remain live.
-                let reads = actions::WithWords { q: cx, source: e.affected, words: e.words, into: Target::None };
+                let reads = actions::WithWords { q: cx, source: e.affected, words: e.words, into: Target::None, value: 0, player: None };
                 !(r.allows)(&reads, e.affected, blocker, attacker)
             })
         {
@@ -1441,10 +1587,9 @@ fn attack_rules(cx: &Cx, eligible: &[ObjectId], targets: &[Target], barred: Vec<
             }
         }
     }
-    let alone = crate::static_rules::attacks_alone_barred(cx, cx.cards(), eligible);
     // CR 508.1h-j: the permanents attacks cost, which a declaration must be able to pay.
     let sacrifices = if costs.is_empty() { Vec::new() } else { crate::static_rules::attack_sacrifices(cx, eligible, targets) };
-    let mut rules = AttackRules { required, barred, alone_barred: alone, groups: crate::static_rules::combat_groups(cx, CombatRole::Attacker, eligible), limits: crate::static_rules::attack_limits(cx, targets), most: 0, suggested: Vec::new(), sacrifices, taken_back: false };
+    let mut rules = AttackRules { required, barred, groups: crate::static_rules::combat_groups(cx, CombatRole::Attacker, eligible), limits: crate::static_rules::attack_limits(cx, targets), most: 0, suggested: Vec::new(), sacrifices, taken_back: false };
     if !rules.required.is_empty() {
         (rules.most, rules.suggested) = rules.solve(eligible, targets, costs);
     }
@@ -1502,12 +1647,17 @@ fn cant_block(cx: &Cx, id: ObjectId) -> bool {
         || crate::static_rules::lasting_rules_on(cx, cx.cards(), id, LastingRuleKind::CantBlock).next().is_some()
 }
 
-/// Live sources of static blocking rules, shared by declaration legality and its rule-specific tests.
+/// Live sources of static blocking rules, shared by declaration legality and its rule-specific tests: permanents, and emblems,
+/// whose abilities function in the command zone (CR 114.4: the Ring's "your Ring-bearer ... can't be blocked by creatures
+/// with greater power", CR 701.54c). Of the command zone, the emblems alone: an emblem has no types (CR 114.3), and anything
+/// else there (a commander) has none of its abilities functioning (CR 113.6).
 fn blocking_rule_sources(cx: &Cx) -> Vec<ObjectId> {
-    cx
-        .s()
+    let s = cx.s();
+    let emblems = s.zone(Zone::COMMAND).iter().filter(|&&id| cx.cards().get(cx.cards().current(s.obj(id))).types == TypeSet::NONE);
+    s
         .battlefield()
         .iter()
+        .chain(emblems)
         .copied()
         .filter(|&id| {
             let obj = cx.s().obj(id);
@@ -1712,7 +1862,7 @@ fn declare_paid_blocks(cx: &mut Cx, declarer: PlayerId, defender: PlayerId, mut 
     loop {
         let mark = cx.s().mark();
         let log_mark = cx.g.log.len();
-        let since = crate::takeback::since(cx.g);
+        let since = crate::takeback::action_begins(cx.g);
         // A defending player who has left blocks with nothing (CR 800.4a), whoever was declaring for them.
         if cx.s().player(defender).lost {
             return Ok(None);
@@ -1721,6 +1871,7 @@ fn declare_paid_blocks(cx: &mut Cx, declarer: PlayerId, defender: PlayerId, mut 
         let RequestKind::DeclareBlockers { requirements, .. } = &mut kind else { return Ok(Some(blocks)) };
         let total = requirements.total_cost(&blocks);
         if total.is_zero() {
+            crate::takeback::action_over(cx.g, since);
             return Ok(Some(blocks));
         }
         // The payment is shown as for the first permanent asking it, and for the creatures whose blocks cost something.
@@ -1737,7 +1888,10 @@ fn declare_paid_blocks(cx: &mut Cx, declarer: PlayerId, defender: PlayerId, mut 
             }
         }
         match actions::pay_block_costs(cx, defender, source, total, &blockers) {
-            Ok(()) => return Ok(Some(blocks)),
+            Ok(()) => {
+                crate::takeback::finished(cx.g, since);
+                return Ok(Some(blocks));
+            }
             Err(Stop::Cancel) => {
                 crate::takeback::take_back(cx, mark, log_mark, since);
                 requirements.taken_back = true;
@@ -1960,14 +2114,47 @@ fn combat_damage(cx: &mut Cx) -> R<()> {
         cx.st().set_blocks(blocks);
     }
 
+    // A creature's assigning combat damage is an event a replacement effect may watch for (CR 510.1, 614.1): only a lasting
+    // one a spell or ability made does (Illusionary Mask's), and the step is then taken announcement by announcement.
+    if crate::replace::lasting_replaces(cx, ReplacementKind::CombatDamageAssignment) {
+        return combat_damage_announced_in_turn(cx, first_strike_step);
+    }
+
     // The creatures dealing combat damage now: the attackers, and each blocker once however many creatures it blocks.
-    let attackers: Vec<Attacker> = cx
-        .s()
+    let attackers = attackers_dealing_now(cx, first_strike_step);
+    let blockers = blockers_dealing_now(cx, first_strike_step);
+
+    // The divisions, each with the player who makes it.
+    let mut divisions = attacker_divisions(cx, &attackers);
+    divisions.extend(blocker_divisions(cx, &blockers));
+    let chosen = divide(cx, &divisions)?;
+
+    let assignments = combat_assignments(cx, &attackers, &blockers, &chosen);
+    deal_combat_damage(cx, &assignments);
+    Ok(())
+}
+
+/// CR 510.2: all of it is dealt at once, and announced at once (CR 603.2c). A prevention shield two or more sources would
+/// deal damage to prevents whose damage its player or controller chooses (CR 615.7).
+fn deal_combat_damage(cx: &mut Cx, assignments: &[(ObjectId, Target, u32)]) {
+    cx.instruction(|cx| {
+        let (_, _, mut batch) = ops::damage_batch(cx, assignments, true);
+        batch.rest_of_preventions(cx);
+    }, |_| true);
+}
+
+/// The attackers dealing combat damage in this combat damage step (CR 510.1, 510.4).
+fn attackers_dealing_now(cx: &Cx, first_strike_step: bool) -> Vec<Attacker> {
+    cx.s()
         .attackers
         .iter()
         .copied()
         .filter(|a| live(cx.s(), a.id) && deals_now(cx, a.id, a.first_strike, first_strike_step) && assigns_combat_damage(cx, a.id))
-        .collect();
+        .collect()
+}
+
+/// The blockers dealing combat damage in this combat damage step (CR 510.1, 510.4), each once however many creatures it blocks.
+fn blockers_dealing_now(cx: &Cx, first_strike_step: bool) -> Vec<ObjectId> {
     let mut blockers: Vec<ObjectId> = Vec::new();
     for b in &cx.s().blocks {
         if !blockers.contains(&b.blocker) && live(cx.s(), b.blocker) && deals_now(cx, b.blocker, b.first_strike, first_strike_step)
@@ -1975,22 +2162,39 @@ fn combat_damage(cx: &mut Cx) -> R<()> {
             blockers.push(b.blocker);
         }
     }
+    blockers
+}
 
-    // The divisions, each with the player who makes it.
-    let mut divisions: Vec<(PlayerId, DamageDivision)> = Vec::new();
+/// The attackers' divisions of their combat damage, each with the player who makes it (CR 510.1c, 702.22j).
+fn attacker_divisions(cx: &Cx, attackers: &[Attacker]) -> Vec<(PlayerId, DamageDivision)> {
+    let mut divisions = Vec::new();
     for attacker in attackers.iter().filter(|a| a.blocked) {
         if let Some(d) = attacker_division(cx, attacker) {
             let by = if d.banding { cx.s().obj(d.creatures[0]).controller } else { cx.s().obj(attacker.id).controller };
             divisions.push((by, d));
         }
     }
-    for &blocker in &blockers {
+    divisions
+}
+
+/// The blockers' divisions of their combat damage, each with the player who makes it (CR 510.1d, 702.22k).
+fn blocker_divisions(cx: &Cx, blockers: &[ObjectId]) -> Vec<(PlayerId, DamageDivision)> {
+    let mut divisions = Vec::new();
+    for &blocker in blockers {
         if let Some(d) = blocker_division(cx, blocker) {
             let by = if d.banding { cx.s().obj(d.creatures[0]).controller } else { cx.s().obj(blocker).controller };
             divisions.push((by, d));
         }
     }
+    divisions
+}
+
+/// Each player's divisions asked of them, in APNAP order (CR 510.1): the shares they chose.
+fn divide(cx: &mut Cx, divisions: &[(PlayerId, DamageDivision)]) -> R<Vec<(ObjectId, Option<ObjectId>, u32)>> {
     let mut chosen: Vec<(ObjectId, Option<ObjectId>, u32)> = Vec::new();
+    if divisions.is_empty() {
+        return Ok(chosen);
+    }
     let players: Vec<PlayerId> = cx.s().apnap().collect();
     for player in players {
         let mine: Vec<DamageDivision> = divisions.iter().filter(|(by, _)| *by == player).map(|(_, d)| d.clone()).collect();
@@ -2000,14 +2204,55 @@ fn combat_damage(cx: &mut Cx) -> R<()> {
             chosen.extend(shares);
         }
     }
+    Ok(chosen)
+}
 
-    let assignments = combat_assignments(cx, &attackers, &blockers, &chosen);
-    // CR 510.2: all of it is dealt at once, and announced at once (CR 603.2c). A prevention shield two or more sources would
-    // deal damage to prevents whose damage its player or controller chooses (CR 615.7).
-    cx.instruction(|cx| {
-        let (_, _, mut batch) = ops::damage_batch(cx, &assignments, true);
-        batch.rest_of_preventions(cx);
-    }, |_| true);
+/// Whether `attacker` would assign combat damage now (CR 510.1a-c): more than 0, to what it attacks if it is unblocked, to
+/// its blockers if it is blocked - or, with trample and none left, to what it attacks (CR 702.19d).
+fn attacker_would_assign(cx: &Cx, attacker: &Attacker) -> bool {
+    if crate::static_rules::combat_damage_of(cx, attacker.id) == 0 {
+        return false;
+    }
+    if !attacker.blocked {
+        return combat_defender_present(cx, attacker.target);
+    }
+    !blockers_of(cx, attacker.id).is_empty() || (cx.chars(attacker.id).has(Keyword::Trample) && combat_defender_present(cx, attacker.target))
+}
+
+/// Whether `blocker` would assign combat damage now (CR 510.1a, 510.1d): more than 0, to a creature it still blocks.
+fn blocker_would_assign(cx: &Cx, blocker: ObjectId) -> bool {
+    crate::static_rules::combat_damage_of(cx, blocker) > 0 && !blocked_by(cx, blocker).is_empty()
+}
+
+/// The combat damage step where a replacement effect watches for creatures assigning combat damage (CR 510.1, 614.1): the
+/// active player announces how each attacking creature assigns its combat damage, then the defending players how each blocking
+/// creature does. Each creature that would assign some as its announcement comes meets the effects first, all of that
+/// announcement's at once - Illusionary Mask's turns it face up - and is then assigned as it is: its power, its trample, what
+/// it is to the others (CR 614.6). So an attacker's damage is divided among blockers as they are before any of them is turned
+/// up. All of it is then dealt at once (CR 510.2).
+#[cold]
+#[inline(never)]
+fn combat_damage_announced_in_turn(cx: &mut Cx, first_strike_step: bool) -> R<()> {
+    let would: Vec<ObjectId> =
+        attackers_dealing_now(cx, first_strike_step).iter().filter(|a| attacker_would_assign(cx, a)).map(|a| a.id).collect();
+    for creature in would {
+        crate::replace::combat_damage_assignment(cx, creature);
+    }
+    let attackers = attackers_dealing_now(cx, first_strike_step);
+    let divisions = attacker_divisions(cx, &attackers);
+    let chosen = divide(cx, &divisions)?;
+    let mut assignments = combat_assignments(cx, &attackers, &[], &chosen);
+
+    let would: Vec<ObjectId> =
+        blockers_dealing_now(cx, first_strike_step).into_iter().filter(|&b| blocker_would_assign(cx, b)).collect();
+    for creature in would {
+        crate::replace::combat_damage_assignment(cx, creature);
+    }
+    let blockers = blockers_dealing_now(cx, first_strike_step);
+    let divisions = blocker_divisions(cx, &blockers);
+    let chosen = divide(cx, &divisions)?;
+    assignments.extend(combat_assignments(cx, &[], &blockers, &chosen));
+    deal_combat_damage(cx, &assignments);
     Ok(())
 }
 
@@ -2227,9 +2472,11 @@ pub(crate) fn cleanup(cx: &mut Cx) -> R<()> {
             });
         }
     }
-    // "This combat" ends with its combat phase (`next_step`); one made outside combat ends with the turn at the latest.
-    if cx.s().effects.iter().any(|e| e.duration == Duration::EndOfCombat) {
-        cx.st().effects_retain(|e| e.duration != Duration::EndOfCombat);
+    // "This combat" ends with its combat phase (`next_step`); one made outside combat ends with the turn at the latest, as does
+    // one about a combat phase the turn never reached.
+    let combat = |e: &ContinuousEffect| e.duration == Duration::EndOfCombat || matches!(e.duration, Duration::DuringCombatPhase(_));
+    if cx.s().effects.iter().any(combat) {
+        cx.st().effects_retain(|e| !combat(e));
     }
     // "During its controller's next turn" ends with that turn (`spend_next_turn_effects`), however long it waits for it: a
     // change of control before then moves it to the new controller's next turn, so no earlier moment says it never comes.
@@ -2274,7 +2521,7 @@ pub(crate) fn cleanup(cx: &mut Cx) -> R<()> {
                     Expiry::Never => true,
                     Expiry::EndOfTurn => false,
                     Expiry::EndOfYourNextTurn => !(p.player == active && number > p.turn),
-                    Expiry::UntilYourNextEndStep | Expiry::UntilYourNextStep(_) | Expiry::WhileControls(_) | Expiry::UntilAnotherExiledWith(_) => true,
+                    Expiry::UntilYourNextEndStep | Expiry::UntilYourNextStep(_) | Expiry::UntilNextTurnOf(_) | Expiry::WhileControls(_) | Expiry::UntilAnotherExiledWith(_) => true,
                 }
         });
     }

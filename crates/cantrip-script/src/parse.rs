@@ -43,8 +43,16 @@ pub struct GameScript {
     pub chooser: i32,
     /// The faces the dice show, in the order they are rolled (a `[Dice]` section: `6; 1; 4`).
     pub dice: Vec<u8>,
+    /// What the game's first shuffles do instead of drawing a random order, in order (a `[Shuffles]` section, one `Reverse`
+    /// or `Keep` line each): where a scenario must say a shuffle came after a move, or where a card shuffled in ends, by
+    /// where the fixed shuffle puts the cards.
+    pub shuffles: Vec<cantrip_engine::FixedShuffle>,
     /// Life totals the players begin with when not 20 (a `[Life]` section: `Bot1: 3`), as (seat index, life).
     pub life: Vec<(usize, i32)>,
+    /// What a variant sets of each seat's start (a `[Variant]` section: `Bot1: life 30; hand 5; maximum 9; emblem <name>`),
+    /// by seat index: its starting life, its starting and maximum hand sizes and the emblems it begins the game with
+    /// (CR 103.4, 103.5a, 402.2, 902.3).
+    pub variant: Vec<cantrip_engine::SeatVariantNames>,
     /// The most events the game records before it is a draw, when not the engine's (an `[Event Limit]` section: `5000`;
     /// `cantrip_rules::MAX_GAME_EVENTS`).
     pub event_limit: Option<usize>,
@@ -399,6 +407,9 @@ pub struct ActionStep {
     pub verb: ScriptVerb,
     pub raw_arguments: String,
     pub arguments: Vec<ScriptArgument>,
+    /// Written `~ Bot1.Target(...)`: the answer is given, and the engine must refuse it (a required cast's known-dead answer,
+    /// `cantrip_rules::required`); the question is then asked again, for the next line to answer.
+    pub refused: bool,
 }
 
 impl ActionStep {
@@ -462,6 +473,7 @@ impl ActionStep {
             verb,
             raw_arguments: raw.to_string(),
             arguments: ScriptArgument::split(raw),
+            refused: false,
         })
     }
 }
@@ -537,11 +549,16 @@ impl ScriptStep {
             let expectation = parse_expectation(rest.trim(), number)?;
             return Ok(ScriptStep::Check { line: number, text: line.to_string(), expectation });
         }
+        // An answer given that the engine must refuse: the question stays, asked again.
+        if let Some(rest) = line.strip_prefix('~') {
+            let action = ActionStep { refused: true, text: line.to_string(), ..ActionStep::parse(rest.trim(), number)? };
+            return Ok(ScriptStep::Action(action));
+        }
         if let Some(rest) = line.strip_prefix('!') {
             let action = ActionStep::parse(rest.trim(), number)?;
             let bare_replace = action.verb == ScriptVerb::Replace && action.positional().next().is_none() && !action.text.contains('(');
-            if !matches!(action.verb, ScriptVerb::Play | ScriptVerb::Cast | ScriptVerb::Activate | ScriptVerb::Foretell | ScriptVerb::Suspend | ScriptVerb::TakeCompanion | ScriptVerb::Block | ScriptVerb::Attack | ScriptVerb::Search | ScriptVerb::Accept | ScriptVerb::Modes | ScriptVerb::Target | ScriptVerb::Divide | ScriptVerb::Undo | ScriptVerb::PayCost | ScriptVerb::RemoveCounters) && !action.verb.is_question() && !bare_replace {
-                return Err(ParseError("a refusal (!) names a Play, Cast, Activate, Foretell, Suspend, TakeCompanion, Block, Attack, Search, Accept, Modes, Number, Target, Divide, Undo or PayCost that must not be offered, or a bare Replace".into()));
+            if !matches!(action.verb, ScriptVerb::Play | ScriptVerb::Cast | ScriptVerb::Activate | ScriptVerb::Foretell | ScriptVerb::Suspend | ScriptVerb::TakeCompanion | ScriptVerb::Block | ScriptVerb::Attack | ScriptVerb::Search | ScriptVerb::Accept | ScriptVerb::Modes | ScriptVerb::Target | ScriptVerb::Divide | ScriptVerb::Undo | ScriptVerb::Cancel | ScriptVerb::PayCost | ScriptVerb::RemoveCounters) && !action.verb.is_question() && !bare_replace {
+                return Err(ParseError("a refusal (!) names a Play, Cast, Activate, Foretell, Suspend, TakeCompanion, Block, Attack, Search, Accept, Modes, Number, Target, Divide, Undo, Cancel or PayCost that must not be offered, or a bare Replace".into()));
             }
             return Ok(ScriptStep::Refused { line: number, text: line.to_string(), action });
         }
@@ -638,7 +655,9 @@ enum Section {
     Expect,
     Opening,
     Dice,
+    Shuffles,
     Life,
+    Variant,
     EventLimit,
 }
 
@@ -721,6 +740,27 @@ impl GameScript {
                             _ => return Err(ParseError("a [Life] section gives a starting life total per player, as Bot1: 3".into())),
                         }
                     }
+                    Section::Variant => {
+                        let (key, value) = line.split_once(':').unwrap_or(("", ""));
+                        let Some(seat) = key.trim().to_ascii_uppercase().strip_prefix("BOT").and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=4).contains(n)) else {
+                            return Err(ParseError("a [Variant] line names a player, as Bot1: life 30; hand 5; maximum 9; emblem <name>".into()));
+                        };
+                        if script.variant.len() < seat {
+                            script.variant.resize(seat, cantrip_engine::SeatVariantNames::default());
+                        }
+                        let variant = &mut script.variant[seat - 1];
+                        for part in value.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+                            let (word, rest) = part.split_once(' ').map_or((part, ""), |(w, r)| (w, r.trim()));
+                            let bad = || ParseError(format!("a [Variant] part is life N, hand N, maximum N or emblem <name>, not \"{part}\""));
+                            match word.to_ascii_lowercase().as_str() {
+                                "life" => variant.starting_life = Some(rest.parse().map_err(|_| bad())?),
+                                "hand" => variant.starting_hand_size = Some(rest.parse().map_err(|_| bad())?),
+                                "maximum" => variant.maximum_hand_size = Some(rest.parse().map_err(|_| bad())?),
+                                "emblem" if !rest.is_empty() => variant.emblems.push(rest.to_string()),
+                                _ => return Err(bad()),
+                            }
+                        }
+                    }
                     Section::EventLimit => match line.parse::<usize>() {
                         Ok(limit) if script.event_limit.is_none() => script.event_limit = Some(limit),
                         _ => return Err(ParseError("an [Event Limit] section gives one number of events, as 5000".into())),
@@ -732,6 +772,22 @@ impl GameScript {
                                 _ => return Err(ParseError("a [Dice] section lists the faces the dice show, as 6; 1; 4".into())),
                             }
                         }
+                    }
+                    Section::Shuffles => {
+                        use cantrip_engine::FixedShuffle;
+                        let shuffle = match line.trim() {
+                            l if l.eq_ignore_ascii_case("reverse") => FixedShuffle::Reverse,
+                            l if l.eq_ignore_ascii_case("keep") => FixedShuffle::Keep,
+                            _ => {
+                                return Err(ParseError(
+                                    "a [Shuffles] section lists one line for each shuffle it fixes: Reverse (reverses what it shuffles) or Keep (leaves its order as it is)".into(),
+                                ));
+                            }
+                        };
+                        if script.shuffles.len() == FixedShuffle::MAX {
+                            return Err(ParseError(format!("a [Shuffles] section fixes at most {} shuffles", FixedShuffle::MAX)));
+                        }
+                        script.shuffles.push(shuffle);
                     }
                     Section::None => return Err(ParseError("expected a section header such as [Bot1 Deck] first".into())),
                 }
@@ -777,7 +833,9 @@ fn section_header(line: &str) -> Option<Section> {
         "[EXPECT]" => Some(Section::Expect),
         "[OPENING]" => Some(Section::Opening),
         "[DICE]" => Some(Section::Dice),
+        "[SHUFFLES]" => Some(Section::Shuffles),
         "[LIFE]" => Some(Section::Life),
+        "[VARIANT]" => Some(Section::Variant),
         "[EVENT LIMIT]" => Some(Section::EventLimit),
         "[BASIC LANDS OUTSIDE]" => Some(Section::BasicLandsOutside),
         "[MINIMUM DECK SIZE]" => Some(Section::MinimumDeckSize),
@@ -859,6 +917,16 @@ mod tests {
     }
 
     #[test]
+    fn a_shuffles_section_lists_the_fixed_shuffles_in_order() {
+        use cantrip_engine::FixedShuffle::{Keep, Reverse};
+        let script = GameScript::parse("[Shuffles]\nReverse\nkeep\nreverse\n[Bot1 Deck]\nIsland x7\n[Bot2 Deck]\nIsland x7\n", "x").unwrap();
+        assert_eq!(script.shuffles, vec![Reverse, Keep, Reverse]);
+        assert!(GameScript::parse("[Shuffles]\nRandom\n[Bot1 Deck]\nIsland\n", "x").is_err());
+        let too_many = format!("[Shuffles]\n{}[Bot1 Deck]\nIsland\n", "Keep\n".repeat(cantrip_engine::FixedShuffle::MAX + 1));
+        assert!(GameScript::parse(&too_many, "x").is_err());
+    }
+
+    #[test]
     fn an_expectation_may_be_negated() {
         let e = parse_expectation("Bot1.Library != Island; Forest", 3).unwrap();
         assert_eq!((e.key.as_str(), e.value.as_str(), e.negated), ("Bot1.Library", "Island; Forest", true));
@@ -885,6 +953,13 @@ mod tests {
     fn a_concession_is_a_line_of_its_player() {
         let step = ActionStep::parse("Bot3.Concede", 1).unwrap();
         assert_eq!((step.verb, step.bot), (ScriptVerb::Concede, 3));
+    }
+
+    #[test]
+    fn parses_an_answer_the_engine_must_refuse() {
+        let script = GameScript::parse("[Bot1 Deck]\nIsland\n[Bot2 Deck]\nIsland\n[Actions]\n~ Bot2.PayCost(X: 3)\nBot2.PayCost(X: 1)\n", "x").unwrap();
+        assert!(matches!(&script.steps[0], ScriptStep::Action(a) if a.refused && a.verb == ScriptVerb::PayCost && a.text.starts_with('~')));
+        assert!(matches!(&script.steps[1], ScriptStep::Action(a) if !a.refused));
     }
 
     #[test]

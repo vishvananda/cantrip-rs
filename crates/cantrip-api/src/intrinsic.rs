@@ -60,6 +60,9 @@ pub const SPEED_UP: u8 = 16;
 /// "The controller of the permanent it becomes sacrifices it at the beginning of the next cleanup step": the delayed
 /// triggered ability `CardDef::untimely_cleanup_rider` creates (Necromancy's cycle).
 pub const UNTIMELY_SACRIFICE: u8 = 17;
+/// Plot (CR 702.170a, 116.2k) as a rule gives it to a card in a library (`PlayRule::LibraryTopPlot`): a special action whose
+/// cost is the card's mana cost, read off the card by the rules (`actions::special_action_printed_cost`).
+pub const PLOT_FROM_LIBRARY: u8 = 18;
 /// The highest speed, max speed (CR 702.179e): "once your speed reaches 4 ... [you] can't increase it any higher" (the
 /// Aetherdrift release notes).
 pub const MAX_SPEED: u8 = 4;
@@ -132,6 +135,13 @@ fn left_is_locked(q: &dyn Query, asker: &Asker) -> bool {
 
 fn right_is_locked(q: &dyn Query, asker: &Asker) -> bool {
     q.obj(asker.source).marks.doors & DOOR_RIGHT == 0
+}
+
+/// Exile the card plotted from a library and let its owner cast it later (CR 702.170a, 702.170d): plot's own effect.
+fn plot_from_library(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
+    let exiled = g.exile(item.object);
+    g.become_plotted(exiled);
+    Ok(())
 }
 
 const fn unlock(text: &'static str, effect: Effect, condition: Condition) -> AbilityDef {
@@ -289,6 +299,7 @@ pub static INTRINSIC: CardDef = CardDef {
         )
         .condition(speed_below_max),
         inherent("At the beginning of the next cleanup step, the controller of the permanent it became sacrifices it.", untimely_sacrifice),
+        ability(Cost::NONE, plot_from_library, "Plot. The plot cost is equal to this card's mana cost.").sorcery_speed().from(ZoneKind::Library).plot(),
     ],
     lasting: &[Lasting { text: "you control {source}", holds: caster_controls }],
     labels: &["+1/+1 counter", "Haste"],
@@ -400,7 +411,8 @@ pub static CLOAKED: CardDef = CardDef {
 
 /// What a card cast face down by morph is (CR 702.37a, 702.37c, 708.2): a 2/2 creature with no text, no name, no subtypes
 /// and no mana cost, as a spell and as the permanent it becomes. Turned face up for its morph cost, or its disguise cost
-/// (CR 702.37e, 702.168d), never for its mana cost: it was not manifested.
+/// (CR 702.37e, 702.168d), never for its mana cost: it was not manifested. What a permanent an effect puts onto the
+/// battlefield face down without manifesting or cloaking it is too (CR 708.2a, `FaceDown::Bare`: Yarus, Roar of the Old Gods).
 pub static MORPHED: CardDef = CardDef {
     name: "",
     has_cost: false,
@@ -432,25 +444,50 @@ pub const COUNTERED_UNLESS_PAID: Question =
     Question::new("Countered", "pay {cost}, or {subject} is countered?", "", "Pay {cost}", "Let it be countered");
 
 /// Ward's trigger event (CR 702.21a): this permanent became the target of a spell or ability an opponent controls. Its
-/// subject is what targeted it, and its data who controls that and where it is on the stack.
+/// subject is "that spell or ability", the very one that targeted it: a spell by its object, an ability by its stack serial
+/// (`Target::Ability`), never by its source - a source can have several abilities on the stack, and one whose target was
+/// changed to this permanent (CR 115.7) need not be the top one. Its data is who controls that spell or ability, and the
+/// spell or the ability's source, which the payment is asked about (`ward_targeted_by`).
 pub fn ward_matches(q: &dyn Query, source: ObjectId, event: &Event) -> Option<Fired> {
     match event {
-        Event::BecameTarget { target: Target::Object(t), by, controller, .. } if *t == source && *controller != q.controller(source) => {
-            // What targeted it, who controls that, and where it is on the stack (it is the top item as it is announced).
+        Event::BecameTarget { target: Target::Object(t), by, controller, ability, serial } if *t == source && *controller != q.controller(source) => {
             Some(Fired {
-                subject: Target::Object(*by),
-                data: [controller.0 as u32, q.state().stack.len().saturating_sub(1) as u32],
+                subject: if *ability { Target::Ability(*serial) } else { Target::Object(*by) },
+                data: [controller.0 as u32, by.0],
             })
         }
         _ => None,
     }
 }
 
+/// The spell, or the source of the ability, that a ward ability (`ward_matches`) triggered on: what its "unless that player
+/// pays" is asked about.
+pub fn ward_targeted_by(item: &StackItem) -> ObjectId {
+    ObjectId(item.data[1])
+}
+
+/// Ward's "counter that spell or ability" (CR 702.21a, 701.6): the very spell or ability its trigger names (`ward_matches`),
+/// wherever it now is on the stack. One that has left the stack is not there to counter - a spell that returns to it is a
+/// new object (CR 400.7), an ability that left has ceased to exist (CR 608.2n, 701.6a) - and nothing is countered in its
+/// place. The payment is still offered: "unless that player pays" is "that player may pay; if they don't, counter it" (CR
+/// 118.12a), whatever there is left to counter.
+pub fn ward_counter(g: &mut dyn Game, item: &StackItem) {
+    match item.subject {
+        Target::Object(spell) => g.counter(spell),
+        Target::Ability(serial) => {
+            if let Some(at) = g.state().stack.iter().position(|i| i.kind != StackKind::Spell && i.serial == serial) {
+                let object = g.state().stack[at].object;
+                g.counter_item(object, at);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn ward_effect<const N: u8>(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
-    let Target::Object(by) = item.subject else { return Ok(()) };
     let payer = PlayerId(item.data[0] as u8);
-    if !g.may_pay(payer, item.object, by, Cost { mana: generic(N as u32), ..Cost::NONE }, &COUNTERED_UNLESS_PAID)? {
-        g.counter_item(by, item.data[1] as usize);
+    if !g.may_pay(payer, item.object, ward_targeted_by(item), Cost { mana: generic(N as u32), ..Cost::NONE }, &COUNTERED_UNLESS_PAID)? {
+        ward_counter(g, item);
     }
     Ok(())
 }

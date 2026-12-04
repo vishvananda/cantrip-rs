@@ -404,6 +404,13 @@ impl<'a> History<'a> {
         self.records.iter().filter(|r| matches!(&r.event, Event::Cast(c) if c.player == player)).count()
     }
 
+    /// How many times the Ring has tempted `player` this game (CR 701.54c-d): how many abilities their Ring has (up to its
+    /// four), what "if the Ring has tempted you two or more times this game" asks (Frodo, Adventurous Hobbit), and what the
+    /// host shows of their Ring. The temptations themselves are the record: nothing counts them as they happen.
+    pub fn times_ring_tempted(&self, player: PlayerId) -> usize {
+        self.count(EventQuery::kind(EventMask::RING_TEMPTED).player(player))
+    }
+
     /// The permanents that entered the battlefield this turn, in order, as each was when it entered (CR 603.6a): the player who
     /// controlled it and its card types then (`Event::Entered`), whatever has happened to it since; `Entered::chars` is all
     /// its characteristics then.
@@ -463,6 +470,26 @@ impl<'a> History<'a> {
             Event::ManaSpent { source, on, cast: true, mana, .. } if on == spell => Some((source, mana)),
             _ => None,
         })
+    }
+
+    /// The mana `player` spent this turn to cast spells (CR 700.14) before paying for `spell`, and with that payment: what
+    /// "whenever you expend N" asks as `spell` becomes cast, when `before < N <= with`. Only mana actually spent counts, of
+    /// every cost paid to cast (additional and alternative costs, X), on any spell, countered or not since; none spent on
+    /// abilities or on a resolving effect's payment, and none for a spell cast without spending mana. Only spells `player`
+    /// cast count, and only `player`'s own mana on them: mana a helper spent on another player's spell through assist (CR
+    /// 702.132a) counts toward nobody's expend, neither the helper's (who paid but did not cast it, CR 700.14 "to cast
+    /// spells") nor the caster's (who did not spend it). That is the user's ruling. The turn's records hold every spell's payment.
+    pub fn expended(&self, player: PlayerId, spell: ObjectId) -> (u32, u32) {
+        let (mut before, mut now) = (0u32, 0u32);
+        for r in self.this_turn() {
+            if let Event::ManaSpent { player: p, on, cast: true, mana, .. } = r.event {
+                if p == player && self.casts_by(player).any(|c| c.spell == on) {
+                    let n = mana.total();
+                    if on == spell { now += n } else { before += n }
+                }
+            }
+        }
+        (before, before + now)
     }
 
     /// Mana from snow sources spent to cast this spell, captured when produced (CR 107.4h), regardless of the sources'
@@ -590,6 +617,16 @@ impl<'a> History<'a> {
         })
     }
 
+    /// The creatures that saddled `mount` this turn (CR 702.171c), in the order they were tapped, one entry for each time they
+    /// saddled it: `crewed`'s twin for a Mount. By id, so a creature that has since left the battlefield still counts, read as it
+    /// last existed (CR 608.2h). Giant Beaver asks it.
+    pub fn saddled(&self, mount: ObjectId) -> impl Iterator<Item = ObjectId> + 'a {
+        self.this_turn().iter().filter_map(move |r| match r.event {
+            Event::Saddled { creature, mount: m } if m == mount => Some(creature),
+            _ => None,
+        })
+    }
+
     /// How many times this ability of this object has resolved this turn (CR 608.2m).
     pub fn resolutions(&self, source: ObjectId, ability: AbilityRef) -> usize {
         self.this_turn()
@@ -618,6 +655,17 @@ impl<'a> History<'a> {
     pub fn done(&self, source: ObjectId, ability: AbilityRef, player: PlayerId) -> bool {
         self.this_turn().iter().any(|r| {
             matches!(r.event, Event::Done { source: s, ability: a, player: p } if s == source && a == ability && p == player)
+        })
+    }
+
+    /// How many untapped lands `player` controlled at the beginning of this turn (Power Surge), as its `Event::TurnBegan`
+    /// keeps it: the board at the turn's first moment, before the untap step's phasing and untapping (CR 502.1, 502.3),
+    /// whatever has become of those lands since. Only the player whose turn it is was counted; None for another player, and
+    /// for a turn with no beginning recorded.
+    pub fn untapped_lands_as_turn_began(&self, player: PlayerId) -> Option<u32> {
+        self.this_turn().iter().find_map(|r| match r.event {
+            Event::TurnBegan { player: p, untapped_lands, .. } if p == player => Some(untapped_lands),
+            _ => None,
         })
     }
 
@@ -735,6 +783,15 @@ impl<'a> History<'a> {
     /// Whether `creature` was declared as an attacker this turn (CR 508.1; not one put onto the battlefield attacking).
     pub fn attacked_this_turn(&self, creature: ObjectId) -> bool {
         self.this_turn().iter().any(|r| matches!(r.event, Event::Attacks { attacker, .. } if attacker == creature))
+    }
+
+    /// Whether `creature` could have been declared as an attacker at a declaration of attackers this turn, in any combat of
+    /// it (`Event::CouldAttack`, recorded as each declaration is asked): with no cost to attack and every restriction,
+    /// requirement and condition as they were then (the owner's ruling of 2026-11-29). False for a creature that wasn't
+    /// that object then (CR 400.7: one that has changed zones since, or entered after), and for every creature in a turn
+    /// with no declaration of attackers. Season of the Witch's "except for creatures that couldn't attack".
+    pub fn could_attack_this_turn(&self, creature: ObjectId) -> bool {
+        self.select(EventQuery::kind(EventMask::COULD_ATTACK).this_turn()).any(|r| matches!(r.event, Event::CouldAttack { creature: c } if c == creature))
     }
 
     /// Whether `permanent` entered the battlefield this turn (CR 400.7: it is the object that move made): read ahead's "the

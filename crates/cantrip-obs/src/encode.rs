@@ -31,6 +31,12 @@ use crate::*;
 /// Bumped whenever the layout or the meaning of a number changes (and with it `encoder_hash`).
 pub const SCHEMA_VERSION: u32 = 4;
 pub const BUCKETS: [usize; 3] = [32, 64, 128];
+/// The token counts models are exported and served at: `BUCKETS`, and 96 between 64 and 128, where 65% of self-play's
+/// rows of more than 64 real tokens fit. A position is still encoded at its `BUCKETS` size (this list is no part of the
+/// layout, nor of `encoder_hash`); a server runs each row at the smallest of these its model has a graph for, and a
+/// model exported before T96 has none, so it runs those rows at 128 as it always did. `ai/cantrip_ai/export.py` and
+/// `serve.py` have the same list.
+pub const GRAPH_BUCKETS: [usize; 4] = [32, 64, 96, 128];
 pub const MAX_TOKENS: usize = 128;
 pub const NUMS: usize = 96;
 pub const CATS: usize = 9;
@@ -838,7 +844,8 @@ pub fn encode(
     let options = step.tokens.len().min(room - places.len().min(room));
     cap_hit |= options < step.tokens.len();
     let all_chosen = chosen;
-    let chosen_from = chosen.len().saturating_sub(MAX_CHOSEN.min(room - options));
+    // The choices so far get what the options leave after a token for each place: past that, pooling could not fit.
+    let chosen_from = chosen.len().saturating_sub(MAX_CHOSEN.min(room - options - places.len().min(room - options)));
     cap_hit |= chosen.len() - chosen_from < chosen.len().min(MAX_CHOSEN);
     let chosen = &chosen[chosen_from..];
     let mut room = room - options - chosen.len();
@@ -1832,7 +1839,9 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 /// The hash of the layout (`layout_json`): a shard's header and a model's manifest carry it, and a loader refuses a
 /// model whose hash differs.
 pub fn encoder_hash() -> u64 {
-    fnv1a64(layout_json().as_bytes())
+    // The layout is the build's: its hash is worked out once (an evaluator asks for it at every request).
+    static HASH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HASH.get_or_init(|| fnv1a64(layout_json().as_bytes()))
 }
 
 /// A readable dump of a position, token by token (the golden files).
@@ -1960,7 +1969,7 @@ mod tests {
         let ask = Ask { may_cancel: false, source: Ref::None, kind: AskKind::DeclareBlockers {
             eligible: vec![Ref::Object(2)], attackers: vec![Ref::Object(1), Ref::Object(3)],
             allowed: vec![(Ref::Object(2), Ref::Object(1)), (Ref::Object(2), Ref::Object(3))],
-            required: vec![], most: 0, min_blockers: vec![1, 1], max_blockers: vec![255, 255],
+            required: vec![], most: 0, min_blockers: vec![1, 1], max_blockers: vec![u32::MAX; 2],
             capacities: vec![(Ref::Object(2), 2)], groups: vec![],
         }};
         obs.request.as_mut().unwrap().ask = Some(ask.clone());

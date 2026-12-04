@@ -111,6 +111,13 @@ fn any_target_other_than_those_chosen_filter(q: &dyn Query, asker: &Asker, t: Ta
 pub const ANY_TARGET_OTHER_THAN_THOSE_CHOSEN: TargetSpec = target(any_target_other_than_those_chosen_filter);
 pub const CREATURE: TargetSpec = target(creature_filter);
 
+/// "Target creature that crewed it this turn" (CR 115.1, 702.122c): a creature on the battlefield that was tapped to pay the cost of
+/// this Vehicle's crew ability this turn, asked of the history. Subterranean Schooner and Turtle Van print it.
+pub fn creature_that_crewed_it_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    creature_filter(q, asker, t) && matches!(t, Target::Object(id) if q.history().crewed(asker.source).any(|c| c == id))
+}
+pub const CREATURE_THAT_CREWED_IT: TargetSpec = target(creature_that_crewed_it_filter);
+
 /// "Target creature token" as a filter (CR 115.1, 111.1): a creature permanent on the battlefield that is a token, any controller's.
 /// Hivespine Wolverine and Conduct Electricity print it.
 pub fn creature_token_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
@@ -170,6 +177,15 @@ fn nonlegendary_creature_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool
 /// "Target nonlegendary creature" (CR 115.1, 205.4a): a creature on the battlefield without the legendary supertype.
 /// Mirrorweave and Yoshimaru, Scrappy Stray print it; checked again as the ability resolves (CR 608.2b).
 pub const NONLEGENDARY_CREATURE: TargetSpec = target(nonlegendary_creature_filter);
+
+fn nonlegendary_creature_you_control_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    nonlegendary_creature_filter(q, asker, t) && matches!(t, Target::Object(id) if q.controller(id) == asker.controller)
+}
+
+/// "Target nonlegendary creature you control" (CR 115.1, 205.4a, 109.5): a creature on the battlefield, as the layers give it now,
+/// without the legendary supertype, under the ability's controller; checked again as the ability resolves (CR 608.2b). Kiki-Jiki,
+/// Mirror Breaker, Naga Fleshcrafter and Niko, Light of Hope print it.
+pub const NONLEGENDARY_CREATURE_YOU_CONTROL: TargetSpec = target(nonlegendary_creature_you_control_filter);
 
 fn legendary_creature_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
     creature_filter(q, asker, t) && matches!(t, Target::Object(id) if q.chars(id).supertypes.legendary)
@@ -251,6 +267,14 @@ pub fn attacking_creature_filter(q: &dyn Query, asker: &Asker, t: Target) -> boo
 /// still is as the ability resolves, or the target is illegal. Raffine, Scheming Seer and Raubahn, Bull of Ala Mhigo print it.
 pub const ATTACKING_CREATURE: TargetSpec = target(attacking_creature_filter);
 
+fn attacking_creature_token_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    attacking_creature_filter(q, asker, t) && matches!(t, Target::Object(id) if q.obj(id).token)
+}
+
+/// "Target attacking creature token" (CR 115.1, 111.1, 506.4): an attacking creature that is a token, any controller's. Old Hob,
+/// Alleycat Blues and A Killer Among Us print it.
+pub const ATTACKING_CREATURE_TOKEN: TargetSpec = target(attacking_creature_token_filter);
+
 fn another_attacking_creature_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
     attacking_creature_filter(q, asker, t) && t != Target::Object(asker.source)
 }
@@ -309,6 +333,17 @@ fn artifact_creature_or_land_filter(q: &dyn Query, _: &Asker, t: Target) -> bool
 /// "Target artifact, creature, or land" (CR 115.1, 205.2a): a permanent that is any of the three types. Icy Manipulator and
 /// Enervate print it.
 pub const ARTIFACT_CREATURE_OR_LAND: TargetSpec = target(artifact_creature_or_land_filter);
+
+fn artifact_creature_or_planeswalker_filter(q: &dyn Query, _: &Asker, t: Target) -> bool {
+    matches!(t, Target::Object(id) if on_battlefield(q, id) && {
+        let c = q.chars(id);
+        c.is(CardType::Artifact) || c.is(CardType::Creature) || c.is(CardType::Planeswalker)
+    })
+}
+
+/// "Target artifact, creature, or planeswalker" (CR 115.1, 205.2a): a permanent that is any of the three types. Bedevil and
+/// Underdark Rift print it.
+pub const ARTIFACT_CREATURE_OR_PLANESWALKER: TargetSpec = target(artifact_creature_or_planeswalker_filter);
 
 fn opponent_or_planeswalker_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
     player_or_planeswalker_filter(q, asker, t) && t != Target::Player(asker.controller)
@@ -534,6 +569,15 @@ fn spell_or_permanent_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
     spell_filter(q, asker, t) || permanent_filter(q, asker, t)
 }
 
+/// "Target spell or nonland permanent" (CR 115.1): a spell on the stack, of any kind, or a permanent on the battlefield that is not a
+/// land. Sudden Setback prints it; Sink into Stupor narrows it to an opponent's (`spell_or_nonland_permanent_filter`).
+pub const SPELL_OR_NONLAND_PERMANENT: TargetSpec = target(spell_or_nonland_permanent_filter);
+
+/// The filter of `SPELL_OR_NONLAND_PERMANENT`, for a card that narrows it further.
+pub fn spell_or_nonland_permanent_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    spell_filter(q, asker, t) || nonland_permanent_filter(q, asker, t)
+}
+
 /// Whether a target is a card in a graveyard with one of these types.
 pub fn card_in_graveyard(q: &dyn Query, t: Target, types: &[CardType]) -> bool {
     match t {
@@ -630,6 +674,22 @@ pub const UP_TO_ONE_NONLAND_PERMANENT_OF_EACH_OPPONENT: TargetSpec =
 /// print it.
 pub fn mana_value_is_x(q: &dyn Query, id: ObjectId) -> bool {
     q.announced_x().is_none_or(|x| q.mana_value(id) == x)
+}
+
+/// "A spell that targets only a single [thing]" (CR 115.1, 601.2c): the spell's stack item (on the stack, or as it last was when
+/// it has left it, CR 608.2h) and the one object that every target it was announced with is, however many times it is chosen. A
+/// player or a second object among the targets, or no target at all, disqualifies it (`None`). The caller adds its own
+/// conditions on the object and the spell (a creature, one you control, the one damaged). Leyline of Resonance, Imodane, the
+/// Pyrohammer, Precursor Golem and the other "targets only a single ..." cards print it.
+pub fn spell_targeting_only_one_object<'a>(q: &'a dyn Query, spell: ObjectId) -> Option<(&'a StackItem, ObjectId)> {
+    let state = q.state();
+    let item = state.stack.iter().find(|i| i.kind == StackKind::Spell && i.object == spell).or_else(|| state.left_stack(spell))?;
+    let mut chosen = state.targets(item).iter();
+    let first = chosen.next()?.object()?;
+    if chosen.any(|t| t.object() != Some(first)) {
+        return None;
+    }
+    Some((item, first))
 }
 
 /// The object a resolving item targeted in `slot`, if the target is still legal (CR 608.2b) and is an object (not a
@@ -744,14 +804,11 @@ pub fn spell_targets_permanent_controlled_by(q: &dyn Query, item: &StackItem, pl
 }
 
 /// "[This permanent]'s power" read by an ability of it: the power it has now, or the power it last had on the battlefield
-/// once it has left (CR 608.2h, 113.7a); zero for one with none. Ouroboroid's "where X is Ouroboroid's power" and Loki
-/// Laufeyson's "less than or equal to Loki's power" read it.
+/// once it is no longer there (CR 608.2h, 113.7a) - left it, or phased out, which treats it as though it doesn't exist
+/// (CR 702.26b); zero for one with none. Read through `Query::chars`, the engine's one answer for all three. Ouroboroid's
+/// "where X is Ouroboroid's power" and Loki Laufeyson's "less than or equal to Loki's power" read it.
 pub fn power_or_last_known(q: &dyn Query, id: ObjectId) -> i32 {
-    if permanent(q, id) {
-        q.chars(id).power.unwrap_or(0)
-    } else {
-        q.state().last_known(id).and_then(|k| k.power).unwrap_or(0)
-    }
+    q.chars(id).power.unwrap_or(0)
 }
 
 fn nonartifact_creature_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
@@ -854,6 +911,14 @@ fn token_you_control_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
 
 /// "Target token you control" (CR 115.1). Esika's Chariot prints it.
 pub const TOKEN_YOU_CONTROL: TargetSpec = target(token_you_control_filter);
+
+fn artifact_token_you_control_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    token_you_control_filter(q, asker, t) && matches!(t, Target::Object(id) if q.chars(id).is(CardType::Artifact))
+}
+
+/// "Target artifact token you control" (CR 115.1, 111.1): a token on the battlefield its controller controls that is an artifact
+/// as the layers make it now. The Mechanist, Aerial Artisan and Worldwalker Helm print it.
+pub const ARTIFACT_TOKEN_YOU_CONTROL: TargetSpec = target(artifact_token_you_control_filter);
 
 fn permanent_filter(q: &dyn Query, _: &Asker, t: Target) -> bool {
     matches!(t, Target::Object(id) if on_battlefield(q, id))
@@ -1016,6 +1081,12 @@ pub const ENCHANTMENT: TargetSpec = target(enchantment_filter);
 /// "Target artifact or creature you control" (CR 115.1, 205.2a). Concerted Care, Oko, Thief of Crowns (the permanent it exchanges),
 /// Ozolith, the Shattered Spire and Three Steps Ahead print it.
 pub const ARTIFACT_OR_CREATURE_YOU_CONTROL: TargetSpec = target(artifact_or_creature_you_control_filter);
+fn another_artifact_or_creature_you_control_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    t != Target::Object(asker.source) && artifact_or_creature_you_control_filter(q, asker, t)
+}
+/// "Another target creature or artifact you control" (CR 115.1, 109.5): `ARTIFACT_OR_CREATURE_YOU_CONTROL` other than the source.
+/// Abuelo, Ancestral Echo, Miles O'Brien, Transporter Ops and Saheeli, the Sun's Brilliance print it.
+pub const ANOTHER_ARTIFACT_OR_CREATURE_YOU_CONTROL: TargetSpec = target(another_artifact_or_creature_you_control_filter);
 /// "Target artifact or creature": a permanent that is either (CR 115.1). Oko, Thief of Crowns, Tezzeret, Cruel Captain, Touch
 /// the Spirit Realm, Iceberg Titan and Lodestone Needle print it.
 pub const ARTIFACT_OR_CREATURE: TargetSpec = target(artifact_or_creature_filter);
@@ -1163,6 +1234,12 @@ pub const PERMANENT_AN_OPPONENT_CONTROLS: TargetSpec = target(permanent_an_oppon
 /// "Target nonland permanent an opponent controls". Conclave Tribunal and Sheltered by Ghosts print it.
 pub const NONLAND_PERMANENT_AN_OPPONENT_CONTROLS: TargetSpec =
     target(nonland_permanent_an_opponent_controls_filter);
+/// "Target nonland permanent you don't control" (CR 115.1, 109.5): any other player's nonland permanent. Cyclonic Rift,
+/// Gust of Wind, Ugin's Binding and Buried in the Garden print it.
+pub const NONLAND_PERMANENT_YOU_DONT_CONTROL: TargetSpec = target(nonland_permanent_you_dont_control_filter);
+fn nonland_permanent_you_dont_control_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    nonland_permanent_filter(q, asker, t) && matches!(t, Target::Object(id) if q.controller(id) != asker.controller)
+}
 /// "Target nonland permanent an opponent controls with mana value 2 or less" (CR 115.1, 202.3: X on the battlefield is
 /// 0). Portable Hole and Seam Rip print it.
 pub const NONLAND_PERMANENT_AN_OPPONENT_CONTROLS_WITH_MANA_VALUE_2_OR_LESS: TargetSpec =
@@ -1176,6 +1253,16 @@ fn creature_or_planeswalker_an_opponent_controls_filter(q: &dyn Query, asker: &A
 pub const CREATURE_OR_PLANESWALKER_AN_OPPONENT_CONTROLS: TargetSpec = target(creature_or_planeswalker_an_opponent_controls_filter);
 /// "Target creature an opponent controls". Palace Jailer and Mawloc print it.
 pub const CREATURE_AN_OPPONENT_CONTROLS: TargetSpec = target(creature_an_opponent_controls_filter);
+
+/// "Target creature an opponent controls with mana value `N` or less" (CR 115.1, 202.3: X in a mana cost is 0 on the battlefield, a
+/// copy has its copiable mana value, a face-down permanent 0): its mana value as it is chosen and again as the ability resolves
+/// (CR 608.2b). Glass Casket, Kobayashi Maru Scenario's Hail mode and Unwind History (3) print it.
+pub fn creature_an_opponent_controls_with_mana_value_at_most<const N: u32>(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    creature_an_opponent_controls_filter(q, asker, t) && matches!(t, Target::Object(id) if q.mana_value(id) <= N)
+}
+/// "Target creature an opponent controls with mana value 3 or less". Glass Casket, Kobayashi Maru Scenario and Unwind History print it.
+pub const CREATURE_AN_OPPONENT_CONTROLS_WITH_MANA_VALUE_3_OR_LESS: TargetSpec =
+    target(creature_an_opponent_controls_with_mana_value_at_most::<3>);
 
 /// "Target creature an opponent controls with power `N` or less" (CR 115.1, 208.1): its power as the layers make it, as it is
 /// chosen and again as the ability resolves. A creature with no power cannot be a creature.
@@ -1200,6 +1287,13 @@ pub const CREATURE_THAT_WAS_DEALT_DAMAGE_THIS_TURN: TargetSpec = target(creature
 fn creature_an_opponent_controls_that_dealt_damage_this_turn_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
     creature_that_dealt_damage_this_turn_filter(q, asker, t) && matches!(t, Target::Object(id) if q.controller(id) != asker.controller)
 }
+/// "Target creature an opponent controls that was dealt damage this turn" (CR 115.1, 120.2): judged as it is chosen and again as the
+/// ability resolves (CR 608.2b). Unsparing Boltcaster and Downwind Ambusher print it.
+pub const CREATURE_AN_OPPONENT_CONTROLS_THAT_WAS_DEALT_DAMAGE_THIS_TURN: TargetSpec =
+    target(creature_an_opponent_controls_that_was_dealt_damage_this_turn_filter);
+fn creature_an_opponent_controls_that_was_dealt_damage_this_turn_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    creature_that_was_dealt_damage_this_turn_filter(q, asker, t) && matches!(t, Target::Object(id) if q.controller(id) != asker.controller)
+}
 /// "Target creature an opponent controls that dealt damage this turn" (CR 115.1, 120.2). Red Guardian, Super-Soldier prints it.
 pub const CREATURE_AN_OPPONENT_CONTROLS_THAT_DEALT_DAMAGE_THIS_TURN: TargetSpec =
     target(creature_an_opponent_controls_that_dealt_damage_this_turn_filter);
@@ -1217,6 +1311,13 @@ pub const NONBASIC_LAND: TargetSpec = target(nonbasic_land_filter);
 pub const NONBASIC_LAND_AN_OPPONENT_CONTROLS: TargetSpec = target(nonbasic_land_an_opponent_controls_filter);
 /// "Target land you control". Earthbend (Badgermole Cub) and Sea Drake print it.
 pub const LAND_YOU_CONTROL: TargetSpec = target(land_you_control_filter);
+
+/// "Target noncreature land you control" (CR 115.1, 205.2): a land on the battlefield under the ability's controller's control that is not
+/// a creature as the layers made it, judged as the ability is put on the stack and again as it resolves (CR 608.2b). Nissa, Who Shakes the World
+/// and Tendril of the Mycotyrant print it.
+pub fn noncreature_land_you_control(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    land_you_control_filter(q, asker, t) && matches!(t, Target::Object(id) if !q.chars(id).is(CardType::Creature))
+}
 
 fn basic_land_you_control_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
     land_you_control_filter(q, asker, t) && matches!(t, Target::Object(id) if q.chars(id).supertypes.basic)
@@ -1239,6 +1340,19 @@ pub fn permanent_of_subtype_you_control<const SUBTYPE: u16>(q: &dyn Query, asker
 /// itself. Dropkick Bomber (Goblin), Earth Kingdom Protectors (Ally) and Tributary Vaulter (Merfolk) print it.
 pub fn another_permanent_of_subtype_you_control<const SUBTYPE: u16>(q: &dyn Query, asker: &Asker, t: Target) -> bool {
     t != Target::Object(asker.source) && permanent_of_subtype_you_control::<SUBTYPE>(q, asker, t)
+}
+
+/// "Target [creature type] creature you control" (CR 115.1, 109.5, 205.3m): `permanent_of_subtype_you_control` that is also a
+/// creature. Equip [creature type] (CR 702.6a) targets one: Wizard's Staff (Equip Wizard) and Thinking Cap (Equip Detective).
+pub fn creature_of_subtype_you_control<const SUBTYPE: u16>(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    permanent_of_subtype_you_control::<SUBTYPE>(q, asker, t) && matches!(t, Target::Object(id) if q.chars(id).is(CardType::Creature))
+}
+
+/// "Target attacking [creature type] you control" (CR 115.1, 506.4, 109.5, 205.3m): `creature_of_subtype_you_control` that is
+/// attacking when it is chosen. The type is read through the words of the text of the card that asks (CR 612.2). Boggart Prankster
+/// (Goblin) and Totentanz, Swarm Piper (Rat) print it.
+pub fn attacking_creature_of_subtype_you_control<const SUBTYPE: u16>(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    creature_of_subtype_you_control::<SUBTYPE>(q, asker, t) && matches!(t, Target::Object(id) if q.is_attacking(id))
 }
 
 /// "Target [type], [type], or [type]" (CR 115.1, 205.3): a permanent on the battlefield, any controller's, with at least one of
@@ -1278,6 +1392,14 @@ pub fn any_card_in_your_graveyard(q: &dyn Query, asker: &Asker, t: Target) -> bo
 /// "Target card from your graveyard": see `any_card_in_your_graveyard`.
 pub const CARD_IN_YOUR_GRAVEYARD: TargetSpec = target(any_card_in_your_graveyard);
 
+fn creature_or_land_card_in_your_graveyard_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    card_in_your_graveyard(q, asker, t, &[CardType::Creature, CardType::Land])
+}
+
+/// "Target creature or land card from your graveyard" (CR 115.1, 205.2a): a creature card or a land card in the asker's own
+/// graveyard. Awaken the Honored Dead's reflexive ability and Garenbrig Growth print it.
+pub const CREATURE_OR_LAND_CARD_IN_YOUR_GRAVEYARD: TargetSpec = target(creature_or_land_card_in_your_graveyard_filter);
+
 fn creature_card_in_a_graveyard_filter(q: &dyn Query, _: &Asker, t: Target) -> bool {
     card_in_graveyard(q, t, &[CardType::Creature])
 }
@@ -1291,8 +1413,7 @@ fn creature_card_exiled_with_this_filter(q: &dyn Query, asker: &Asker, t: Target
 }
 
 /// "Target creature card exiled with [this]" (CR 115.1, 607.2a, 607.2b): a creature card in exile that the ability linked
-/// to this one exiled, from this object as it is now (CR 400.7). The Darkness Crystal, Dino DNA and Mimeoplasm, Revered One
-/// print it.
+/// to this one exiled, from this object as it is now (CR 400.7). The Darkness Crystal and Dino DNA print it.
 pub const CREATURE_CARD_EXILED_WITH_THIS: TargetSpec = target(creature_card_exiled_with_this_filter);
 
 fn creature_put_onto_the_battlefield_with_this(q: &dyn Query, asker: &Asker, t: Target) -> bool {
@@ -1530,6 +1651,14 @@ fn enchantment_card_in_your_graveyard(q: &dyn Query, asker: &Asker, t: Target) -
 /// "Target enchantment card from your graveyard" (CR 115.1, 404.1): Call Damage Control, Yuna, Hope of Spira and Skull of Orm print it.
 pub const ENCHANTMENT_CARD_IN_YOUR_GRAVEYARD: TargetSpec = target(enchantment_card_in_your_graveyard);
 
+fn creature_or_enchantment_card_in_your_graveyard(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    card_in_your_graveyard(q, asker, t, &[CardType::Creature, CardType::Enchantment])
+}
+
+/// "Target creature or enchantment card from your graveyard" (CR 115.1, 404.1): a card there is the types it has in a graveyard.
+/// Rescue Skiff and Neva, Stalked by Nightmares print it.
+pub const CREATURE_OR_ENCHANTMENT_CARD_IN_YOUR_GRAVEYARD: TargetSpec = target(creature_or_enchantment_card_in_your_graveyard);
+
 /// "Noncreature, nonland card from your graveyard" (CR 115.1, 404.1): a card there is the types it has in a graveyard. Used as
 /// `target(..)` or `up_to_one(..)`; Monastery Messenger and Practiced Scrollsmith print it.
 pub fn noncreature_nonland_card_in_your_graveyard(q: &dyn Query, asker: &Asker, t: Target) -> bool {
@@ -1563,6 +1692,15 @@ pub fn creature_card_in_your_graveyard_up_to_source_power(q: &dyn Query, asker: 
 /// subtype. Seedship Broodtender prints it with Spacecraft, Broodheart Engine with Vehicle.
 pub fn creature_card_or_subtype_card_in_your_graveyard(q: &dyn Query, asker: &Asker, t: Target, subtype: Subtype) -> bool {
     card_in_your_graveyard(q, asker, t, &[]) && matches!(t, Target::Object(id) if q.chars(id).is(CardType::Creature) || q.chars(id).has_subtype(subtype))
+}
+
+/// "Target [subtype] card from your graveyard" (CR 115.1, 205.3): a card in the asker's own graveyard with any of these subtypes,
+/// read through the words of the asker's own text (CR 612.2). One Last Job prints "Mount or Vehicle" and "Aura or Equipment",
+/// Magnetic Snuffler "Equipment".
+pub fn subtype_card_in_your_graveyard(q: &dyn Query, asker: &Asker, t: Target, subtypes: &[Subtype]) -> bool {
+    let words = q.words(asker.source);
+    card_in_your_graveyard(q, asker, t, &[])
+        && matches!(t, Target::Object(id) if subtypes.iter().any(|&s| q.chars(id).has_subtype(words.subtype(s))))
 }
 
 fn creature_card_with_mana_value_3_or_less_in_your_graveyard_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
@@ -1624,6 +1762,13 @@ pub fn has_no_abilities(q: &dyn Query, id: ObjectId) -> bool {
 /// enchantment, land or planeswalker card; never a token. Diamond Weapon and Gran Pulse Ochu count them.
 pub fn permanent_cards_in_graveyard(q: &dyn Query, player: PlayerId) -> usize {
     q.state().zone(Zone::graveyard(player)).iter().filter(|&&id| is_permanent_card(&q.chars(id))).count()
+}
+
+/// "If there are N or more permanent cards in your graveyard" (descend N, CR 207.2c; CR 110.4a) as an ability's condition: asked
+/// of the ability's controller as it triggers or is offered, and again as a trigger resolves (CR 603.4). Council of Echoes (descend
+/// 4) and Neo Exdeath's end step (six) print it.
+pub fn you_have_permanent_cards_in_graveyard<const N: usize>(q: &dyn Query, asker: &Asker) -> bool {
+    permanent_cards_in_graveyard(q, asker.controller) >= N
 }
 
 /// Whether these are the characteristics of a nonland permanent card (CR 110.4a): an artifact land is a land. Six,
@@ -1720,6 +1865,15 @@ fn creature_card_in_your_graveyard_filter(q: &dyn Query, asker: &Asker, t: Targe
 /// "Target creature card in your graveyard". Recurring Nightmare and Metamorphosis Fanatic print it.
 pub const CREATURE_CARD_IN_YOUR_GRAVEYARD: TargetSpec = target(creature_card_in_your_graveyard_filter);
 
+fn another_creature_card_in_your_graveyard_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
+    creature_card_in_your_graveyard_filter(q, asker, t) && t != Target::Object(asker.source)
+}
+
+/// "Another target creature card from your graveyard" (CR 115.1, 601.2c): a creature card in your graveyard other than the
+/// source, which is still there as an ability it activates from the graveyard chooses its targets (exiling it is a cost, paid
+/// after the targets are chosen, CR 601.2h). Theoretical Necromancer and Bonebind Orator print it.
+pub const ANOTHER_CREATURE_CARD_IN_YOUR_GRAVEYARD: TargetSpec = target(another_creature_card_in_your_graveyard_filter);
+
 fn zombie_creature_card_in_your_graveyard_filter(q: &dyn Query, asker: &Asker, t: Target) -> bool {
     creature_card_in_your_graveyard_filter(q, asker, t)
         && matches!(t, Target::Object(id) if q.chars(id).has_subtype(q.words(asker.source).subtype(Subtype::Zombie)))
@@ -1760,6 +1914,11 @@ pub mod filters {
     /// A creature. Bankrupt in Blood and Culling the Weak sacrifice one.
     pub fn creature(q: &dyn Query, _: &Asker, id: ObjectId) -> bool {
         q.chars(id).is(CardType::Creature)
+    }
+    /// An enchantment (CR 701.21a): a permanent with the enchantment type, as a cost's "Sacrifice an enchantment" takes it.
+    /// Arenson's Aura sacrifices one and Dutiful Griffin two.
+    pub fn enchantment(q: &dyn Query, _: &Asker, id: ObjectId) -> bool {
+        q.chars(id).is(CardType::Enchantment)
     }
     /// "A creature or enchantment" (CR 118.8): a permanent that is a creature, an enchantment or both. Final Vengeance sacrifices one; Case of the Locked Hothouse casts them from the top of the library.
     pub fn creature_or_enchantment(q: &dyn Query, _: &Asker, id: ObjectId) -> bool {
@@ -1812,9 +1971,19 @@ pub mod filters {
     pub fn food(q: &dyn Query, _: &Asker, id: ObjectId) -> bool {
         q.chars(id).has_subtype(Subtype::Food)
     }
+    /// "A [subtype] attached to this permanent" (CR 701.21a, 301.5c, 303.4): a permanent of the subtype, in the word the source's text has
+    /// now (CR 612), attached to the source of the cost. Ronin, Shadow Stalker sacrifices an Equipment and Faunsbane Troll an Aura.
+    pub fn subtype_attached_to_this<const SUBTYPE: u16>(q: &dyn Query, asker: &Asker, id: ObjectId) -> bool {
+        q.attached_to(id) == Some(asker.source) && q.chars(id).has_subtype(crate::lands::word(q, asker.source, SUBTYPE))
+    }
     /// A nonland permanent. Bolas's Citadel sacrifices ten; Rottenmouth Viper any number.
     pub fn nonland(q: &dyn Query, _: &Asker, id: ObjectId) -> bool {
         !q.chars(id).is(CardType::Land)
+    }
+    /// An artifact or a land. Marwyn, the Clearcutter and Grabby Giant sacrifice one.
+    pub fn artifact_or_land(q: &dyn Query, _: &Asker, id: ObjectId) -> bool {
+        let c = q.chars(id);
+        c.is(CardType::Artifact) || c.is(CardType::Land)
     }
     /// An artifact or a creature. Deadly Dispute, Eviscerator's Insight and Fanatical Offering sacrifice one.
     pub fn artifact_or_creature(q: &dyn Query, _: &Asker, id: ObjectId) -> bool {

@@ -1,23 +1,18 @@
 use cantrip_api::*;
-use cantrip_mechanics::{choose, targets};
+use cantrip_mechanics::select::{self, Selection};
+use cantrip_mechanics::{choose, mana};
 use cantrip_oracle as oracle;
 
-/// "Add X mana of any one color, where X is Redshift's power. Spend this mana only to activate abilities." (CR 106.5,
-/// 106.6): the power as the ability resolves, at once (CR 605.3b); none for a power of 0 or less. The color is always
-/// named, the ability offering all five.
-fn power_in_mana(g: &mut dyn Game, asker: &Asker, color: Option<Color>) -> Result<(), Suspend> {
-    let power = g.chars(asker.source).power.unwrap_or(0).max(0) as u32;
-    g.add_restricted_mana(asker.controller, color.unwrap_or(Color::White).mana(), power, ManaRestriction::ABILITIES);
-    Ok(())
-}
+/// "Any number of permanent cards" (CR 608.2d: none, some or all).
+const PERMANENT_CARDS: Selection = Selection::of(select::ANY_NUMBER, &[select::PERMANENT_CARD]).called("permanent");
 
 /// "Put any number of permanent cards from your hand onto the battlefield." Chosen as it resolves, and put there together
-/// (CR 101.4); an Aura chooses what it enchants as it enters (CR 303.4f).
+/// (CR 101.4); an Aura chooses what it enchants as it enters (CR 303.4f). The choice is over the whole hand, asked
+/// whenever it holds a card, so being asked tells the other players nothing of what is in it (CR 400.2); a hand with no
+/// permanent card offers nothing to choose.
 fn put_permanents(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
-    let eligible: Vec<ObjectId> =
-        g.state().zone(Zone::hand(item.controller)).iter().copied().filter(|&c| targets::is_permanent_card(&g.chars(c))).collect();
-    // "Any number of"; nothing is asked with no permanent card in the hand.
-    let chosen = choose::any_number_of(g, item.controller, item.object, Purpose::PutOntoBattlefield, "", eligible.clone(), eligible)?;
+    let hand = g.state().zone(Zone::hand(item.controller)).to_vec();
+    let chosen = choose::select(g, item.controller, item.object, Purpose::PutOntoBattlefield, hand, PERMANENT_CARDS)?;
     let moves: Vec<(ObjectId, PlayerId)> = chosen.into_iter().map(|c| (c, item.controller)).collect();
     g.put_all_onto_battlefield(&moves)?;
     Ok(())
@@ -25,7 +20,7 @@ fn put_permanents(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
 
 pub static CARD: CardDef = CardDef {
     abilities: &[
-        mana_ability(TAP, add_by(power_in_mana).choose_color().only_for(ManaRestriction::ABILITIES), "{T}: Add X mana of any one color, where X is Redshift's power. Spend this mana only to activate abilities."),
+        mana_ability(TAP, mana::current_power_of_one_color().only_for(ManaRestriction::ABILITIES), "{T}: Add X mana of any one color, where X is Redshift's power. Spend this mana only to activate abilities."),
         ability(cost("{10}{R}{G}"), put_permanents, "Exhaust \u{2014} {10}{R}{G}: Put any number of permanent cards from your hand onto the battlefield. (Activate each exhaust ability only once.)")
             .exhaust(),
     ],

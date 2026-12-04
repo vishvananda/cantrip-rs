@@ -16,7 +16,7 @@ use cantrip_api::*;
 pub fn one_target(g: &mut dyn Game, player: PlayerId, source: ObjectId, candidates: Vec<Target>, label: &'static str) -> Result<Option<Target>, Suspend> {
     if candidates.is_empty() { return Ok(None) }
     let ask = RequestKind::ChooseTarget { source, purpose: Purpose::Choose, candidates, optional: false, least: 1, count: 1,
-        any_number: false, label, slot_player: None, together: None, replacing: None };
+        any_number: false, label, slot_player: None, together: None, replacing: None, ability: None };
     Ok(match g.ask(player, ask)? { Answer::Targets(chosen) => chosen.first().copied(), _ => None })
 }
 
@@ -48,7 +48,8 @@ fn listed_count(eligible: &[ObjectId], count: u32, up_to: bool) -> Count {
 
 /// `count` of `eligible` (or up to `count` with `up_to`), chosen from among `shown`, every one of which the player sees:
 /// Aesir Escape Valhalla shows the whole graveyard and lets only its permanent cards be chosen. Nothing is asked when
-/// nothing is eligible. Fewer than `count` come back only when fewer were eligible, or when the choice is a discard or
+/// nothing is eligible, but for an "up to" choice over a hand or a library's cards (`none_eligible`, CR 400.2). Fewer than
+/// `count` come back only when fewer were eligible, or when the choice is a discard or
 /// sacrifice the player can't be made to make (CR 101.2). Kept for existing cards; new cards use `select`.
 pub fn cards_from(
     g: &mut dyn Game,
@@ -77,29 +78,69 @@ pub fn cards_from_kind(
     count: u32,
     up_to: bool,
 ) -> Result<Vec<ObjectId>, Suspend> {
-    if eligible.is_empty() || count == 0 {
+    if count == 0 {
         return Ok(Vec::new());
     }
+    if eligible.is_empty() {
+        return none_eligible(g, player, source, purpose, kind, shown, Count::UpTo(count), up_to);
+    }
     let rule = Selection::listed(listed_count(&eligible, count, up_to), &shown, eligible).called(kind);
+    select(g, player, source, purpose, shown, rule)
+}
+
+/// A choice with nothing `shown` that may be chosen. An optional one (`up_to`) over a card in a hidden zone - a hand, the
+/// cards looked at in a library - is asked all the same, and nothing can be chosen: the other seats see a seat being asked, so
+/// asking only when such a card is there would tell them it is (CR 400.2). A choice that must be made, or one over public
+/// cards only, asks nothing: what it does shows the same.
+fn none_eligible(
+    g: &mut dyn Game,
+    player: PlayerId,
+    source: ObjectId,
+    purpose: Purpose,
+    kind: &'static str,
+    shown: Vec<ObjectId>,
+    count: Count,
+    up_to: bool,
+) -> Result<Vec<ObjectId>, Suspend> {
+    if !up_to || !shown.iter().any(|&card| g.obj(card).zone.kind().is_hidden()) {
+        return Ok(Vec::new());
+    }
+    let rule = Selection::listed(count, &shown, Vec::new()).called(kind);
     select(g, player, source, purpose, shown, rule)
 }
 
 /// "For each card type, you may [do something with] a card of that type from among" `shown` (CR 205.2a, 608.2d): one question per
 /// card type that some card not yet chosen has, up to one card each, in the order of `CardType::ALL`. A card is counted as only
 /// one of its types, so an artifact creature chosen for artifact is no longer there to be the creature. The cards chosen, in
-/// the order chosen; nothing is asked when no card has a type left. Atraxa, Grand Unifier and Portent of Calamity print it.
+/// the order chosen; nothing is asked when no card has a type left. Atraxa, Grand Unifier and Portent of Calamity print it,
+/// both of the cards they reveal, so a type none of them has is seen by every player and asks nothing.
 pub fn one_of_each_card_type(g: &mut dyn Game, player: PlayerId, source: ObjectId, purpose: Purpose, shown: &[ObjectId]) -> Result<Vec<ObjectId>, Suspend> {
     let mut chosen: Vec<ObjectId> = Vec::new();
     for t in CardType::ALL {
         let eligible: Vec<ObjectId> = shown.iter().copied().filter(|&c| !chosen.contains(&c) && g.chars(c).is(t)).collect();
+        if eligible.is_empty() {
+            continue;
+        }
         chosen.extend(cards_from(g, player, source, purpose, shown.to_vec(), eligible, 1, true)?);
     }
     Ok(chosen)
 }
 
+/// "A creature card and/or a land card" from among `shown` (CR 205.2a, 608.2d): up to one creature card and up to one land card, both
+/// chosen with every card in view before either moves. A card that is both (Dryad Arbor) can be the creature or the land but not
+/// both, so the land is chosen from the rest. The cards chosen, the creature first; nothing is asked of `shown` without a card.
+/// Michelangelo, Improviser (from the hand), In the Presence of Ages (revealed) and Ojer Kaslem (revealed) print it.
+pub fn a_creature_card_and_or_a_land_card(g: &mut dyn Game, player: PlayerId, source: ObjectId, purpose: Purpose, shown: Vec<ObjectId>) -> Result<Vec<ObjectId>, Suspend> {
+    let mut chosen = select(g, player, source, purpose, shown.clone(), crate::select::creature_cards(crate::select::up_to(1)))?;
+    let rest: Vec<ObjectId> = shown.into_iter().filter(|card| !chosen.contains(card)).collect();
+    chosen.extend(select(g, player, source, purpose, rest, crate::select::land_cards(crate::select::up_to(1)))?);
+    Ok(chosen)
+}
+
 /// "Any number of" `eligible` (CR 608.2d: none, some or all), chosen from among `shown`, every one of which the player sees,
-/// the choice worded as the card words it (`kind`, empty for "card"). Nothing is asked when nothing is eligible. Kept for
-/// existing cards; new cards use `select` with `select::ANY_NUMBER`.
+/// the choice worded as the card words it (`kind`, empty for "card"). Nothing is asked when nothing is eligible, but over a
+/// hand or a library's cards (`none_eligible`, CR 400.2). Kept for existing cards; new cards use `select` with
+/// `select::ANY_NUMBER`.
 pub fn any_number_of(
     g: &mut dyn Game,
     player: PlayerId,
@@ -110,7 +151,7 @@ pub fn any_number_of(
     eligible: Vec<ObjectId>,
 ) -> Result<Vec<ObjectId>, Suspend> {
     if eligible.is_empty() {
-        return Ok(Vec::new());
+        return none_eligible(g, player, source, purpose, kind, shown, crate::select::ANY_NUMBER, true);
     }
     let rule = Selection::listed(crate::select::ANY_NUMBER, &shown, eligible).called(kind);
     select(g, player, source, purpose, shown, rule)
@@ -118,7 +159,8 @@ pub fn any_number_of(
 
 /// Up to `count` of `eligible` "with total mana value `most` or less" (CR 202.3, `select::total_mana_value_at_most`), chosen
 /// from among `shown`. A card worth more than `most` by itself is not eligible; the core refuses a choice whose total is too
-/// much. Nothing is asked when nothing is eligible. Michelangelo's Technique (up to two, 6), Lively Dirge (up to two, 4)
+/// much. Nothing is asked when nothing is eligible, but over a hand or a library's cards (`none_eligible`, CR 400.2).
+/// Michelangelo's Technique (up to two, 6), Lively Dirge (up to two, 4)
 /// and Ao, the Dawn Sky (any number, 4) print it. Kept for existing cards; new cards use `select` with that part.
 pub fn cards_within_total(
     g: &mut dyn Game,
@@ -132,8 +174,11 @@ pub fn cards_within_total(
     most: u32,
 ) -> Result<Vec<ObjectId>, Suspend> {
     let eligible: Vec<ObjectId> = eligible.into_iter().filter(|&c| g.mana_value(c) <= most).collect();
-    if eligible.is_empty() || count == 0 {
+    if count == 0 {
         return Ok(Vec::new());
+    }
+    if eligible.is_empty() {
+        return none_eligible(g, player, source, purpose, kind, shown, Count::UpTo(count), true);
     }
     let rule = Selection::listed(listed_count(&eligible, count, true), &shown, eligible).called(kind).with(total_mana_value_at_most(most));
     select(g, player, source, purpose, shown, rule)
@@ -191,7 +236,20 @@ pub fn player(g: &mut dyn Game, chooser: PlayerId, source: ObjectId, candidates:
     if candidates.is_empty() {
         return Ok(None);
     }
-    match g.ask(chooser, RequestKind::ChoosePlayer { source, candidates, verb, amount, subject: None })? {
+    ask_player(g, chooser, RequestKind::ChoosePlayer { source, candidates, verb, amount, subject: None })
+}
+
+/// `player`, for a choice about one object: the question names `subject` ("gains control of {subject}"), so the chooser sees
+/// what the chosen player gets. Dack Fayden, Helping Hand and Discerning Financier print it (verb "GainControlOf").
+pub fn player_about(g: &mut dyn Game, chooser: PlayerId, source: ObjectId, candidates: Vec<PlayerId>, verb: &'static str, subject: ObjectId) -> Result<Option<PlayerId>, Suspend> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    ask_player(g, chooser, RequestKind::ChoosePlayer { source, candidates, verb, amount: 0, subject: Some(subject) })
+}
+
+fn ask_player(g: &mut dyn Game, chooser: PlayerId, ask: RequestKind) -> Result<Option<PlayerId>, Suspend> {
+    match g.ask(chooser, ask)? {
         Answer::Player(p) => Ok(Some(p)),
         _ => Ok(None),
     }
@@ -231,7 +289,7 @@ pub fn one_of(g: &mut dyn Game, player: PlayerId, source: ObjectId, mut modes: V
 /// whose new text is printed must not recapture its underlying object's words.
 fn one_of_captured(g: &mut dyn Game, player: PlayerId, source: ObjectId, modes: Vec<Label>) -> Result<u8, Suspend> {
     let eligible = (0..modes.len() as u8).collect();
-    let ask = RequestKind::ChooseModes { source, modes, eligible, count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false };
+    let ask = RequestKind::ChooseModes { source, modes, eligible, count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false, pawprints: Vec::new() };
     match g.ask(player, ask)? {
         Answer::Modes(chosen) => Ok(chosen.first().copied().unwrap_or(0)),
         _ => Ok(0),
@@ -254,6 +312,37 @@ pub fn separate(g: &mut dyn Game, separator: Option<PlayerId>, source: ObjectId,
 pub fn pile(g: &mut dyn Game, chooser: PlayerId, source: ObjectId, first: Vec<ObjectId>, second: Vec<ObjectId>) -> Result<(Vec<ObjectId>, Vec<ObjectId>), Suspend> {
     let piles = vec![Label::Pile { first: true, cards: first.clone() }, Label::Pile { first: false, cards: second.clone() }];
     Ok(if one_of(g, chooser, source, piles)? == 1 { (second, first) } else { (first, second) })
+}
+
+/// "Reveal the top `N` cards of your library and separate them into two piles. [You separate them / An opponent separates those
+/// cards.] [An opponent chooses one of those piles / You choose one pile.] Put that pile into your hand and the other into your
+/// graveyard" as one effect (CR 701.20a, 700.3, 608.2c-d): the cards are revealed to every player; the opponent, chosen as it
+/// resolves and not targeted (CR 115.10a), is the one who separates when `YOU_SEPARATE` is false and the one who chooses the pile
+/// when it is true, the controller doing the other; either pile may be empty (CR 700.3c-d). A library with fewer cards shows what it
+/// has (CR 609.3). The chosen pile goes to the hand, then the other to the graveyard, each card seen by all as it moves. Returns
+/// how many cards were put into a graveyard (not those a replacement put elsewhere). Fact or Fiction (an opponent separates) and Intrude on the Mind (you separate) print it.
+pub fn reveal_top_cards_two_piles_one_to_hand_other_to_graveyard<const N: usize, const YOU_SEPARATE: bool>(g: &mut dyn Game, item: &StackItem) -> Result<u32, Suspend> {
+    let you = item.controller;
+    let revealed = crate::top_of_library(g, you, N);
+    if revealed.is_empty() {
+        return Ok(0);
+    }
+    g.reveal(you, &revealed);
+    let opponents: Vec<PlayerId> = g.state().opponents(you).collect();
+    let verb = if YOU_SEPARATE { "chooses which of the two piles you put into your hand; the other goes into your graveyard" } else { "SeparatePiles" };
+    let amount = if YOU_SEPARATE { 0 } else { revealed.len() as u32 }; // at most N
+    let Some(opponent) = player(g, you, item.object, opponents, verb, amount)? else { return Ok(0) };
+    let (separator, chooser) = if YOU_SEPARATE { (you, opponent) } else { (opponent, you) };
+    let (first, second) = separate(g, Some(separator), item.object, revealed)?;
+    let (keep, rest) = pile(g, chooser, item.object, first, second)?;
+    // Two actions in the order written (CR 608.2c): one pile into the hand, then the other into the graveyard, each pile
+    // together (CR 608.2f) and still revealed as it moves (CR 701.20a, 603.10a).
+    g.return_to_hand_revealed(&keep);
+    let moves: Vec<(ObjectId, Zone)> = rest.iter().map(|&c| (c, Zone::graveyard(g.obj(c).owner))).collect();
+    // "Put into your graveyard this way" counts only the cards that arrived there, not those a replacement sent elsewhere
+    // (CR 614.6).
+    let moved = g.move_together_revealed(&moves, MoveReason::Other);
+    Ok(moved.into_iter().filter(|&c| g.obj(c).zone.is(ZoneKind::Graveyard)).count() as u32)
 }
 
 /// "Look at [these] and separate them into a face-down pile and a face-up pile" (CR 700.3a): `separator` looks at the cards
@@ -325,20 +414,21 @@ pub fn cast_way(g: &mut dyn Game, player: PlayerId, card: ObjectId, ways: Vec<Ca
 }
 
 /// "You may cast a spell from your hand [that `fits`] without paying its mana cost" as an effect resolves (CR 608.2g, 118.9):
-/// the controller chooses a card in their hand with a way to cast it that `fits` the words (a mana value, a type of the face
-/// that would be cast, CR 709.3a, 715.3a), then the way if the card has several, and casts it for nothing. Nothing is asked when
-/// no card in hand qualifies; `kind` is how the question words the card ("artifact", or "" for any). The spell cast, for an
+/// the controller chooses a card in their hand with a way to cast it that `fits` the words (a mana value, a type of the spell the card would be cast as,
+/// that would be cast, CR 709.3a, 715.3a), then the way if the card has several, and casts it for nothing. Asked whenever the
+/// hand has a card, even one with no card that qualifies (CR 400.2, `cards_from_kind`); `kind` is how the question words the
+/// card ("artifact", or "" for any). The spell cast, for an
 /// effect that does something with "that spell" (Cmdr. Troi, Outgoing Empath copies it, CR 707.10), or nothing.
 pub fn may_cast_from_hand_free_spell(
     g: &mut dyn Game,
     player: PlayerId,
     source: ObjectId,
     kind: &'static str,
-    fits: impl Fn(&dyn Game, &CastWay) -> bool,
+    fits: impl Fn(&mut dyn Game, ObjectId, &CastWay) -> bool,
 ) -> Result<Option<ObjectId>, Suspend> {
     let ways_of = |g: &mut dyn Game, card: ObjectId| -> Vec<CastWay> {
         let ways = g.cast_ways_during_resolution_by(card, player);
-        ways.into_iter().filter(|w| fits(&*g, w)).collect()
+        ways.into_iter().filter(|w| fits(&mut *g, card, w)).collect()
     };
     let hand = g.state().zone(Zone::hand(player)).to_vec();
     let mut eligible: Vec<ObjectId> = Vec::new();
@@ -364,7 +454,7 @@ pub fn may_cast_from_hand_free(
     player: PlayerId,
     source: ObjectId,
     kind: &'static str,
-    fits: impl Fn(&dyn Game, &CastWay) -> bool,
+    fits: impl Fn(&mut dyn Game, ObjectId, &CastWay) -> bool,
 ) -> Result<(), Suspend> {
     may_cast_from_hand_free_spell(g, player, source, kind, fits).map(|_| ())
 }
@@ -372,8 +462,10 @@ pub fn may_cast_from_hand_free(
 /// "You may cast `card` without paying its mana cost if the resulting spell's mana value is `most` or less" (CR 608.2g, 118.9,
 /// 601.2b), as an effect resolves: asked only when a face of the card can be cast at that mana value, the face picked when it has
 /// several, and cast for {0}; `source` is what the question names it by and `purpose` how it words the answer. Whether it was cast;
-/// a cast given up (CR 733.1) leaves the card where it was. Discover ("cast or put into hand", `CastFoundOrHand`) and Commander
-/// Spock ("cast ... if that card is still on top of your library, draw", `CastFree`) print it.
+/// a cast given up (CR 733.1) leaves the card where it was. `player` casts it, who need not be the effect's controller ("that
+/// player discovers", Zoyowa's Justice): they announce it, choose its targets and control it, and its ways are judged for them
+/// (CR 608.2g, 601.2, `CastTerms::caster`). Discover ("cast or put into hand", `CastFoundOrHand`) and Commander Spock ("cast ...
+/// if that card is still on top of your library, draw", `CastFree`) print it.
 pub fn may_cast_free_card(
     g: &mut dyn Game,
     player: PlayerId,
@@ -382,11 +474,11 @@ pub fn may_cast_free_card(
     most: u32,
     purpose: Purpose,
 ) -> Result<bool, Suspend> {
-    let ways: Vec<CastWay> = g.cast_ways_during_resolution(card).into_iter().filter(|w| u32::from(w.mana_value) <= most).collect();
+    let ways: Vec<CastWay> = g.cast_ways_during_resolution_by(card, player).into_iter().filter(|w| u32::from(w.mana_value) <= most).collect();
     if !ways.is_empty() && crate::effects::ask_may(g, player, source, purpose)?
         && let Some(way) = cast_way(g, player, card, ways)?
     {
-        return g.cast_during_resolution_as(card, CastTerms { instead: Some(ManaCost::ZERO), way: Some(way.way), ..CastTerms::default() });
+        return g.cast_during_resolution_as(card, CastTerms { instead: Some(ManaCost::ZERO), way: Some(way.way), caster: Some(player), ..CastTerms::default() });
     }
     Ok(false)
 }
@@ -423,8 +515,9 @@ pub fn cast_up_to_free(g: &mut dyn Game, player: PlayerId, source: ObjectId, car
 /// spell (CR 709.3a, 715.3a), so an Adventure's instant half counts as an instant - then the way when the card has several, and
 /// casts it on `terms` (the cost paid, what happens to it afterward) with that way and `player` as its caster. Nothing is asked
 /// when nothing qualifies; a cast given up (CR 733.1) leaves the card where it was, does not count, and the player may redo it, cast another card or
-/// decline (CR 733.2). `purpose` words the
-/// question. Lieutenant Nyota Uhura (free, from among exiled cards) and Bilbo, Thief in the Night (paid, from a graveyard) print it.
+/// decline (CR 733.2). `purpose` words the question. `fits` is told the card and the way, so a quality of the spell is asked of
+/// the spell the card would be (`Game::chars_as_cast`, CR 601.3e: Boiling Rock Rioter's Ally spell). Lieutenant Nyota Uhura
+/// (free, from among exiled cards) and Bilbo, Thief in the Night (paid, from a graveyard) print it.
 pub fn cast_up_to_among(
     g: &mut dyn Game,
     player: PlayerId,
@@ -433,11 +526,11 @@ pub fn cast_up_to_among(
     cards: &[ObjectId],
     most: usize,
     terms: CastTerms,
-    fits: impl Fn(&dyn Game, &CastWay) -> bool,
+    fits: impl Fn(&mut dyn Game, ObjectId, &CastWay) -> bool,
 ) -> Result<(), Suspend> {
     let ways_of = |g: &mut dyn Game, card: ObjectId| -> Vec<CastWay> {
         let ways = g.cast_ways_during_resolution_by(card, player);
-        ways.into_iter().filter(|w| fits(&*g, w)).collect()
+        ways.into_iter().filter(|w| fits(&mut *g, card, w)).collect()
     };
     let mut cast = 0;
     while cast < most {

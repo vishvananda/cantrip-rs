@@ -9,7 +9,7 @@ pub mod visibility;
 pub mod text;
 
 pub use cantrip_api::*;
-pub use cantrip_rules::{Game, Rejected, Setup, activation_costs, counted_mulligans, eligible_companions, revealed_companion, ApplyContract, apply_contract_check, alternative_cast_total, cast_costs, cast_face_of, cast_total, exile_cast_texts, granted_cast_cost, life_for_cast, chars, check_answer, attack_targets, describe, distribution_problem, first_choices, selection_verdict, live, name_problem, nameable, default_name, summoning_sick, granted_cast_total, special_action_costs, sacrifices_for_reduction, most_affordable_x, replaced_mana_yields, options_with_mana_to_spare, payment_mana_options_with_mana_to_spare};
+pub use cantrip_rules::{own_special_actions, own_special_action_cost, OwnSpecialAction, Game, Rejected, Setup, SeatVariant, activation_alternative, activation_costs, counted_mulligans, eligible_companions, revealed_companion, ApplyContract, apply_contract_check, alternative_cast_total, cast_costs, cast_face_of, cast_total, exile_cast_texts, granted_cast_cost, life_for_cast, chars, check_answer, attack_targets, describe, distribution_problem, first_choices, selection_verdict, live, name_problem, nameable, default_name, summoning_sick, granted_cast_total, special_action_costs, sacrifices_for_reduction, most_affordable_x, replaced_mana_yields, options_with_mana_to_spare, payment_mana_options_with_mana_to_spare};
 pub use cantrip_rules::tree;
 
 /// The simplest legal distribution of looked-at cards (the C# `CardDistribution.Greedy`): each destination's
@@ -19,7 +19,7 @@ pub fn greedy_distribution(cards: &[ObjectId], destinations: &[Destination]) -> 
     let mut placements: Vec<Vec<ObjectId>> = vec![Vec::new(); destinations.len()];
     for pass in 0..2 {
         for (i, d) in destinations.iter().enumerate() {
-            let up_to = if pass == 0 { d.min as usize } else if d.max == u8::MAX { usize::MAX } else { d.max as usize };
+            let up_to = if pass == 0 { d.min as usize } else if d.max == u32::MAX { usize::MAX } else { d.max as usize };
             let mut j = 0;
             while j < left.len() && placements[i].len() < up_to {
                 if d.eligible.contains(&left[j]) {
@@ -32,7 +32,7 @@ pub fn greedy_distribution(cards: &[ObjectId], destinations: &[Destination]) -> 
     }
     placements
 }
-pub use cantrip_state::{Frame, FrameKind, Mark, Rng};
+pub use cantrip_state::{FixedShuffle, Frame, FrameKind, Mark, Rng};
 
 /// Every card, sorted by name.
 pub fn cards() -> &'static CardTable {
@@ -61,13 +61,34 @@ pub struct Outside<'a> {
     pub minimum_deck_size: u32,
     pub commander: bool,
     pub commanders: &'a [Vec<String>],
+    /// What a variant sets of each seat's start (`Setup::variant`), by seat.
+    pub variant: &'a [SeatVariantNames],
 }
 
 /// Nothing outside the game, in a Freeform game: no minimum deck size, as no format names one.
 impl Default for Outside<'_> {
     fn default() -> Self {
-        Outside { sideboards: &[], companions: &[], basic_lands_outside: &[], minimum_deck_size: 0, commander: false, commanders: &[] }
+        Outside { sideboards: &[], companions: &[], basic_lands_outside: &[], minimum_deck_size: 0, commander: false, commanders: &[], variant: &[] }
     }
+}
+
+/// What a variant sets of one seat's start, its emblems by name (`SeatVariant`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeatVariantNames {
+    pub starting_life: Option<i32>,
+    pub starting_hand_size: Option<u8>,
+    pub maximum_hand_size: Option<u32>,
+    pub emblems: Vec<String>,
+}
+
+/// The emblem a name names in `table`, for a seat to begin the game with (`SeatVariant::emblems`): a definition with no card
+/// type, as an emblem's is (CR 114.5).
+pub fn emblem_named(table: &CardTable, name: &str) -> Result<CardId, String> {
+    let id = table.find(name).ok_or_else(|| format!("no emblem is named \"{name}\""))?;
+    if table.get(id).types != TypeSet::NONE {
+        return Err(format!("\"{name}\" is a card, not an emblem"));
+    }
+    Ok(id)
 }
 
 /// A game from decklists of names, top of the library first, and what each seat has outside the game (`Outside`).
@@ -106,6 +127,21 @@ pub fn deal_on(
         seed,
         shuffle,
         opening_chooser,
+        variant: outside
+            .variant
+            .iter()
+            .map(|v| -> Result<SeatVariant, String> {
+                if v.starting_hand_size.is_some_and(|n| n > SeatVariant::MOST_STARTING_HAND_SIZE) {
+                    return Err(format!("a starting hand size above {} is not one a game can start with", SeatVariant::MOST_STARTING_HAND_SIZE));
+                }
+                Ok(SeatVariant {
+                    starting_life: v.starting_life,
+                    starting_hand_size: v.starting_hand_size,
+                    maximum_hand_size: v.maximum_hand_size,
+                    emblems: v.emblems.iter().map(|name| emblem_named(table, name)).collect::<Result<_, _>>()?,
+                })
+            })
+            .collect::<Result<_, _>>()?,
     };
     let mut game = Game::new(table, &setup);
     game.run();
@@ -124,6 +160,9 @@ pub fn label_text_in(table: &'static CardTable, label: &Label) -> Cow<'static, s
         Label::WordedCard(card, _, words) | Label::WordedOption(card, _, words) => {
             Cow::Owned(text::changed_text(printed_label_text_in(table, label), table.get(card).name, words))
         }
+        // An order of the cost reductions, by what it leaves to pay (CR 601.2f).
+        Label::ReductionOrder(total, false) => Cow::Owned(format!("Apply the cost reductions so {total} is left to pay")),
+        Label::ReductionOrder(total, true) => Cow::Owned(format!("Apply the cost reductions so {total} is left to pay before emerge's sacrifice")),
         _ => Cow::Borrowed(printed_label_text_in(table, label)),
     }
 }
@@ -132,6 +171,8 @@ fn printed_label_text_in(table: &'static CardTable, label: &Label) -> &'static s
     let cards = || table;
     match *label {
         Label::Card(card, i) | Label::Option(card, i) | Label::WordedCard(card, i, _) | Label::WordedOption(card, i, _) => cards().get(card).labels.get(i as usize).copied().unwrap_or(""),
+        // A prototyped face shares its card's name (CR 718.5), so it is named as its cast is: by its prototype line.
+        Label::Face(card) if cards().get(card).prototyped => cards().get(card).prototype.map_or(cards().get(card).name, |p| p.text),
         Label::Name(card) | Label::Face(card) => cards().get(card).name,
         Label::Fused(_) => "Fuse: both halves",
         Label::Mutate { on_top: true } => "Put it on top",
@@ -150,6 +191,7 @@ fn printed_label_text_in(table: &'static CardTable, label: &Label) -> &'static s
         Label::Mode(ability, i) => cards().modal_of(ability).and_then(|m| m.modes.get(i as usize)).map_or("", |m| m.text),
         Label::Extra(card, i) => cards().get(card).additional_choice.get(i as usize).map_or("", |c| c.text),
         Label::AbilityExtra(ability, i) => cards().cost_choice_of(ability).get(i as usize).map_or("", |c| c.text),
+        Label::WayExtra(way, i) => cards().way_of(way).and_then(|w| w.additional_choice.get(i as usize)).map_or("", |c| c.text),
         Label::PayLife(Color::White) => "Pay 2 life for {W/P}",
         Label::PayLife(Color::Blue) => "Pay 2 life for {U/P}",
         Label::PayLife(Color::Black) => "Pay 2 life for {B/P}",
@@ -288,6 +330,8 @@ fn printed_label_text_in(table: &'static CardTable, label: &Label) -> &'static s
         Label::ReduceGeneric(Color::Red) => "Reduce by {2} for {2/R}",
         Label::ReduceGeneric(Color::Green) => "Reduce by {2} for {2/G}",
         Label::Counter(kind) => kind.name(),
+        // Worded with its total by `label_text_in`.
+        Label::ReductionOrder(..) => "Apply the cost reductions in this order",
         Label::ManaType(mana) => match mana {
             Mana::W => "{W}",
             Mana::U => "{U}",
@@ -365,15 +409,39 @@ mod tests {
     }
 
     /// The ways of an activated ability's cost that names a choice (`ActivatedDef::cost_choice`) are chosen as it is
-    /// announced, after the mana of the whole cost is judged: none carries mana, which the choice would otherwise skip.
+    /// announced (CR 601.2b by way of 602.2b), and a way's mana joins the total then (CR 601.2f) - but no way announces an X:
+    /// whether the activation could be paid is judged with X at its least for the ability's own {X} only, and a way's
+    /// X life or measured X is not asked for. None carries an {X}, "pay X life" or a measured cost until a printed card needs
+    /// one and the core judges it.
     #[test]
-    fn a_way_of_paying_an_ability_cost_has_no_mana() {
+    fn a_way_of_paying_an_ability_cost_announces_no_x() {
         for def in &cards().cards {
             for ability in def.abilities.iter().chain(def.delayed.iter()) {
                 if let AbilityDef::Activated(a) = ability {
                     for way in a.cost_choice {
-                        assert!(way.cost.mana.is_zero() && !way.cost.pay_x_life, "{}: a way of paying an ability's cost carries mana or X", def.name);
+                        assert!(way.cost.mana.x == 0 && !way.cost.pay_x_life && !matches!(way.cost.variable, Some(VariableCost::Measured(_))), "{}: a way of paying an ability's cost carries an X", def.name);
                     }
+                }
+            }
+        }
+    }
+
+    /// A measured cost (`VariableCost::Measured`: "Exile X creature cards from your graveyard", "Sacrifice a creature with mana
+    /// value X") is announced with an activated ability's own cost (CR 107.3a, 601.2b by way of 602.2b), and "collect evidence
+    /// X" (`Cost::collect_evidence_x`) is chosen only as a resolving payment is paid (CR 107.3f). A spell's additional or
+    /// optional cost does not announce a measured X, and no cost a card states carries collect evidence X: none does until a
+    /// printed card needs one and the core judges it.
+    #[test]
+    fn a_measured_cost_is_only_an_activation_cost_and_collect_evidence_x_only_a_resolution_payment() {
+        let measured = |c: &Cost| matches!(c.variable, Some(VariableCost::Measured(_)));
+        for def in &cards().cards {
+            for cost in def.additional_cost.iter().chain(def.optional_cost.iter().map(|o| &o.cost)) {
+                assert!(!measured(cost), "{}: a spell's additional or optional cost is a measured cost", def.name);
+                assert!(!cost.collect_evidence_x, "{}: a spell's cost collects evidence X", def.name);
+            }
+            for ability in def.abilities.iter().chain(def.delayed.iter()) {
+                if let AbilityDef::Activated(a) = ability {
+                    assert!(!a.cost.collect_evidence_x, "{}: an activated ability's cost collects evidence X", def.name);
                 }
             }
         }

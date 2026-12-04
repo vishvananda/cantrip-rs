@@ -926,6 +926,7 @@ public sealed class AnswerMessage : ClientMessage
 [Union(21, typeof(RemoveCountersPromptMessage))]
 [Union(22, typeof(ChooseNumberPromptMessage))]
 [Union(23, typeof(ChooseCostPaymentPromptMessage))]
+[Union(24, typeof(ActivateManaAbilityPromptMessage))]
 public abstract class PromptPayload
 {
     /// <summary>
@@ -1026,6 +1027,46 @@ public sealed class ChooseModesPromptMessage : PromptPayload
     public List<string> Texts { get; set; } = [];
 
     /// <summary>
+    /// Each mode's pawprints ({P}), index for index, where the choice is counted in them (CR 700.2i, 107.18): then
+    /// <see cref="AtMost"/> is the most pawprints the modes chosen may add up to, and any number of modes may be chosen -
+    /// none among them, and the same mode more than once. Empty for every other choice of modes.
+    /// </summary>
+    [Key(14)]
+    public List<int> Pawprints { get; set; } = [];
+
+    /// <summary>What choosing <paramref name="mode"/> once takes of <see cref="Most"/>: its pawprints, or one mode.</summary>
+    public int Weight(int mode) => Pawprints.Count > 0 ? Math.Max(1, mode < Pawprints.Count ? Pawprints[mode] : 1) : 1;
+
+    /// <summary>
+    /// Modes for a choice counted in pawprints: each of <paramref name="ranked"/> once, best first, where it still fits, then
+    /// again while any fits - so a spread of the modes worth most rather than the one mode over and over. In printed order.
+    /// </summary>
+    public List<int> PawprintSpread(IEnumerable<int> ranked)
+    {
+        List<int> order = [.. ranked.Where(Eligible.Contains)];
+        List<int> chosen = [];
+        int left = AtMost;
+        bool added = true;
+
+        while (added)
+        {
+            added = false;
+            foreach (int mode in order)
+            {
+                if (Weight(mode) <= left)
+                {
+                    chosen.Add(mode);
+                    left -= Weight(mode);
+                    added = true;
+                }
+            }
+        }
+
+        chosen.Sort();
+        return chosen;
+    }
+
+    /// <summary>
     /// The eligible modes in the order worth trying them: those <see cref="Affordable"/> names first, then the rest, each
     /// group in printed order.
     /// </summary>
@@ -1039,11 +1080,13 @@ public sealed class ChooseModesPromptMessage : PromptPayload
     /// <summary>
     /// The first eligible modes, affordable ones first, repeating the last one it may when repeats are allowed and too
     /// few are eligible. The fewest a range will take, since the modes past the first are what escalate and spree charge
-    /// for.
+    /// for. A choice counted in pawprints spends them all, a spread with the dearest modes first.
     /// </summary>
     public override AnswerPayload Default() => new ModesChosenAnswer
     {
-        Modes = MayRepeat
+        Modes = Pawprints.Count > 0
+            ? PawprintSpread(Preferred.OrderByDescending(Weight))
+            : MayRepeat
             ? [.. Enumerable.Range(0, Count).Select(i => Eligible[Math.Min(i, Eligible.Count - 1)])]
             : [.. Preferred.Take(Count)],
     };
@@ -1066,6 +1109,42 @@ public sealed class ChooseCostPaymentPromptMessage : PromptPayload
     [Key(1)] public ViewHandle Source { get; set; }
     [Key(2)] public List<CostPaymentChoiceView> Choices { get; set; } = [];
     public override AnswerPayload Default() => new CostPaymentChosenAnswer { Key = Choices.FirstOrDefault()?.Key ?? string.Empty };
+}
+
+/// <summary>
+/// A mana ability a resolving spell or ability has this player activate (CR 117.2e, 605.3a): Drain Power's "target player
+/// activates a mana ability of each land they control", asked once for each activation. <see cref="Options"/> are the mana
+/// abilities it allows that can be activated now, each taken with a <see cref="TakeActionAnswer"/> as a priority's mana
+/// ability is - its color, and the permanent its cost sacrifices. Nothing declines it: the effect says to activate one.
+/// </summary>
+[MessagePackObject]
+public sealed class ActivateManaAbilityPromptMessage : PromptPayload
+{
+    [Key(0)] public int Player { get; set; }
+
+    /// <summary>The spell or ability that instructs it.</summary>
+    [Key(1)] public ViewHandle Source { get; set; }
+
+    [Key(2)] public List<ActionOptionMessage> Options { get; set; } = [];
+
+    /// <summary>The first mana ability offered, of the first color it may add, with the first permanents its cost may take.</summary>
+    public override AnswerPayload Default()
+    {
+        if (Options.FirstOrDefault() is not { } option)
+        {
+            return new PassAnswer();
+        }
+
+        TakeActionAnswer answer = TakeActionAnswer.Take(option);
+        answer.Color = option.ColorChoices.Count > 0 ? option.ColorChoices[0] : null;
+        if (!option.TargetsOptional)
+        {
+            answer.Targets = [.. option.TargetCandidates.Take(Math.Max(0, option.TargetsRequired))];
+        }
+
+        answer.Sacrifice = option.SacrificeCandidates.Count > 0 ? option.SacrificeCandidates[0] : null;
+        return answer;
+    }
 }
 
 /// <summary>A whole number in an inclusive range. Small ranges retain the existing modes presentation.</summary>
@@ -1579,7 +1658,12 @@ public sealed class ChooseTargetPromptMessage : PromptPayload, ISelectionPrompt
     [Key(0)]
     public int Player { get; set; }
 
-    /// <summary>The ability, already on the stack; or the modal spell being cast, still in hand.</summary>
+    /// <summary>
+    /// The ability, already on the stack; or the modal spell being cast, still in hand. When new targets are chosen for an
+    /// ability on the stack, or its target is changed (CR 115.7), it is that ability's own handle, the one its stack entry has,
+    /// apart from <see cref="Source"/>; for a spell, and for an ability's copy whose targets are chosen as it is made (CR
+    /// 707.10c), it is <see cref="Source"/>.
+    /// </summary>
     [Key(1)]
     public ViewHandle Ability { get; set; }
 
@@ -2278,6 +2362,14 @@ public sealed class UnlessPaysPromptMessage : PromptPayload
     [Key(22)]
     public string XCounter { get; set; } = string.Empty;
 
+    /// <summary>
+    /// For an <see cref="X"/> that is "collect evidence X" (CR 701.59a, 107.3f), as Incinerator of the Guilty's: paying exiles
+    /// cards with total mana value X or more from the payer's graveyard, and <see cref="Total"/> has no part of it. False for
+    /// any other payment.
+    /// </summary>
+    [Key(23)]
+    public bool XCollectsEvidence { get; set; }
+
 }
 
 /// <summary>
@@ -2337,9 +2429,14 @@ public sealed class ActionOptionMessage
     public List<ManaTypeView> Produces { get; set; } = [];
 
     /// <summary>
-    /// For a cast: whether the pool plus the player's untapped mana sources could pay for it. Advice only — the spell
-    /// may be announced regardless and taken back if it cannot be paid for — so a client that would rather not try,
-    /// such as a bot, knows not to.
+    /// That the server could not rule out paying for the action: advice, and not exhaustive. The native host sends it
+    /// true on every action it offers, since it offers only those it could not rule out paying for (CR 601.2a, 602.2),
+    /// and that judgment is an upper bound, never a guarantee: what some mana abilities' own effects could do while a
+    /// cost is paid is not worked out ahead of the payment (a painland's or Ancient Tomb's damage, Gemstone Mine's
+    /// sacrifice), so an action that no line of play can pay for may be offered, and is taken back as it is paid
+    /// (CR 601.2h, 733.1). A seat that announces actions by itself must not read it as "this can be paid": one taken back
+    /// is asked again at the same priority with nothing told, and must not be taken again until something is
+    /// (<c>Cantrip.Client.TakenBack</c>, <c>docs/host-protocol.md</c>). An action that can be paid is always offered.
     /// </summary>
     [Key(6)]
     public bool Affordable { get; set; }

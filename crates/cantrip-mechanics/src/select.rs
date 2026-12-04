@@ -90,8 +90,16 @@ fn another_creature_or_artifact(q: &dyn Query, choice: &Choice, _: u32) -> Verdi
     Verdict::each(choice, |id| id != choice.source && (q.chars(id).is(CardType::Creature) || q.chars(id).is(CardType::Artifact)))
 }
 
+fn another_creature_or_enchantment(q: &dyn Query, choice: &Choice, _: u32) -> Verdict {
+    Verdict::each(choice, |id| id != choice.source && (q.chars(id).is(CardType::Creature) || q.chars(id).is(CardType::Enchantment)))
+}
+
 fn another_creature(q: &dyn Query, choice: &Choice, _: u32) -> Verdict {
     Verdict::each(choice, |id| id != choice.source && q.chars(id).is(CardType::Creature))
+}
+
+fn another_permanent(_: &dyn Query, choice: &Choice, _: u32) -> Verdict {
+    Verdict::each(choice, |id| id != choice.source)
 }
 
 fn instant_or_sorcery(q: &dyn Query, choice: &Choice, _: u32) -> Verdict {
@@ -113,6 +121,29 @@ fn basic_land_or_subtype_rule(q: &dyn Query, choice: &Choice, word: u32) -> Verd
 pub fn is_basic_of_type(q: &dyn Query, card: ObjectId, wanted: Subtype) -> bool {
     let chars = q.chars(card);
     chars.supertypes.basic && chars.has_subtype(wanted)
+}
+
+/// The verdict of a rule that takes "a [kind A] card and a [kind B] card", some of that (CR 701.23b: either may be left
+/// unfound): the cards chosen are none, one that is either kind, or two where one is each (a card of both kinds may fill
+/// either slot), and a card may be added while they still would be. A card's part of this kind calls it from its own
+/// `SelectFn` with the two tests, each read through the asking text's words (CR 612.2). Yasharn, Implacable Earth
+/// (a basic Forest card and a basic Plains card) and Aang's Journey (a basic land card and a Shrine card) use it.
+pub fn one_of_each(choice: &Choice, is_a: impl Fn(ObjectId) -> bool, is_b: impl Fn(ObjectId) -> bool) -> Verdict {
+    let fits = |cards: &[ObjectId]| match *cards {
+        [] => true,
+        [only] => is_a(only) || is_b(only),
+        [x, y] => is_a(x) && is_b(y) || is_b(x) && is_a(y),
+        _ => false,
+    };
+    let complete = fits(choice.selected);
+    let addable = Bits::of(choice.candidates.len(), |i| {
+        let card = choice.candidates[i];
+        !choice.selected.contains(&card) && {
+            let with: Vec<ObjectId> = choice.selected.iter().copied().chain([card]).collect();
+            fits(&with)
+        }
+    });
+    Verdict { complete, addable }
 }
 
 fn basic_land_of_type_rule(q: &dyn Query, choice: &Choice, word: u32) -> Verdict {
@@ -150,7 +181,8 @@ pub const LAND: Part = part(&(land as SelectFn), 0, "");
 pub const FOREST: Part = subtype_card(Subtype::Forest);
 
 /// "A [subtype] card" (CR 205.3, 612.2): a card with `subtype`, the type read through the words of the text of the card that asks
-/// and a card as it is where it is. `FOREST` is the Forest card; From Father to Son searches for a Vehicle card.
+/// and a card as it is where it is. `FOREST` is the Forest card; From Father to Son searches for a Vehicle card, Last Light of
+/// Durin's Day for a Dragon card and The Masters of Evil for a Plan card.
 pub const fn subtype_card(subtype: Subtype) -> Part {
     part(&(self::subtype as SelectFn), crate::lands::sub(subtype) as u32, "")
 }
@@ -189,8 +221,8 @@ pub const CONTROLLED_BY_YOU: Part = part(&(controlled_by_chooser as SelectFn), 0
 pub const EQUIPMENT: Part = subtype_card(Subtype::Equipment);
 
 /// "A basic land card or a [subtype] card" (CR 205.4a, 205.3i): a basic land card, or a card with `subtype`, the type read through
-/// the words of the text of the card that asks (CR 612.2) and a card as it is where it is. Spinewoods Armadillo's Desert is
-/// the same shape; `BASIC_LAND_OR_PLANET` is Final Frontier's and Genesis Device's.
+/// the words of the text of the card that asks (CR 612.2) and a card as it is where it is. `BASIC_LAND_OR_PLANET` is Final Frontier's and Genesis Device's,
+/// `BASIC_LAND_OR_DESERT_CARD` Spinewoods Armadillo's and Silver Deputy's.
 pub const fn basic_land_or_subtype(subtype: Subtype) -> Part {
     part(&(basic_land_or_subtype_rule as SelectFn), crate::lands::sub(subtype) as u32, "")
 }
@@ -221,6 +253,21 @@ fn basic_land_of_types_rule<const A: u16, const B2: u16, const C: u16>(q: &dyn Q
 pub const fn basic_land_of_types<const A: u16, const B2: u16, const C: u16>() -> Part {
     part(&(basic_land_of_types_rule::<A, B2, C> as SelectFn), 0, "")
 }
+
+const BASIC_LAND_TYPES: [Subtype; 5] = [Subtype::Plains, Subtype::Island, Subtype::Swamp, Subtype::Mountain, Subtype::Forest];
+
+fn land_with_a_basic_land_type_rule(q: &dyn Query, choice: &Choice, _: u32) -> Verdict {
+    let types = BASIC_LAND_TYPES.map(|t| crate::lands::word(q, choice.source, crate::lands::sub(t)));
+    Verdict::each(choice, |card| {
+        let chars = q.chars(card);
+        chars.is(CardType::Land) && types.into_iter().any(|t| chars.has_subtype(t))
+    })
+}
+
+/// "A land card with a basic land type" (CR 205.3i, 305.6): a land card with at least one of Plains, Island, Swamp, Mountain
+/// or Forest, basic or not (a Stomping Ground is one; a Command Tower or a Wastes is not), each type read through the words of the
+/// text of the card that asks (CR 612.2) and a card as it is where it is. Boseiju, Who Endures and Nervous Gardener search for it.
+pub const LAND_WITH_A_BASIC_LAND_TYPE: Part = part(&(land_with_a_basic_land_type_rule as SelectFn), 0, "");
 
 /// "A basic land card or Planet card": Final Frontier and Genesis Device search for it.
 pub const BASIC_LAND_OR_PLANET: Part = basic_land_or_subtype(Subtype::Planet);
@@ -274,9 +321,31 @@ pub const ARTIFACT_OR_CREATURE: Part = part(&(artifact_or_creature as SelectFn),
 /// The Sackville-Bagginses and Automated Warfare System sacrifice one.
 pub const ANOTHER_CREATURE_OR_ARTIFACT: Part = part(&(another_creature_or_artifact as SelectFn), 0, "");
 
+/// "Another creature or enchantment": a creature or enchantment permanent (an enchantment creature is both) other than the object
+/// whose text asks (`Choice::source`). Boilerbilges Ripper sacrifices one.
+pub const ANOTHER_CREATURE_OR_ENCHANTMENT: Part = part(&(another_creature_or_enchantment as SelectFn), 0, "");
+
 /// "Another creature": a creature permanent other than the object whose text asks (`Choice::source`). Bolg of the North and
 /// Sephiroth, Fabled SOLDIER sacrifice one.
 pub const ANOTHER_CREATURE: Part = part(&(another_creature as SelectFn), 0, "");
+
+/// "Another permanent": any permanent other than the object whose text asks (`Choice::source`), among the permanents the caller
+/// lists; a new object that object became is another (CR 400.7). Korvold, Fae-Cursed King and Oath of Lim-Dûl sacrifice one.
+pub const ANOTHER_PERMANENT: Part = part(&(another_permanent as SelectFn), 0, "");
+
+/// Whether a permanent is "an artifact, enchantment, or token" (CR 111.1, 205.2a): an artifact or enchantment as its layers make it, or a
+/// token of any kind. Bargain's cost, Lich-Knights' Conquest and Malevolent Witchkite ask it.
+pub fn is_artifact_enchantment_or_token(q: &dyn Query, id: ObjectId) -> bool {
+    let chars = q.chars(id);
+    chars.is(CardType::Artifact) || chars.is(CardType::Enchantment) || q.obj(id).token
+}
+
+fn artifact_enchantment_or_token(q: &dyn Query, choice: &Choice, _: u32) -> Verdict {
+    Verdict::each(choice, |id| is_artifact_enchantment_or_token(q, id))
+}
+
+/// "An artifact, enchantment, or token": a permanent that is an artifact, an enchantment, or a token (`is_artifact_enchantment_or_token`).
+pub const ARTIFACT_ENCHANTMENT_OR_TOKEN: Part = part(&(artifact_enchantment_or_token as SelectFn), 0, "");
 
 /// "An instant or sorcery card" (CR 205.2a): a card with either type, as its layers make it. Micromancer searches for it, Inspiration from
 /// Beyond returns it from the graveyard and Most Decrepit Old Bird puts one milled into the hand.
@@ -444,6 +513,37 @@ fn most_apart(sets: &[(Vec<usize>, usize)], names: usize) -> Vec<usize> {
     chosen
 }
 
+/// Whether some one creature type is among `types` of every object (none chosen share every type): "share a creature type".
+fn shares_a_creature_type(selected: &[SubtypeSet]) -> bool {
+    Subtype::CREATURE_TYPES.iter().any(|&t| selected.iter().all(|s| s.has(t)))
+}
+
+/// An object with `candidate` for subtypes may be added to `selected`: it has a creature type all of them have.
+fn may_join(selected: &[SubtypeSet], candidate: SubtypeSet) -> bool {
+    Subtype::CREATURE_TYPES.iter().any(|&t| selected.iter().all(|s| s.has(t)) && candidate.has(t))
+}
+
+fn share_a_creature_type(q: &dyn Query, choice: &Choice, _: u32) -> Verdict {
+    let selected: Vec<SubtypeSet> = choice.selected.iter().map(|&c| q.chars(c).subtypes).collect();
+    let complete = shares_a_creature_type(&selected);
+    let addable = Bits::of(choice.candidates.len(), |i| may_join(&selected, q.chars(choice.candidates[i]).subtypes));
+    Verdict { complete, addable }
+}
+
+/// A largest set that shares a creature type: the candidates of the creature type the most of them have.
+fn largest_sharing_a_creature_type(q: &dyn Query, choice: &Choice, _: u32) -> Vec<ObjectId> {
+    let with = |t: Subtype| choice.candidates.iter().copied().filter(|&c| q.chars(c).subtypes.has(t)).collect::<Vec<_>>();
+    Subtype::CREATURE_TYPES.iter().map(|&t| with(t)).max_by_key(Vec::len).unwrap_or_default()
+}
+
+/// "That share a creature type" (CR 205.3m, 205.2): some one creature type is a type of every object chosen, each read where it
+/// is (a changeling has them all, CR 702.73a). A single object shares a type with itself, any of the objects of a set that
+/// shares one share it too, and with nothing chosen yet every type is shared, so only a creature type of its own is wanted of
+/// an object. Unbury's "two target creature cards that share a creature type" and Secret Tunnel's "two target creatures you
+/// control that share a creature type" print it of targets.
+pub const SHARE_A_CREATURE_TYPE: Part =
+    set_part(&(share_a_creature_type as SelectFn), &(largest_sharing_a_creature_type as LargestFn), 0, "that share a creature type");
+
 fn different_mana_values(q: &dyn Query, choice: &Choice, _: u32) -> Verdict {
     let chosen: Vec<u32> = choice.selected.iter().map(|&c| q.mana_value(c)).collect();
     let complete = chosen.iter().enumerate().all(|(i, v)| !chosen[..i].contains(v));
@@ -546,6 +646,12 @@ pub const fn basic_land_cards(count: Count) -> Selection {
 /// "A basic land card or Planet card", which may be left unfound (CR 701.23b): Final Frontier and Genesis Device.
 pub const BASIC_LAND_OR_PLANET_CARD: Selection = Selection::of(up_to(1), &[BASIC_LAND_OR_PLANET]).called("basic land or Planet");
 
+/// "A basic land card or a Desert card", which may be left unfound (CR 701.23b): Spinewoods Armadillo and Silver Deputy.
+pub const BASIC_LAND_OR_DESERT_CARD: Selection = Selection::of(up_to(1), &[basic_land_or_subtype(Subtype::Desert)]).called("basic land or Desert");
+
+/// "A basic land card or Cave card", which may be left unfound (CR 701.23b): Compass Gnome and Scampering Surveyor.
+pub const BASIC_LAND_OR_CAVE_CARD: Selection = Selection::of(up_to(1), &[basic_land_or_subtype(Subtype::Cave)]).called("basic land or Cave");
+
 /// "A basic Plains card", which may be left unfound (CR 701.23b): Clay-Fired Bricks and Oberth-Class Starship.
 pub const BASIC_PLAINS_CARD: Selection = Selection::of(up_to(1), &[basic_land_of_type(Subtype::Plains)]).called("basic Plains");
 
@@ -562,6 +668,13 @@ pub const FOREST_CARD: Selection = forest_cards(up_to(1));
 
 /// "An Equipment card", which may be left unfound (CR 701.23b): Cloud, Midgar Mercenary and Honored Knight-Captain search for it.
 pub const EQUIPMENT_CARD: Selection = Selection::of(up_to(1), &[EQUIPMENT]).called("Equipment");
+
+/// "A Food card" (CR 205.3g), a token or not, which may be left unfound (CR 701.23b) or unchosen: Bristlebud Farmer and Provisions Merchant
+/// sacrifice one and Courier of Comestibles searches for one.
+pub const FOOD_CARD: Selection = Selection::of(up_to(1), &[subtype_card(Subtype::Food)]).called("Food");
+
+/// "A land card with a basic land type", which may be left unfound (CR 701.23b): Boseiju, Who Endures and Nervous Gardener search for it.
+pub const LAND_WITH_A_BASIC_LAND_TYPE_CARD: Selection = Selection::of(up_to(1), &[LAND_WITH_A_BASIC_LAND_TYPE]).called("land with a basic land type");
 
 /// `count` land cards: Crop Rotation's and Expedition Map's one (`LAND_CARD`), and Hexhaven Invigorator's "up to that many
 /// land cards".
@@ -587,6 +700,12 @@ pub const fn another_creature_or_artifact_permanents(count: Count) -> Selection 
     Selection::of(count, &[ANOTHER_CREATURE_OR_ARTIFACT]).called("other creature or artifact")
 }
 
+/// `count` of "another creature or enchantment" (CR 701.21a), chosen as an effect resolves: Boilerbilges Ripper's "you may
+/// sacrifice" is `up_to(1)`.
+pub const fn another_creature_or_enchantment_permanents(count: Count) -> Selection {
+    Selection::of(count, &[ANOTHER_CREATURE_OR_ENCHANTMENT]).called("other creature or enchantment")
+}
+
 /// `count` of "an artifact or creature" (CR 701.21a), chosen as an effect resolves: In the Pale Moonlight's chapter III and
 /// Buzzard-Wasp Colony's "you may sacrifice" is `up_to(1)`.
 pub const fn artifact_or_creature_permanents(count: Count) -> Selection {
@@ -597,6 +716,13 @@ pub const fn artifact_or_creature_permanents(count: Count) -> Selection {
 /// "you may sacrifice" is `up_to(1)`.
 pub const fn another_creature_permanents(count: Count) -> Selection {
     Selection::of(count, &[ANOTHER_CREATURE]).called("other creature")
+}
+
+/// `count` of "another permanent" (CR 701.21a), chosen as an effect resolves: Korvold, Fae-Cursed King's "sacrifice another
+/// permanent" is `as_many_as_can(1)`, Oath of Lim-Dûl's "sacrifice a permanent other than this enchantment" for each life lost
+/// `as_many_as_can` that many.
+pub const fn another_permanents(count: Count) -> Selection {
+    Selection::of(count, &[ANOTHER_PERMANENT]).called("other permanent")
 }
 
 /// `count` of "a creature you control" (CR 608.2d), chosen as an effect resolves from the creatures their controller has: the
@@ -630,5 +756,25 @@ mod name_set_tests {
             vec![],
         ];
         assert_eq!(largest_name_set(&names), vec![1, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod share_a_creature_type_tests {
+    use super::{may_join, shares_a_creature_type};
+    use cantrip_api::{Subtype, SubtypeSet};
+
+    /// With a Goblin and an Elf chosen no type is shared, so no object may join them; with only the Goblin chosen a Goblin
+    /// may join and an Elf may not; with nothing chosen any creature may.
+    #[test]
+    fn an_object_may_join_only_if_it_has_a_type_every_chosen_object_has() {
+        let goblin = SubtypeSet::of(&[Subtype::Goblin]);
+        let elf = SubtypeSet::of(&[Subtype::Elf]);
+        let goblin_elf = SubtypeSet::of(&[Subtype::Goblin, Subtype::Elf]);
+        assert!(may_join(&[], elf));
+        assert!(may_join(&[goblin], goblin) && may_join(&[goblin], goblin_elf));
+        assert!(!may_join(&[goblin], elf), "an Elf shares nothing with a Goblin");
+        assert!(!may_join(&[goblin, elf], goblin_elf), "no type is on both chosen objects");
+        assert!(shares_a_creature_type(&[goblin, goblin_elf]) && !shares_a_creature_type(&[goblin, elf]));
     }
 }

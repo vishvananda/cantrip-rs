@@ -165,7 +165,8 @@ impl Answering {
         let options: &[ActionOption] = match &request.kind {
             RequestKind::Priority { options }
             | RequestKind::PayCosts { options, .. }
-            | RequestKind::UnlessPays { options, .. } => options,
+            | RequestKind::UnlessPays { options, .. }
+            | RequestKind::ActivateManaAbility { options, .. } => options,
             _ => &[],
         };
         let offered = |kind: ActionKind| {
@@ -185,16 +186,29 @@ impl Answering {
             (RequestKind::ChooseCostPayment { choices, .. }, F::CostPayment(index)) if *index < choices.len() => Answer::CostPayment(*index),
             (RequestKind::OrderReplacementOccurrences { occurrences }, F::CostPayment(index)) if *index < occurrences.len() => Answer::CostPayment(*index),
             (RequestKind::Priority { .. }, F::Pass) => Answer::Pass,
+            // A mana ability a resolving effect has the player activate (CR 117.2e) is observed as a priority offering only
+            // those abilities; it can't be passed, so passing it is the first offered, as the rules' default answers it.
+            (RequestKind::ActivateManaAbility { options, .. }, F::Pass) => {
+                let o = options.first().ok_or("no mana ability to activate")?;
+                let mut a = Action::of(o);
+                a.mana = None;
+                a.color = o.color_choices.iter().next();
+                if !o.targets_optional {
+                    a.targets = o.target_candidates.iter().take(o.targets_required as usize).copied().collect();
+                }
+                Answer::Act(a)
+            }
             (
                 RequestKind::Priority { options }
                 | RequestKind::PayCosts { options, .. }
-                | RequestKind::UnlessPays { options, .. },
+                | RequestKind::UnlessPays { options, .. }
+                | RequestKind::ActivateManaAbility { options, .. },
                 F::Act {
                     option,
                     targets,
                     color,
                 },
-            ) if matches!(&request.kind, RequestKind::Priority { .. })
+            ) if matches!(&request.kind, RequestKind::Priority { .. } | RequestKind::ActivateManaAbility { .. })
                 || cantrip_obs::factor::snow_payment(&self.ask.kind) => {
                 let o = &options[*self
                     .perms
@@ -244,7 +258,7 @@ impl Answering {
                 None if self.ask.may_cancel || offered(ActionKind::CancelCasting).is_some() => {
                     cancel()
                 }
-                None => return Err("nothing pays the cost".into()),
+                None => pay::step(game, request).ok_or("nothing pays the cost")?,
             },
             (RequestKind::UnlessPays { .. }, F::Unless { pay: false, .. }) => {
                 offered(ActionKind::DeclineCost).ok_or("the cost cannot be declined")?
@@ -253,6 +267,7 @@ impl Answering {
                 match pay::pay(game, request, *x) {
                     Some(a) => a,
                     None => offered(ActionKind::DeclineCost)
+                        .or_else(|| pay::step(game, request))
                         .ok_or("nothing pays the cost, and it cannot be declined")?,
                 }
             }
@@ -394,12 +409,13 @@ impl Answering {
             (
                 RequestKind::Priority { options }
                 | RequestKind::PayCosts { options, .. }
-                | RequestKind::UnlessPays { options, .. },
+                | RequestKind::UnlessPays { options, .. }
+                | RequestKind::ActivateManaAbility { options, .. },
                 Answer::Act(a),
                 AskKind::Priority { options: canonical }
                 | AskKind::PayCosts { options: canonical, .. }
                 | AskKind::UnlessPays { options: canonical, .. },
-            ) if matches!(&request.kind, RequestKind::Priority { .. })
+            ) if matches!(&request.kind, RequestKind::Priority { .. } | RequestKind::ActivateManaAbility { .. })
                 || cantrip_obs::factor::snow_payment(&self.ask.kind) => {
                 let engine = options.iter().position(|o| {
                     o.kind == a.kind
@@ -559,6 +575,26 @@ impl Answering {
 }
 
 /// The factored answer a name answer is, given the card names: `Answer::Name` carries a card id.
+/// The most steps the AI takes over one decision. A request whose factoring would take more - a total the factoring counts
+/// out a unit at a time, that play has made enormous - is refused before any of it is walked, with an error that starts
+/// with `RUNAWAY`, rather than answered a unit at a time for as long as that takes. The largest a decision takes in play
+/// is a few hundred steps.
+pub const MAX_STEPS: usize = 4096;
+
+/// What a refused decision's error starts with (`refuse_runaway`).
+pub const RUNAWAY: &str = "runaway decision";
+
+/// `Err` for an ask whose factoring is bounded past `MAX_STEPS` (`factor::bound`).
+pub fn refuse_runaway(ask: &Ask) -> Result<(), crate::EvalError> {
+    let steps = factor::bound(ask);
+    if steps > MAX_STEPS {
+        let kind = format!("{:?}", ask.kind);
+        let kind = kind.split([' ', '{', '(']).next().unwrap_or("");
+        return Err(crate::EvalError(format!("{RUNAWAY}: {kind} would take up to {steps} steps (most {MAX_STEPS})")));
+    }
+    Ok(())
+}
+
 pub fn factored_name(game: &Game, answer: &Answer) -> Option<FactoredAnswer> {
     match answer {
         Answer::Name(n) => Some(FactoredAnswer::Name(
@@ -569,12 +605,13 @@ pub fn factored_name(game: &Game, answer: &Answer) -> Option<FactoredAnswer> {
 }
 
 /// The X an announcement (or an "unless pays" cost's X) comes to: `now`, moved a step by each of the leading `answers`
-/// that raises or lowers it.
+/// that raises or lowers it, or the X the first announcement among them names: an announcement ends it, and one after
+/// it is the casting remade (`record::ends_run`).
 pub fn final_x(now: u32, answers: &[Answer]) -> u32 {
     let mut x = now;
     for a in answers {
         match a {
-            Answer::Announce(n) => x = *n,
+            Answer::Announce(n) => return *n,
             Answer::Act(a) if a.kind == ActionKind::IncreaseX => x += 1,
             Answer::Act(a) if a.kind == ActionKind::DecreaseX => x = x.saturating_sub(1),
             _ => break,

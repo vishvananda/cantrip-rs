@@ -103,6 +103,54 @@ sweeping seeds (CLAUDE.md).
   already happened shows in the trace as "the game ended before line N".
 - **Targets gate matching.** A cast waits until every named target is a legal candidate. A spell with no legal
   target is not offered at all, so a line like `Counterspell.Cast(Bot2)` never matches and fails after 4 turns.
+- **A refusal can pass for the wrong reason** (each of these cost card agents and reviewers a round):
+  - *Too few targets.* For a slot that takes two or more targets, `! BotN.Target(X)` naming one object passes even
+    when X is a legal candidate: it is read as "too few". A list mixing a legal name with an illegal one fails on the
+    legal one. To show near-misses are not candidates, name only near-misses in one refusal, as many as the slot takes.
+  - *A modal spell's target is not part of its cast.* `! ...Cast(Bot2; Mana: short)` on a modal spell matches nothing
+    and so refuses nothing; write `! ...Cast(Mana: short)`.
+  - *A variable number of targets is not part of its cast either.* On an "up to N target" spell,
+    `! ...Cast(<target>)` passes even when that target is legal (Fight On! once refused nothing so); cast it, then
+    write `! BotN.Target(...)` naming only near-misses, before the real `BotN.Target(...)`.
+  - *A pool check that stops at the payment prompt.* `? BotN.Mana = ...` right after a cast the engine cannot pay
+    automatically reads the untouched pool while it asks which mana to spend, so a wrong cost still "fails" there and
+    a right one would too. Pin a cost with a refusal on a pool that cannot pay it (the wrong colours, or one mana
+    short: `Mana: short`) beside a cast that pays it exactly, with the pool checked after.
+  - *A `Mana: short` refusal with a source still untapped.* A cast is offered whenever its cost could be paid during
+    payment, by mana in the pool or by any untapped source the player controls. A refusal for want of mana is real
+    only when every other source is tapped or still in hand: an untapped land or Mox the script forgot makes the
+    engine offer the cast and the refusal fail for a reason that has nothing to do with the cost.
+  - *A check that runs before the thing resolved.* After a spell or ability that must have resolved, both players
+    pass (`Bot1.Pass`, `Bot2.Pass`) before a `?` line or a refusal about its result.
+  - *A trigger that is not on the stack yet.* A spell or ability that resolves, or damage that is dealt, only makes a
+    trigger wait; it goes on the stack the next time a player would get priority, and a `? Stack.Count` or a
+    refusal (`! Bot1.Accept`) written straight after reads the moment before that (the trigger-order question, or
+    the next copy's target question). It needs its own `Bot1.Pass`/`Bot2.Pass` pair first.
+  - *An attack refused on a turn with no attackers.* The engine does not ask for attackers when the player has no
+    creature that can attack, so `! Bot2.Attack(X > Bot1)` on the turn X entered waits for the next turn it does
+    ask - where X can attack. Show summoning sickness by its keywords or by a later, positive attack.
+  - *A pool that pays the wrong cost too.* Two Moxen of different colours pay `{1}{R}` and `{1}{B}` alike: a cost's
+    colour is pinned by a pool of one colour, and by a second scenario or refusal for the other symbol. A source
+    that would pay the symbol under test is taken out of the way by tapping it earlier - in the first main phase, or
+    in the upkeep - so its mana is gone from the pool by the step the cost is paid in.
+  - *An untapped source whose yield is not stated makes every cost look payable.* A mana ability that adds an amount
+    or a colour worked out as it resolves (Cabal Coffers, Everflowing Chalice, Rofellos, a filter land) is counted
+    by the offer check as able to pay anything (KI-108), so a `! ...Cast(Mana: short)` refusal with one untapped on
+    the battlefield is not refused. Tap it first, or keep it out of the scenario.
+  - *A lone legal target is taken without a question.* A `Target(...)` line for a spell or trigger with one legal
+    target never matches (the run times out turns later), and a refusal `! BotN.Target(X)` has nothing to be checked
+    against. Put a second legal target on the battlefield whenever the choice, or a refusal, is what the line shows.
+  - *An action placed to show timing.* A line under `[T2 Bot2.Upkeep]` that the engine does not offer there does not
+    fail: it waits for the next moment it is offered - the player's own main phase - and passes. To show an ability
+    works at instant speed, follow the action with `? Turn = 2` and `? Step = Upkeep`.
+  - *An "unless" cost* is answered with `BotN.PayCost` or `BotN.Decline` (`scenarios/README.md`).
+  - Whatever a refusal is there for, break the card that way once and see that line go red.
+- **How the dump writes things.** A pool is `{C}{W}{U}{B}{R}{G}` symbols in that order (`{W}{R}`, never `R W` or
+  `{R}{W}`); an empty zone is `Exile =` (not `(absent)`, which is for a key that is not there); colour and subtype
+  lists are sorted alphabetically and joined with `; ` (`Black; Blue; Red`, `Human; Soldier`); several objects with
+  one name in a zone list are written by repeating the name (`Treasure Token; Treasure Token`), and `#n` picks one of
+  them only in a key or an action. Cards in exile and in hands have few keys (`.Colors`; no `.ManaValue`, `.Owner`,
+  `.Types`): `--dump` shows what there is.
 - **Paying.**
   - Tap before casting, or follow the cast with `Activate` lines, which answer the payment prompt - for Bot2's casts
     as much as Bot1's.
@@ -171,10 +219,13 @@ sweeping seeds (CLAUDE.md).
   last comes first, so a spell that resolved and went to the graveyard is listed before what it destroyed, and two
   cards destroyed together keep the order they arrived in, newest first. `Hand`, `Battlefield` and the other lists are
   sorted by name. When the order is not what the test is about, assert `.Count` and the per-card keys instead.
-- **Asserting a key is missing.** `Bot2.Battlefield.Bat.Keywords = (absent)`; it fails unless the dump has some
-  other key on that object, so a typo cannot pass, and on a key the dump never writes (`Bat.Counters`, a misspelt
-  property). A counter kind at zero is absent from the dump: say which, `Bat.Counters.MinusOneMinusOne = (absent)`.
-  `Bot1.Battlefield.Bat = (absent)` says no object of that name is there.
+- **Asserting a key is missing.** `Bot2.Battlefield.Bat.Keywords = (absent)`. It holds only for a key the dump could
+  write: the object is there, and the last part is a property the dump writes of an object in that zone or a counter
+  kind it names. A counter kind at zero is absent from the dump: say which, `Bat.Counters.MinusOneMinusOne = (absent)`.
+  It fails on a departed or misspelt object, a misspelt property or counter kind (`Counters.PlusOne` - the kind is
+  `PlusOnePlusOne`), and a parent (`Bat.Counters`): those would be absent whatever the game did. `Bot1.Battlefield.Bat =
+  (absent)` says no object of that name is there, and fails unless some card or token is named exactly that.
+  `scenarios/README.md` has the whole rule.
 
 ## When the engine is wrong
 

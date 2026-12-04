@@ -40,7 +40,7 @@ Three layers, kept apart by the compiler (`cantrip-api` is all a card can see):
 | Layer | Crate | What goes there |
 | --- | --- | --- |
 | Core | `cantrip-state`, `cantrip-rules`, exposed by `cantrip-api` (`Game`, `Query`) | Every procedure the Comprehensive Rules define: destroy, sacrifice, exile, return to hand, put into a library, mill, discard, damage and its prevention, counters, control, targeting legality, protection/hexproof/ward, the stack, priority, layers, replacement and prevention ordering, triggers, state-based actions, combat, mana, costs, zones and new-object identity (CR 400.7), last-known information, simultaneity (CR 101.4, 603.10). Keywords that change a core procedure (trample, first strike, split second). |
-| Shared mechanics | `cantrip-mechanics` | **Every keyword action (CR 701) and keyword ability (CR 702), from the first card that has it**: one module named for the keyword, parameterised (`earthbend`, `evoke`, `storm`, `amass`, `flashback`, ...). Any other recipe two or more printed cards use exactly as written: target filters, trigger matchers, tutors, land templates, tokens, one-line effects, delayed end-step effects. |
+| Shared mechanics | `cantrip-mechanics` | **Every keyword action (CR 701) and keyword ability (CR 702), from the first card that has it**: one module named for the keyword, parameterised (`earthbend`, `evoke`, `storm`, `amass`, `flashback`, ...). Any other recipe two or more printed cards use exactly as written **and that has a reason to be decided in one place** (below, "Share what is the same"): target filters, trigger matchers, tutors, land templates, tokens, delayed end-step effects. Not a couple of lines combining pieces already shared. |
 | Card | `crates/cantrip-cards/src/cards/<card>.rs` | Only this card's own conditions, values, branching and sequencing, over `Game`, `Query` and the shared mechanics. |
 
 **A card file must never:**
@@ -61,6 +61,11 @@ Three layers, kept apart by the compiler (`cantrip-api` is all a card can see):
   "each opponent" is `opponents(p)`; both leave out players who have left (CR 800.4a), targeting refuses them, and a
   resolving ability's controller is always in the game. `seats()` is every seat, for walking zones by owner, never
   "each player". Only a player named another way (Fecundity's "that creature's controller") is asked `in_game(p)`;
+- skip a "you may" question because a hidden zone holds nothing to choose ("you may reveal a Swamp card from your
+  hand", "you may discard an artifact card"): the other seats see that a seat is being asked - a state goes to every
+  seat, the asked seat's clock runs - so asking only when the hand holds such a card tells them it does (CR 400.2).
+  The question is always asked; an accept with nothing to show does what declining does. A question about a public
+  zone (the battlefield, a graveyard) may be skipped when it has no answer;
 - name a color word, basic land type or creature type its rules text uses without reading it through the words of the
   object whose text it is (`g.words(item.object).subtype(Subtype::Goblin)`, `view.words(source).color(Color::Red)`),
   so a text-changing effect (CR 612) changes what the card does (`docs/adding-cards.md`, "Words of its rules text").
@@ -90,13 +95,18 @@ every card the rule describes, and is guarded on the game state - never on "does
 because the table holds every card. A core change is benchmarked (`cargo run --release -p cantrip-bench -- --games
 128`, the "engine answering" line before and after, reported with it); a mechanics change is not. A non-keyword
 mechanic names in its doc comment at least two printed cards that use it exactly as written; with only one it stays in
-that card. A keyword module cites its CR rule and names its cards. Never widen a central switch to encode a card.
+that card, and with two it still needs the engineering reason below. A keyword module cites its CR rule and names its cards. Never widen a central switch to encode a card.
 
 **Share what is the same, and only that.** If an existing function does what the card needs, use it. If another card
 already does the same thing in its own code - the prior art shows it, you come across it, or `python
 tools/maintenance/card-dupes.py "Card Name"` lists it (every function of the card's file whose body another card file
-repeats, kinds and numbers masked; run it once the card is written) - move it into one shared function and change every
-card that has a copy to call it, in this change: it is part of the card, never a note left for later. Never stretch a shared function over something that only looks alike: a flag or parameter only one
+repeats, kinds and numbers masked; run it once the card is written) - ask whether it has an engineering reason to be
+shared (CLAUDE.md, "A second card is necessary, never sufficient"): a rules subtlety a card would get wrong alone, how
+a fact is represented, a procedure with real logic - something a fix or a rule change must reach once. If it has, move
+it into one shared function and change every card that has a copy to call it, in this change: it is part of the card,
+never a note left for later. If it is a couple of lines that only combine pieces already shared (a shared filter and
+"you control", a shared helper after the card's own step), write them in the card and leave the other card alone: that
+repetition is not a finding, and no issue is opened for it. Never stretch a shared function over something that only looks alike: a flag or parameter only one
 caller uses, or a branch on which card is calling, means it was not the same thing.
 
 **A card never tells the engine what the rules already decide.** Where the rules fix a property of an ability or an
@@ -124,6 +134,73 @@ Every card worked on is a GitHub issue, claimed before any work on it (`claims.m
   and plainly does what the text reads, and its JSON's text is the card's. If so, close the issue as already
   implemented with a comment and take the next card. A doubt about its rules is reported to the coordinator to be
   checked and fixed, not filed away; only code that is missing or plainly wrong sends it through the loop below.
+
+## The checklist: what has been checked, kept outside anyone's head
+
+`python tools/maintenance/card-check.py` keeps one ledger per card (`.git/cantrip-card-checks/`, local and shared by
+every worktree), so nothing is checked twice - not by the author after a break, and not by the reviewer after the
+author. Every check and every break in the loop below goes through it:
+
+- `card-check.py run "Card Name" scenarios lint citations dupes coverage mutate` (or `all`) runs each tool and records
+  its result; one that is already CLEAN is skipped. Run it in two calls - `scenarios lint citations dupes`, then
+  `coverage mutate` - so neither passes the three minutes after which a command is moved to the background. The
+  scenarios are run this way too (`run "Card Name" scenarios`), not by a bare `cargo run`, so the run is recorded and
+  can be waited for.
+- `card-check.py wait "Card Name" <the checks asked for>` is how a run that was moved to the background is waited
+  for: it returns the moment those checks have results, or after two minutes (exit 3 - call it again). The harness
+  moves every command at three minutes and nothing changes that; never end your turn to wait (it gives the worktree
+  up), and never improvise a polling loop. Any other long command (a crate's unit tests, a type-check) is run with
+  its output in a file under `.agent-scratch\` and waited for the same way with
+  `python tools/maintenance/wait-for.py <that file> --max 120`.
+- `card-check.py break "Card Name" --in <file> --old "<text>" --new "<text>" --what "<the decision broken>"` makes one
+  wrong card (a break of meaning, in the card's file or its content JSON), runs its scenarios, records which went red
+  - or that it SURVIVED - and restores the file. Never edit a file by hand to break it: a hand-made break is recorded
+  nowhere and the next agent makes it again.
+- `card-check.py breaks "Card Name" <file.json>` makes several breaks in one call - the usual way, since a card owes
+  six to fifteen and each call is a turn. The file (written with the Write tool, in your worktree's `.agent-scratch\` folder) is a list
+  of `{"in": "<file from the repository's top>", "old": "<text>", "new": "<text>", "what": "<the decision broken>"}`;
+  quotes need no care there. It makes them all, however long that takes; when the harness moves the call to the
+  background at three minutes (it will, on a busy machine), follow it with `card-check.py wait "Card Name" breaks`,
+  again and again until it returns the status - never by ending your turn. Running the same command again passes
+  over those already made. One that SURVIVED is the work: fix the scenario, then run it again. Breaks of the content
+  JSON go last in the file: each rebuilds the generated card data and takes minutes.
+- `card-check.py rebreak "Card Name"` makes every DIRTY break again as recorded (followed with `wait "Card Name" breaks`
+  when the call is moved to the background), after an edit to the
+  card or a scenario - never retype them. One whose text is no longer in the file is dropped and named: make it afresh
+  if the code still decides that.
+- **Searching the scenarios** is `git grep -l -i -F "<text>" -- scenarios` in a shell: the folder holds 29,000 files,
+  and the Grep and Glob tools time out on it.
+- **Shell traps.** Any `--old`/`--new` text with a double quote in it (a JSON key or cost, `cost("{1}")`) goes through
+  `--old-file`/`--new-file`, the files written with the Write tool: PowerShell strips the quotes from a command line.
+  Never pipe a run through `Select-Object` or `Out-String` (its output is held back until the end), and never write a
+  scenario with `Set-Content` (it adds a byte-order mark the parser refuses) or with `[IO.File]` and a relative path
+  (.NET resolves it against the process's folder, the main checkout, not the folder you `cd`'d into - three stray
+  files reached `main`'s `scenarios/` that way): files are changed with the Edit and Write tools. Scratch files you write with
+  the Write tool (a break list, a commit message, a probe scenario) go in `.agent-scratch\` at the top of your
+  worktree: git ignores it, the slot's release empties it, and - unlike the system temp folder or anything under
+  `target\`, which is a link to another drive - it is inside the working directory, so the write asks the user
+  nothing. Never anywhere else, and never in the main checkout. Command output is redirected there too.
+- `card-check.py note "Card Name" "<text>"` records something settled by reading (a mutant that survived because it
+  means the same, and why). A note shows DIRTY once the files it was written on change: read it again, then
+  `note "Card Name" --replace "<what still holds>"` drops the DIRTY ones and records that (with no text, it only
+  drops them). `card-check.py drop "Card Name" --break "<words>" --why "<reason>"` (or `--note "<words>"`) takes out
+  one entry nothing else can: a break of code the card no longer calls, or a note that is wrong though its files have
+  not changed; `status` keeps the reason. The ledger file itself is never edited.
+- `break --in` takes any file of the tree, a shared mechanics file included: a decision the card leaves to a shared
+  function ("you control" inside a shared search) is broken there, and the card's scenarios must catch it.
+- `card-check.py status "Card Name"` shows every entry as CLEAN, DIRTY or MISSING. Each is tied by hash to the files
+  it was made on: edit the card's file or JSON and everything goes DIRTY; edit a scenario and the checks that read scenarios do
+  (lint and dupes stay clean). A break that was caught stays CLEAN while the card's files and a scenario that caught
+  it are unchanged - adding a scenario, or editing another one, replays no break; one that SURVIVED goes DIRTY with
+  any scenario change, since the new one may catch it. DIRTY entries are run again; CLEAN ones are left alone.
+
+A card whose file is declarations alone (a shared trigger and a shared effect, a land of a cycle) has no line for
+coverage to measure and nothing `card-mutate` can change: both record "not run", and every break is yours to write -
+the numbers too (draw 1 as 2, a cost one more and one less), the ones `card-mutate` would have made. Put them in the
+breaks file from the start. A decision the card leaves to a shared function is broken in that function's file.
+
+A card is ready for review when `status` shows every check CLEAN and a caught break for each test point and each thing
+its own code decides. The report gives that `status` output in place of a retelling of it.
 
 ## The loop for one card
 
@@ -166,7 +243,11 @@ Every card worked on is a GitHub issue, claimed before any work on it (`claims.m
    Where a resolution makes more than one change with no event (effects beginning, copy effects, control), say between
    each two whether they are one instruction (`instruction(g, |g| ..)`: "gets +2/+2 and gains trample", "each creature
    you control ...") or an instruction ends there (`g.end_sentence()`, at a sentence's end or a "then"; CR 608.2c,
-   603.8): `CANTRIP_VERIFY` refuses a resolution that says neither. If
+   603.8): `CANTRIP_VERIFY` refuses a resolution that says neither. Several permanents changing hands by one action are
+   `g.gain_control_of_all(..)`, which changes them at once (CR 603.2c, 603.10d), never a loop of `gain_control`. The boundary is the rules' too: the effects one
+   instruction begins from one source are one continuous effect, at one timestamp, that an effect depending on it
+   waits for whole (CR 613.6, 613.8b) - so one sentence is one instruction ("loses all abilities and becomes a green
+   Elk creature"), and two sentences are never one. If
    the engine cannot express the text as the rules have it, and the code would need a stand-in that only behaves
    alike (a value faked to get an effect), stop: that is a core gap -
    keep the claim, log `blocked --rule <CR>` and report the gap, as the non-negotiables say.
@@ -184,6 +265,25 @@ Every card worked on is a GitHub issue, claimed before any work on it (`claims.m
    lists the ones that SURVIVED; the breaks of meaning it cannot make (another filter, the other player's objects, an
    earlier turn) are still yours. A break no scenario catches is a missing expectation, or a change that means the
    same (say which). The report lists each test point with the scenario line that catches it, and what you broke.
+   A card that adds or grants a static ability also runs the layer contract check:
+   `cargo test --profile checked -p cantrip-script --test layer_pass_cases`.
+
+   **The breaks of meaning are made by hand and run, every one.** card-mutate's list is not the work: a card that is
+   only data (a static `CardDef`, a cost, a filter, an equip) gives it nothing to mutate and still owes every break
+   below. For each restriction the Oracle text names, make the wrong card and run its scenarios:
+   - a cost's **colour or kind**: `{B}` as `{1}` or `{W}`, an extra `{1}` on a way, the ways' costs swapped;
+   - a **filter widened** to the next broader one (`CREATURE_OR_PLANESWALKER` as `PERMANENT`, creature cards as any
+     card) and narrowed (the planeswalker half dropped, nonland cards only);
+   - **whose and which objects**: the other player's, every player's, all your creatures instead of the equipped or
+     targeted one;
+   - a **duration**: "until end of turn" or "this turn" made to last forever, "your next end step" as "the next end
+     step" (cast on an opponent's turn to tell them apart);
+   - **the event**: damage as loss of life, discarding as moving to the graveyard, things done together as one at a
+     time (a token that sees the other enter tells them apart), a value read as the ability resolves as one read
+     when it triggers.
+   An expectation that passes for the wrong reason catches nothing: a refusal for want of mana or for too few
+   targets, a count the opening hand already meets, a check on a different object than the one the effect touched.
+   A break you reasoned about but did not run is not reported as caught; the report says which line went red.
 6. **Citations:** `python tools/maintenance/cr.py check --show <the card's file> <its scenarios>` prints every `CR`
    citation beside the rule it names. Read each pair: a rule that does not say what the comment claims is fixed or
    the citation dropped - a number copied from another card's comment is the usual way a wrong one gets in.
@@ -200,10 +300,13 @@ Every card worked on is a GitHub issue, claimed before any work on it (`claims.m
    state the client never had makes the client change in the same work and proves it in the browser: `client.md`.
 9. **Verify.** (Working for a coordinator, the core - `cantrip-state`, `cantrip-rules`, `cantrip-api` - is closed to
    you: a card that needs a change there is a gap, `blocked --rule <CR>` and a report, never a change you make.)
-   Working for a coordinator: run the scenarios of your card and of every card whose file or shared
-   mechanic you changed (`corpus -- --card "Name"` each) and the unit tests of a crate you changed - nothing wider -
-   and the build shows no warning from your files;
-   the coordinator's full run at landing is the gate. Working alone: `cargo run --profile cards -p cantrip-script
+   Working for a coordinator, **a card is tested in its own silo**: run your card's scenarios (`corpus -- --card
+   "Name"`: for a new card those are the ones you wrote) and nothing else - no other card's scenarios, no crate's
+   tests, no wider run - and the build shows no warning from your files. Only a change outside the card's own files
+   widens it, and only to what that change can reach: a shared mechanic you changed, the scenarios of the cards that
+   call it (`--card` each) and that crate's unit tests; a harness change, the harness's own tests. Say in the report
+   exactly what you ran. The coordinator lands on the same set (`coordinator.md` step 5); the whole suite is the
+   per-chunk and nightly run, never a step in writing a card. Working alone: `cargo run --profile cards -p cantrip-script
    --bin corpus` shows `0 fail`, `tools\test.cmd /engine` is green, `tools\test.cmd` if the core, host, protocol or
    client changed, and the benchmark if the core did.
 10. **Review, then commit.** `review.md` - by someone who did not write it. Then `Card: <Name>` - the content JSON, the
@@ -214,9 +317,9 @@ Every card worked on is a GitHub issue, claimed before any work on it (`claims.m
    review in its description, saying `Closes #N`.
 
    **Before every call for review** - the first one, and again after each round of fixes - run your card's scenarios
-   on the commit as it stands (`cargo run --profile cards -p cantrip-script --bin corpus -- --card "Card Name"`, plus
-   `--card` for each card whose file or shared mechanic you changed) and see them all pass. Run only those, never the
-   whole corpus. Put the result line (`N pass, 0 fail`) in your report; a report without it is not ready for review.
+   on the commit as it stands (`cargo run --profile cards -p cantrip-script --bin corpus -- --card "Card Name"`; and,
+   only if you changed something shared, `--card` for each card that calls it) and see them all pass. Run only those,
+   never another card's and never the whole corpus. Put the result line (`N pass, 0 fail`) in your report; a report without it is not ready for review.
 
 ## Scenarios: what a card owes
 

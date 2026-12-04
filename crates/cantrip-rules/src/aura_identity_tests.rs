@@ -229,8 +229,8 @@ fn metadata_survives_copy_undo_redo_and_goto() {
 fn aura_metadata_fits_the_combined_event_budget() {
     // An Aura's host as it left and who put a card onto the battlefield fit in main's budget; which instance an ability
     // activated was is a record of its own (`Event::ActivatedAs`), and payments are numbered in 32 bits.
-    assert_eq!(std::mem::size_of::<Event>(), 28);
-    assert_eq!(std::mem::size_of::<Record>(), 52);
+    assert_eq!(std::mem::size_of::<Event>(), 36);
+    assert_eq!(std::mem::size_of::<Record>(), 60);
     println!(
         "Aura metadata layout: Event={} Record={} StackItem={} PendingTrigger={}",
         std::mem::size_of::<Event>(),
@@ -385,6 +385,8 @@ fn source_enchantment_uses_layered_aura_subtypes_at_departure() {
     let (mut g, h, a) = position();
     let equipment = g.cards.id_of(&EQUIPMENT);
     g.state.update_obj(a, |o| o.copy = Some(Copiable::of(equipment)));
+    // An Aura is an enchantment type: an artifact gains it only as an enchantment too (CR 205.3d).
+    Rules::add_effect(&mut cx(&mut g), a, a, EffectKind::AddTypes(TypeSet::of(&[CardType::Enchantment])), Duration::Indefinite);
     Rules::add_effect(&mut cx(&mut g), a, a, EffectKind::AddSubtype(Subtype::Aura), Duration::Indefinite);
     assert!(cx(&mut g).battlefield_source_is_enchanted(h));
     moved(&mut g, &[h], Zone::graveyard(YOU), ZoneReason::Other);

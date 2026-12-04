@@ -8,6 +8,7 @@
 //! | `Priority`             | `PriorityPromptMessage`                                                            |
 //! | `PayCosts`             | `PayCostsPromptMessage` (announcing X/kicks sets `AnnouncesXOrKicks`)              |
 //! | `UnlessPays`           | `UnlessPaysPromptMessage`                                                          |
+//! | `ActivateManaAbility`  | `ActivateManaAbilityPromptMessage`                                                 |
 //! | `ChooseCards`          | `ChooseCardsPromptMessage`                                                         |
 //! | `ChooseCards`          | `ChooseTargetPromptMessage` for an unrestricted `SeparatePiles` or `SeparateFaceDown` choice (`pile_selection`): untargeted, any number |
 //! | `TapForPower`          | `ChooseCardsPromptMessage` (purpose `TapToPay`, `Powers`, `MinimumPower`; harmonize's: `TapToReduce`, up to one, `PowersUpTo`) |
@@ -170,6 +171,11 @@ fn option_message(game: &Game, handles: &mut HandleSpace, o: &ActionOption) -> A
     if o.kind == ActionKind::AssignMana && (o.snow || o.pay_snow) && let Some(mana) = o.mana {
         m.description = format!("Pay {} with snow {{{}}}", if o.pay_snow { "{S}" } else { "an ordinary symbol" }, mana.symbol());
     }
+    // Mana spent as though it were another type (CR 609.4b): the unit is still its own.
+    if o.kind == ActionKind::AssignMana && let (Some(mana), Some(spent_as)) = (o.mana, o.spend_as) {
+        let word = match spent_as { Mana::W => "white", Mana::U => "blue", Mana::B => "black", Mana::R => "red", Mana::G => "green", Mana::C => "colorless" };
+        m.description = format!("Spend {{{}}} as though it were {word} mana", mana.symbol());
+    }
     if m.kind == ActionKindView::UnlockDoor {
         m.description = format!("Unlock {} {}", m.spell_name, m.cost_text);
     }
@@ -205,6 +211,10 @@ fn option_message(game: &Game, handles: &mut HandleSpace, o: &ActionOption) -> A
         {
             m.description = players_own_text(game, asked, ability, about);
             m.cost_text = cost_text_of(&d.cost, name);
+            // The plot action a rule gives for the top card of the library costs that card's mana cost, changes included.
+            if let Some(cost) = own_special_action_cost(game, asked, o.index) {
+                m.cost_text = cost.to_string();
+            }
             m.life_cost = i32::try_from(d.cost.life).unwrap_or(i32::MAX);
             for mana in Mana::ALL.into_iter().filter(|_| o.mana.is_none()) {
                 for _ in 0..d.adds.get(mana) {
@@ -329,7 +339,9 @@ fn option_message(game: &Game, handles: &mut HandleSpace, o: &ActionOption) -> A
             let ability_ref = game.chars(src).abilities().nth(o.index as usize);
             let ability = ability_ref.map(|a| game.cards.ability(a));
             if let Some(AbilityDef::Activated(d)) = ability {
-                m.life_cost = i32::try_from(turn_up_way.map_or(d.cost.life, |w| w.turn_up.life)).unwrap_or(i32::MAX);
+                // An alternative cost is paid rather than the whole activation cost, its life too (CR 118.9, 602.2b).
+                let life = if o.paid_by.is_some() { 0 } else { turn_up_way.map_or(d.cost.life, |w| w.turn_up.life) };
+                m.life_cost = i32::try_from(life).unwrap_or(i32::MAX);
                 // A cost that returns tapped permanents, chosen once the mana is paid (CR 602.2b, 601.2g-h: Urban Retreat).
                 m.tapped_after_mana = !d.is_mana_ability() && d.cost.permanents.is_some_and(|p| p.tapped);
                 // A special action whose cost a static ability changes (CR 116.2k, 118.7: "plotting cards from your hand costs
@@ -339,12 +351,18 @@ fn option_message(game: &Game, handles: &mut HandleSpace, o: &ActionOption) -> A
                 {
                     m.description = format!("{} (costs {cost})", m.description);
                 }
+                // What the row's total is told apart from: the ability's mana cost, or for an activation for an alternative
+                // cost another permanent gives (`paid_by`), that cost, paid rather than its whole cost (CR 118.9, 602.2b).
+                let printed = match o.paid_by {
+                    Some(g) => activation_alternative(game, game.state.obj(src).controller, src, o.index, g),
+                    None => Some(d.cost.mana),
+                };
                 // A changed total for an ability whose cost no target decides (CR 601.2f by way of 602.2b).
                 // Mana abilities below also expose the payable cost and any life it adds, and annotate their row once.
                 if !d.special_action && !d.is_mana_ability() && !(o.targets_required == 1 && !o.target_candidates.is_empty()) {
                     let player = game.state.obj(src).controller;
-                    if let Some(&(total, life)) = activation_costs(game, player, src, o.index, &[Target::None]).first()
-                        && (total != d.cost.mana || life > 0)
+                    if let Some(&(total, life)) = activation_costs(game, player, src, o.index, &[Target::None], o.paid_by).first()
+                        && (Some(total) != printed || life > 0)
                     {
                         let total = if life > 0 { format!("{total} and {life} life") } else { total.to_string() };
                         m.description = if m.description.is_empty() { format!("costs {total}") } else { format!("{} (costs {total})", m.description) };
@@ -414,7 +432,8 @@ fn option_message(game: &Game, handles: &mut HandleSpace, o: &ActionOption) -> A
                         m.produces_of_any_one_color = wire(any);
                     }
                     let mut cost = d.cost;
-                    if let Some(&(total, life)) = activation_costs(game, player, src, o.index, &[]).first() {
+                    // A mana ability has no alternative cost (`activated_options` offers none for one).
+                    if let Some(&(total, life)) = activation_costs(game, player, src, o.index, &[], None).first() {
                         cost.mana = total;
                         cost.life += life;
                         m.life_cost = i32::try_from(cost.life).unwrap_or(i32::MAX);
@@ -434,8 +453,8 @@ fn option_message(game: &Game, handles: &mut HandleSpace, o: &ActionOption) -> A
                     // A cost that depends on the target it is announced with (CR 601.2c, 601.2f, 602.2b): the row says what
                     // the activation costs with each candidate, where that is not the printed cost.
                     let player = game.state.obj(src).controller;
-                    let costs = activation_costs(game, player, src, o.index, &o.target_candidates);
-                    if costs.iter().any(|&(c, life)| c != d.cost.mana || life > 0) {
+                    let costs = activation_costs(game, player, src, o.index, &o.target_candidates, o.paid_by);
+                    if costs.iter().any(|&(c, life)| Some(c) != printed || life > 0) {
                         m.description = format!("{} (costs {})", m.description, costs_by_target(game, &o.target_candidates, &costs));
                     }
                 }
@@ -455,19 +474,17 @@ fn option_message(game: &Game, handles: &mut HandleSpace, o: &ActionOption) -> A
 /// The ability or action of `player`'s own an option numbered `index` takes (`PLAYER_MANA_ABILITY + n`, `PLAYER_SPECIAL_ACTION
 /// + n`): the nth effect that gave them one of that kind, and what it is about (an action's "that permanent or player").
 pub(crate) fn players_own(game: &Game, player: PlayerId, index: u8) -> Option<(AbilityRef, Target)> {
-    let mine = game.state.effects.iter().filter(|e| e.controller == player);
     if index >= PLAYER_MANA_ABILITY {
+        let mine = game.state.effects.iter().filter(|e| e.controller == player);
         mine.filter_map(|e| match e.kind {
             EffectKind::PlayerManaAbility(a) => Some((a, Target::None)),
             _ => None,
         })
         .nth(usize::from(index - PLAYER_MANA_ABILITY))
     } else {
-        mine.filter_map(|e| match e.kind {
-            EffectKind::PlayerSpecialAction { ability, about } => Some((ability, about)),
-            _ => None,
-        })
-        .nth(usize::from(index.checked_sub(PLAYER_SPECIAL_ACTION)?))
+        let own = own_special_actions(game, &game.cards, player);
+        let action = own.get(usize::from(index.checked_sub(PLAYER_SPECIAL_ACTION)?))?;
+        Some((action.ability, action.about))
     }
 }
 
@@ -634,6 +651,7 @@ fn purpose_view(purpose: Purpose, opening: bool) -> CardChoicePurposeView {
         | Purpose::Optional
         | Purpose::Ask(_)
         | Purpose::AskDamage(..)
+        | Purpose::AskMove(..)
         | Purpose::EndTurn
         | Purpose::RevealForMiracle(_)
         | Purpose::CastForMiracleCost(_)
@@ -757,6 +775,10 @@ fn mutate_heading(game: &Game, source: ObjectId, target: Option<ObjectId>) -> St
 fn modes_detail(game: &Game, modes: &[Label], faces: bool) -> (String, bool) {
     if faces && modes.iter().any(|l| matches!(l, Label::Fused(_))) {
         return ("Only the face you choose is cast, with its own cost and mana value; fused, both halves are, for both costs".into(), false);
+    }
+    // A face that is a land is played (Word of Command's "the player plays that card", CR 305.1, 712.12).
+    if faces && modes.iter().any(|l| matches!(l, Label::Face(face) if game.cards.get(*face).is(CardType::Land))) {
+        return ("Only the face you choose is played: a land face as the land play, a spell face cast with its own cost".into(), false);
     }
     if faces {
         return ("Only the face you choose is cast, with its own cost and mana value".into(), false);
@@ -992,6 +1014,11 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
         RequestKind::Priority { options } => {
             PromptPayload::PriorityPromptMessage(PriorityPrompt { player, options: options_messages(game, handles, options) })
         }
+        RequestKind::ActivateManaAbility { source, options } => PromptPayload::ActivateManaAbilityPromptMessage(ActivateManaAbilityPrompt {
+            player,
+            source: source_handle(game, handles, *source),
+            options: options_messages(game, handles, options),
+        }),
         RequestKind::PayCosts { source, total, remaining, options, mana_abilities, announcing, x, most, least, loyalty, attackers, blockers, life, governs, assist, x_cost } => {
             let def = game.cards.get(game.state.obj(*source).card);
             let kicker = def.kicker;
@@ -1054,7 +1081,7 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
                 ..Default::default()
             })
         }
-        RequestKind::UnlessPays { source, subject, total, remaining, life, life_payable, question, options, x, times, removes } => PromptPayload::UnlessPaysPromptMessage(UnlessPaysPrompt {
+        RequestKind::UnlessPays { source, subject, total, remaining, life, life_payable, question, options, x, times, removes, evidence } => PromptPayload::UnlessPaysPromptMessage(UnlessPaysPrompt {
             remaining_snow: remaining.snow,
             player,
             source: source_handle(game, handles, *source),
@@ -1084,6 +1111,8 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
             },
             // An X that is a number of counters removed from the source (Tetravus), named as the counters on the table are.
             x_counter: removes.map_or_else(String::new, |kind| kind.name().to_string()),
+            // An X that is collect evidence X (Incinerator of the Guilty): paying exiles cards with total mana value X or more.
+            x_collects_evidence: *evidence,
         }),
         // The protocol already shows an unrestricted, non-targeted set choice. Keep that presentation for pile
         // separation while the engine asks and validates it through its selection rule.
@@ -1200,8 +1229,8 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
                 // The total is mana value, or, for a cost counting a color's mana symbols (CR 700.5), those, which `kind` names
                 // for the caption ("black mana symbols"); empty for mana value.
                 kind: symbols.map_or_else(String::new, |color| format!("{} mana symbols", color.name().to_lowercase())),
-                minimum_mana_value: i32::from(*minimum),
-                mana_values: values.iter().map(|&v| i32::from(v)).collect(),
+                minimum_mana_value: wire(*minimum),
+                mana_values: values.iter().map(|&v| wire(v)).collect(),
                 ..Default::default()
             })
         }
@@ -1222,8 +1251,11 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
                 ..Default::default()
             })
         }
-        RequestKind::ChooseTarget { source, purpose, candidates, optional, least, count, any_number, label, slot_player, together, replacing } => {
+        RequestKind::ChooseTarget { source, purpose, candidates, optional, least, count, any_number, label, slot_player, together, replacing, ability } => {
             let source_handle = source_handle(game, handles, *source);
+            // The ability on the stack whose targets are being changed, by the handle its stack entry has (CR 115.7): its source
+            // alone does not say which of its abilities it is, and may have left (CR 113.7a). Otherwise the source.
+            let ability_handle = ability.map_or(source_handle, |serial| handles.handle(ability_key(serial)));
             // A rule of the slot's targets together that keeps a running total of mana value (CR 202.3): its most, and each
             // candidate's mana value, read where it is (an {X} in a graveyard is 0, CR 202.3e).
             let tally = together.as_slice().iter().find(|p| p.tally == cantrip_engine::select::Tally::ManaValueAtMost).map(|p| p.n);
@@ -1238,7 +1270,7 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
             let verdict = if together.is_none() { None } else { Some(verdict_view(game, request, handles)) };
             PromptPayload::ChooseTargetPromptMessage(ChooseTargetPrompt {
                 player,
-                ability: source_handle,
+                ability: ability_handle,
                 source: source_handle,
                 text: match replacing {
                     Some((index, target)) => {
@@ -1265,12 +1297,16 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
                 for_player: slot_player.map_or(0, seat),
             })
         }
-        RequestKind::ChooseModes { source, modes, eligible, count, at_most, affordable, additional_cost, repeat } => {
+        RequestKind::ChooseModes { source, modes, eligible, count, at_most, affordable, additional_cost, repeat, pawprints } => {
             // The faces a card may be cast as (CR 709.3): not modes, so each is its name and its cost, and the question says so.
             let faces = !modes.is_empty() && modes.iter().all(|l| matches!(l, Label::Face(_) | Label::Fused(_)));
             let (mut detail, extra_modes_cost) = modes_detail(game, modes, faces);
             if matches!(modes.first(), Some(Label::TargetSlot(..))) {
                 detail = format!("That target becomes {}", game.name(*source));
+            }
+            // The order of a cost's reductions (CR 601.2f), where the orders leave different amounts to pay.
+            if matches!(modes.first(), Some(Label::ReductionOrder(..))) {
+                detail = "The player applies cost reductions in any order; here the order changes what is left to pay".into();
             }
             PromptPayload::ChooseModesPromptMessage(ChooseModesPrompt {
                 player,
@@ -1327,6 +1363,8 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
                     "Choose how to pay its ability's cost".into()
                 } else if matches!(modes.first(), Some(Label::CastPermission { .. })) {
                     "Choose which permission you cast it by".into()
+                } else if matches!(modes.first(), Some(Label::ReductionOrder(..))) {
+                    "Choose the order its cost reductions apply in".into()
                 } else if matches!(modes.first(), Some(Label::Mutate { .. })) {
                     // CR 702.140c: the merged creature has the topmost card's characteristics and every card's abilities.
                     // The creature it merges with is the mutating spell's one target (CR 702.140a).
@@ -1353,6 +1391,7 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
                 },
                 at_most: i32::from(*at_most),
                 affordable: affordable.iter().map(|&m| i32::from(m)).collect(),
+                pawprints: pawprints.iter().map(|&p| i32::from(p)).collect(),
                 cost_kind: if *additional_cost { cost_kind(game, *source).into() } else { String::new() },
                 detail,
                 extra_modes_cost,
@@ -1403,8 +1442,8 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
             player,
             source: source_handle(game, handles, *source),
             choices: colors_view(*choices),
-            count: i32::from(*count),
-            may_repeat: i32::from(*count) > choices.iter().count() as i32,
+            count: wire(*count),
+            may_repeat: *count as usize > choices.iter().count(),
             verb: match purpose {
                 ColorUse::Any => String::new(),
                 ColorUse::AddMana => "AddMana".into(),
@@ -1430,13 +1469,20 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
                 kind: kind.words(),
             })
         }
-        RequestKind::May { source, purpose: purpose @ (Purpose::Ask(question) | Purpose::AskDamage(question, _)) } => {
-            // An optional replacement of damage, asked once for each creature a spell would damage, says which one this is.
+        RequestKind::May { source, purpose: purpose @ (Purpose::Ask(question) | Purpose::AskDamage(question, _) | Purpose::AskMove(question, _)) } => {
+            // An optional replacement of damage, asked once for each creature a spell would damage, says which one this is;
+            // one of a move, asked once for each card one discard discards, which card - by name only where the seat may
+            // look at it (a card in its own hand, a permanent).
             let (event, subject) = match purpose {
                 Purpose::AskDamage(_, d) => (
                     damage_words_owned(game, request.player, *d),
                     match d.to { Target::Object(id) => source_handle(game, handles, id), _ => ViewHandle::NONE },
                 ),
+                Purpose::AskMove(_, id) => {
+                    let name = source_name(game, request.player, *id);
+                    let subject = if name.is_empty() { ViewHandle::NONE } else { source_handle(game, handles, *id) };
+                    (name, subject)
+                }
                 _ => (String::new(), ViewHandle::NONE),
             };
             PromptPayload::MayPromptMessage(MayPrompt {
@@ -1474,7 +1520,7 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
         RequestKind::RemoveCounters { source, pools, total, up_to } => PromptPayload::RemoveCountersPromptMessage(RemoveCountersPrompt {
             player,
             source: source_handle(game, handles, *source),
-            total: i32::from(*total),
+            total: wire(*total),
             up_to: *up_to,
             pools: pools
                 .iter()
@@ -1621,7 +1667,8 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
         RequestKind::Mulligan { mulligans } => PromptPayload::MulliganPromptMessage(MulliganPrompt {
             player,
             mulligans: i32::from(*mulligans),
-            keeps: 7 - i32::from(counted_mulligans(&game.state, *mulligans)),
+            // The starting hand size, less a card for each counted mulligan (CR 103.5).
+            keeps: i32::from(game.state.player(request.player).starting_hand_size) - i32::from(counted_mulligans(&game.state, *mulligans)),
         }),
         RequestKind::ChooseStartingPlayer { candidates } => {
             PromptPayload::ChooseStartingPlayerPromptMessage(ChooseStartingPlayerPrompt {
@@ -1651,8 +1698,8 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
                             DestinationKind::BattlefieldFaceDown => CardDestinationKindView::BattlefieldFaceDown,
                         },
                         owner: player,
-                        min: i32::from(d.min),
-                        max: if d.max == u8::MAX { i32::MAX } else { i32::from(d.max) },
+                        min: d.min as i32,
+                        max: if d.max == u32::MAX { i32::MAX } else { d.max as i32 },
                         eligible: handles_of(handles, &d.eligible),
                         // A graveyard's order, the first on top (CR 404.3), as a library top's is.
                         ordered: matches!(d.kind, DestinationKind::LibraryTop | DestinationKind::LibraryBottom | DestinationKind::GraveyardOrder),
@@ -1724,7 +1771,7 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
                 occurrence_order: true,
             })
         }
-        RequestKind::ChooseReplacement { subject, life, sources, hints, damage, turn, counters, draw } => {
+        RequestKind::ChooseReplacement { subject, life, sources, hints, damage, turn, counters, draw, mana } => {
             PromptPayload::ChooseReplacementPromptMessage(ChooseReplacementPrompt {
                 player,
                 subject: subject.map_or(ViewHandle::NONE, |s| source_handle(game, handles, s)),
@@ -1740,10 +1787,12 @@ pub fn prompt(game: &Game, request: &Request, handles: &mut HandleSpace) -> Resu
                     (None, None) if !counters.is_empty() => counter_words(game, *subject, counters),
                     // A card about to be drawn (CR 121.6), asked of the player who would draw it (CR 616.1).
                     (None, None) if *draw => "You would draw a card".to_string(),
+                    // Unspent mana about to be lost (CR 106.4, 500.5), asked of the player whose it is (CR 616.1).
+                    (None, None) if *mana => "You would lose unspent mana".to_string(),
                     (None, None) => String::new(),
                 },
                 sources: sources.iter().map(|&s| source_handle(game, handles, s)).collect(),
-                hints: hints.iter().map(|h| (*h).to_string()).collect(),
+                hints: hints.iter().map(|h| h.to_string()).collect(),
                 source_names: sources.iter().map(|&s| source_name(game, request.player, s)).collect(),
                 occurrence_order: false,
             })
@@ -1875,6 +1924,59 @@ mod tests {
         assert_eq!(message.cost_text, "{2}, {T}");
         assert_eq!(message.life_cost, 0);
         assert!(!message.description.contains("(costs"));
+    }
+
+    /// An activation for an alternative cost another permanent gives (`paid_by`, CR 118.9, 602.2b) says what that costs once
+    /// the cost changes meet it (CR 601.2f), not what the ability's own cost would: {0} with a {1} tax is {1}, never {4}.
+    #[test]
+    fn an_alternative_cost_activation_row_shows_the_alternatives_changed_total() {
+        fn nothing(_: &mut dyn cantrip_api::Game, _: &StackItem) -> Result<(), Suspend> { Ok(()) }
+        fn a_creature(q: &dyn Query, _: &Asker, t: Target) -> bool {
+            matches!(t, Target::Object(id) if q.is_on_battlefield(id) && q.chars(id).is(CardType::Creature))
+        }
+        fn tax(_: &dyn Query, _: ObjectId, _: PlayerId, costed: Costed, _: &[Target]) -> CostDelta {
+            if matches!(costed, Costed::Ability(..)) { CostDelta::more(1) } else { CostDelta::NONE }
+        }
+        fn for_nothing(_: &dyn Query, asker: &Asker, activator: PlayerId, _: ObjectId, _: &ActivatedDef) -> Option<ManaCost> {
+            (activator == asker.controller).then_some(ManaCost::ZERO)
+        }
+        static SOURCE: CardDef = CardDef {
+            name: "Alternative row source", types: TypeSet::of(&[CardType::Artifact]),
+            abilities: &[
+                ability(cost("{3}"), nothing, "{3}: Nothing."),
+                ability(cost("{3}"), nothing, "{3}: Nothing happens to target creature.").targets(&[target(a_creature)]),
+            ],
+            ..CardDef::BLANK
+        };
+        static TAX: CardDef = CardDef { name: "Alternative row tax", cost_changes: &[tax], ..CardDef::BLANK };
+        static FREE: CardDef = CardDef { name: "Alternative row free", ability_alternatives: &[for_nothing], ..CardDef::BLANK };
+        static BEAR: CardDef = CardDef { name: "Alternative row bear", types: TypeSet::of(&[CardType::Creature]), power: Some(2), toughness: Some(2), ..CardDef::BLANK };
+        let cards = Box::leak(Box::new(CardTable::new([&SOURCE, &TAX, &FREE, &BEAR])));
+        let mut game = Game::new(cards, &Setup { decks: vec![Vec::new(), Vec::new()], ..Setup::default() });
+        let me = game.state.seats().next().unwrap();
+        let mut put = |def| {
+            let id = game.state.push_obj(Obj::new(cards.id_of(def), me, Zone::BATTLEFIELD));
+            game.state.zone_push(Zone::BATTLEFIELD, id); game.state.see_statics(); id
+        };
+        let (source, free, bear) = (put(&SOURCE), put(&FREE), put(&BEAR));
+        put(&TAX);
+        let paid_by = Some(Grant { object: free, ability: AbilityRef::ability_alternative(cards.id_of(&FREE), 0) });
+        let row = |index: u8, paid_by: Option<Grant>| {
+            let mut option = ActionOption { paid_by, ..ActionOption::on(ActionKind::ActivateAbility, source, index) };
+            if index == 1 {
+                option.target_candidates = vec![Target::Object(bear)];
+                option.targets_required = 1;
+            }
+            option_message(&game, &mut HandleSpace::new(), &option).description
+        };
+        // Its own cost, {3} and the tax: {4}.
+        assert!(row(0, None).contains("costs {4}"), "{}", row(0, None));
+        assert!(row(1, None).contains("{4}"), "{}", row(1, None));
+        // For {0} rather than its cost, the tax makes it {1}, with a target or without.
+        for index in [0, 1] {
+            let text = row(index, paid_by);
+            assert!(text.contains("paying {0} rather than its cost") && text.contains("{1}") && !text.contains("{4}"), "{text}");
+        }
     }
 
     /// A game dealt these two decks, top of the library first, and the objects of the first seat's opening hand.
@@ -2010,7 +2112,7 @@ mod tests {
                 source: hand[0], purpose: Purpose::Targets,
                 candidates: vec![Target::Object(hand[1])], optional: true, least: 0, count: 1,
                 any_number: false, label: "Choose a new target or none to keep the current one.",
-                slot_player: None, together: None,
+                slot_player: None, together: None, ability: None,
             },
             may_cancel: false,
         };
@@ -2020,6 +2122,35 @@ mod tests {
         assert!(p.optional && p.keep_original);
         assert_eq!(p.candidates.len(), 1);
         assert_eq!(p.candidates[0].object, handles.handle(hand[1]));
+        // A spell is what it is about: no ability is named apart from it.
+        assert_eq!(p.ability, p.source);
+    }
+
+    /// New targets for an ability on the stack (CR 115.7d) name that ability by its stack entry's handle - the one the view's
+    /// stack and a "target spell or ability" candidate give it - and its source apart, so a client tells two abilities of one
+    /// source apart, and names one whose source has left (CR 113.7a).
+    #[test]
+    fn retarget_prompt_for_an_ability_names_the_ability_on_the_stack_apart_from_its_source() {
+        let (game, hand) = game_with(&["Llanowar Elves", "Ornithopter"]);
+        let seat = game.state.seats().next().expect("a seat");
+        let request = Request {
+            id: 1,
+            player: seat,
+            kind: RequestKind::ChooseTarget {
+                replacing: Some((0, Target::Object(hand[1]))),
+                source: hand[0], purpose: Purpose::Targets,
+                candidates: vec![Target::Player(seat)], optional: true, least: 0, count: 1,
+                any_number: false, label: "Choose a new target or none to keep the current one.",
+                slot_player: None, together: None, ability: Some(7),
+            },
+            may_cancel: false,
+        };
+        let mut handles = HandleSpace::new();
+        let PromptPayload::ChooseTargetPromptMessage(p) = prompt(&game, &request, &mut handles).expect("a prompt").0 else { panic!("targets") };
+        assert_eq!(p.ability, handles.handle(ability_key(7)));
+        assert_eq!(handles.handle(ability_key(7)), target_message(&mut handles, Target::Ability(7)).expect("an ability").object);
+        assert_ne!(p.ability, p.source);
+        assert!(p.keep_original);
     }
 
     /// A choice of cards reaches the client as its rule says it: the count and how it counts, the words its parts add to the
@@ -2096,7 +2227,7 @@ mod tests {
             let request = Request {
                 id: 1,
                 player: seat,
-                kind: RequestKind::ChooseTarget { replacing: None,
+                kind: RequestKind::ChooseTarget { replacing: None, ability: None,
                     source: hand[0],
                     purpose: Purpose::Targets,
                     candidates: hand[..3].iter().map(|&c| Target::Object(c)).collect(),
@@ -2139,7 +2270,7 @@ mod tests {
         let request = Request {
             id: 1,
             player: seat,
-            kind: RequestKind::ChooseTarget { replacing: None,
+            kind: RequestKind::ChooseTarget { replacing: None, ability: None,
                 source: hand[0],
                 purpose: Purpose::Targets,
                 candidates: hand[..3].iter().map(|&c| Target::Object(c)).collect(),
@@ -2175,7 +2306,7 @@ mod tests {
             let request = Request {
                 id: 1,
                 player: seat,
-                kind: RequestKind::ChooseModes { source: hand[0], modes, eligible: vec![0, 1], count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false },
+                kind: RequestKind::ChooseModes { source: hand[0], modes, eligible: vec![0, 1], count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false, pawprints: Vec::new() },
                 may_cancel: false,
             };
             match prompt(&game, &request, &mut HandleSpace::new()).expect("a prompt").0 {
@@ -2197,7 +2328,7 @@ mod tests {
             kind: RequestKind::ChooseModes { source: hand[0],
                 modes: vec![Label::Counter(CounterKind::PlusOne), Label::Counter(CounterKind::MinusOne)],
                 eligible: vec![0, 1], count: 1, at_most: 1, affordable: Vec::new(),
-                additional_cost: false, repeat: false },
+                additional_cost: false, repeat: false, pawprints: Vec::new() },
         };
         let PromptPayload::ChooseModesPromptMessage(p) = prompt(&game, &request, &mut HandleSpace::new()).unwrap().0
             else { panic!("a counter kind choice") };
@@ -2237,7 +2368,7 @@ mod tests {
             id: 1, player: PlayerId(0), may_cancel: false,
             kind: RequestKind::ChooseModes { source,
                 modes: vec![Label::Option(card, 0).with_words(words), Label::Option(card, 1).with_words(words)],
-                eligible: vec![0, 1], count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false },
+                eligible: vec![0, 1], count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false, pawprints: Vec::new() },
         };
         let PromptPayload::ChooseModesPromptMessage(prompt) = prompt(&game, &request, &mut HandleSpace::new()).unwrap().0
             else { panic!("a modes prompt") };
@@ -2265,6 +2396,7 @@ mod tests {
                 affordable: Vec::new(),
                 additional_cost: false,
                 repeat: false,
+                pawprints: Vec::new(),
             },
             may_cancel: false,
         };
@@ -2320,7 +2452,7 @@ mod tests {
             id: 2, player: seat, may_cancel: false,
             kind: RequestKind::ChooseModes {
                 source, modes: vec![Label::Pile { first: true, cards: first }, Label::Pile { first: false, cards: second }],
-                eligible: vec![0, 1], count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false,
+                eligible: vec![0, 1], count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false, pawprints: Vec::new(),
             },
         };
         let request = ask(vec![hand[1]], vec![hand[2]]);
@@ -2371,7 +2503,7 @@ mod tests {
             id: 2, player: seat, may_cancel: false,
             kind: RequestKind::ChooseModes {
                 source, modes: vec![Label::FaceUpPile { cards: face_up }, Label::FaceDownPile { count: face_down }],
-                eligible: vec![0, 1], count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false,
+                eligible: vec![0, 1], count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false, pawprints: Vec::new(),
             },
         };
         let request = ask(vec![hand[1], hand[2]], 1);
@@ -2401,7 +2533,7 @@ mod tests {
             id: 1, player: seat, may_cancel: false,
             kind: RequestKind::ChooseModes {
                 source, eligible: (0..modes.len() as u8).collect(), modes,
-                count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false,
+                count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false, pawprints: Vec::new(),
             },
         };
         let request = modes(renamed, vec![Label::TargetSlot("target creature", Target::Object(renamed)), Label::TargetSlot("target spell", Target::Object(renamed))]);
@@ -2518,6 +2650,25 @@ mod tests {
     }
 
     #[test]
+    fn replacement_hints_and_indexes_survive_json_serialization() {
+        let (game, hand) = game_with(&["Llanowar Elves"]);
+        let player = game.state.seats().next().unwrap();
+        let request = Request { id: 1, player, may_cancel: false, kind: RequestKind::ChooseReplacement {
+            subject: None, life: None, sources: vec![hand[0], hand[0]],
+            hints: vec!["draw instead (value: 1)".into(), "draw instead (value: 3)".into()],
+            damage: None, turn: false, counters: Vec::new(), draw: true, mana: false,
+        }};
+        let (payload, _) = prompt(&game, &request, &mut HandleSpace::new()).unwrap();
+        let json = serde_json::to_value(&payload).unwrap();
+        let text = json.to_string();
+        assert!(text.contains("draw instead (value: 1)"));
+        assert!(text.contains("draw instead (value: 3)"));
+        let PromptPayload::ChooseReplacementPromptMessage(p) = payload else { panic!("replacement prompt") };
+        assert_eq!(p.sources[0], p.sources[1]);
+        assert_eq!(p.hints, ["draw instead (value: 1)", "draw instead (value: 3)"]);
+    }
+
+    #[test]
     fn a_replacements_source_is_named_with_the_prompt_even_without_a_handle() {
         let (mut game, hand) = game_with(&["Llanowar Elves"]);
         let mut seats = game.state.seats();
@@ -2531,11 +2682,12 @@ mod tests {
                     subject: None,
                     life: None,
                     sources: vec![elves],
-                    hints: vec!["you skip this turn"],
+                    hints: vec!["you skip this turn".into()],
                     damage: None,
                     turn: true,
                     counters: Vec::new(),
                     draw: false,
+                    mana: false,
                 },
                 may_cancel: false,
             };
@@ -2590,6 +2742,30 @@ mod tests {
         assert_eq!((to_player.event.as_str(), to_player.subject), ("3 damage from Lightning Bolt to your opponent", ViewHandle::NONE));
         let plain = ask(&game, me, Purpose::Ask(&REDIRECT)).0;
         assert_eq!((plain.event.as_str(), plain.subject), ("", ViewHandle::NONE));
+    }
+
+    /// An optional replacement of a move, asked once for each card one discard discards (Library of Leng), names the card
+    /// and hands its handle to a seat that may look at it - its owner, the card in their hand - and names nothing to a seat
+    /// that may not (CR 614.1a).
+    #[test]
+    fn an_optional_move_replacement_names_the_card_it_would_move_to_who_may_see_it() {
+        static ON_TOP: Question = Question::new("PutOnTopOfLibrary", "put the discarded card on top of your library?", "", "Top of library", "Graveyard");
+        let (game, hand) = game_with(&["Llanowar Elves", "Lightning Bolt"]);
+        let mut seats = game.state.seats();
+        let (me, them) = (seats.next().expect("a seat"), seats.next().expect("a seat"));
+        let (elves, bolt) = (hand[0], hand[1]);
+        let ask = |player: PlayerId| {
+            let request = Request { id: 1, player, kind: RequestKind::May { source: elves, purpose: Purpose::AskMove(&ON_TOP, bolt) }, may_cancel: false };
+            let mut handles = HandleSpace::new();
+            match prompt(&game, &request, &mut handles).expect("a prompt").0 {
+                PromptPayload::MayPromptMessage(p) => (p, handles.handle(bolt)),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (mine, handle) = ask(me);
+        assert_eq!((mine.event.as_str(), mine.subject, mine.question.as_str()), ("Lightning Bolt", handle, "put the discarded card on top of your library?"));
+        let (theirs, _) = ask(them);
+        assert_eq!((theirs.event.as_str(), theirs.subject), ("", ViewHandle::NONE), "a card in another's hand is not named");
     }
 }
 

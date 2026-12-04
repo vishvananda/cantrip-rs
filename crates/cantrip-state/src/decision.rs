@@ -120,6 +120,10 @@ pub enum FrameKind {
     Opening,
     /// The current step's turn-based actions (CR 500.2), then priority if the step has it.
     BeginStep,
+    /// The mana pools emptying as a step or phase ends (CR 500.5), when a player whose mana would be lost has more than one
+    /// effect that would turn it into mana of another type and chooses which applies (CR 616.1); then the next step begins.
+    /// Without such a choice the pools empty between steps, with no frame.
+    EmptyMana,
     /// A player has priority (CR 117).
     Priority,
     /// State-based actions until none apply, then triggered abilities onto the stack (CR 117.5).
@@ -257,6 +261,9 @@ pub struct ActionOption {
     /// For a mana ability offered while a cost is paid: the mana it adds is restricted so that none of it may pay this
     /// cost (CR 106.6). Activating it is still a choice the player has (CR 601.2g, 605.3a); it only fills the pool.
     pub pays_nothing: bool,
+    /// For `AssignMana`: the type of mana the unit of `mana` is spent as though it were, where a static ability lets the
+    /// payer (CR 609.4b: Sunglasses of Urza's white as though red). The unit spent is still `mana`. None for every other.
+    pub spend_as: Option<Mana>,
 }
 
 impl ActionOption {
@@ -278,6 +285,7 @@ impl ActionOption {
             pay_snow: false,
             rider: 0,
             pays_nothing: false,
+            spend_as: None,
         }
     }
 
@@ -304,6 +312,8 @@ pub struct Action {
     pub pay_snow: bool,
     /// For AssignMana, the delayed ability the mana carries (`ActionOption::rider`).
     pub rider: u32,
+    /// For AssignMana, the type the unit is spent as though it were (`ActionOption::spend_as`).
+    pub spend_as: Option<Mana>,
 }
 
 impl Action {
@@ -321,6 +331,7 @@ impl Action {
             snow: option.snow,
             pay_snow: option.pay_snow,
             rider: option.rider,
+            spend_as: option.spend_as,
         }
     }
 }
@@ -426,6 +437,10 @@ pub struct XCost {
     pub targets: Vec<Target>,
     /// Whether targets are chosen once X is announced (CR 601.2c): the ones the action did not announce.
     pub targets_later: bool,
+    /// The share of `base` that is the spell's mana cost (CR 601.2f), kept apart for a rule its caster has that reaches only
+    /// it (`EffectKind::ManaCostRuleForOneSpell`, CR 609.4b); `ManaCost::ZERO` where there is none, or the spell is cast for an
+    /// alternative cost (CR 118.9), and for an ability.
+    pub mana_cost: ManaCost,
 }
 
 /// What an X paid in mana is announced for (`XCost`), the request's source being the spell or the source of the ability.
@@ -449,7 +464,7 @@ pub struct CostPaymentChoice {
 
 /// The kind of operation, independently of its position in an unbounded list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CostPaymentKind { Life, Tap, Sacrifice, Return, Exile, Mana, Energy, Counters, Discard, Behold, Exert, Unattach, Library, CommitHelpers, Choose }
+pub enum CostPaymentKind { Life, Tap, Sacrifice, Return, Exile, Mana, Energy, Counters, Discard, Behold, Exert, Unattach, Library, CommitHelpers, Choose, Reveal }
 
 /// One still-pending event whose replacement choices a player may order with their other choices (CR 101.4c).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -525,6 +540,9 @@ pub enum RequestKind {
     /// `removes` is the kind of counter `x` counts when the X is "remove any number of [kind] counters from" the source
     /// (`VariableCost::RemoveAnyNumberOfCounters`, CR 118.3) rather than mana - paying removes X of them, and `total` has no
     /// part of it. `None` for any other cost.
+    ///
+    /// `evidence` is set when the X is "collect evidence X" (`Cost::collect_evidence_x`, CR 701.59a, 107.3f) rather than mana:
+    /// paying exiles cards with total mana value X or more from the payer's graveyard, and `total` has no part of it.
     UnlessPays {
         source: ObjectId,
         subject: ObjectId,
@@ -537,7 +555,13 @@ pub enum RequestKind {
         x: Option<u32>,
         times: Option<u32>,
         removes: Option<CounterKind>,
+        evidence: bool,
     },
+    /// A mana ability to activate because the resolving `source` says to (CR 117.2e, 605.3a): "target player activates a mana
+    /// ability of each land they control" (Drain Power). `options` are the mana abilities of the permanents it names that the
+    /// player can activate now (CR 602.2, 118.3, 602.5e), each answered as a priority's or a payment's mana ability is
+    /// (`Answer::Act`), with its color and the permanents its cost takes. There is no declining: the effect is not optional.
+    ActivateManaAbility { source: ObjectId, options: Vec<ActionOption> },
     /// Choose cards from among `cards`, every one of which the player sees: which sets of them are an answer is `rule`'s to
     /// say (`Selection`; the core checks every answer with it), and what may be chosen next as the player picks is asked of
     /// it too. `rule.kind` is what the asking card calls what may be chosen when it says more than "card" ("artifact or
@@ -564,15 +588,24 @@ pub enum RequestKind {
         /// The original target occurrence; an empty answer keeps it, even if illegal (CR 115.7d).
         /// It is display context, not a candidate or a newly chosen target.
         replacing: Option<(u32, Target)>,
+        /// The activated or triggered ability on the stack whose targets are being changed, by its serial (`Target::Ability`),
+        /// when the question is about one (CR 115.7: "choose new targets for target spell or ability", "change the target of
+        /// target spell or ability"): `source` is only its source, which two abilities on the stack may share and which may
+        /// have left (CR 113.7a), so a player is told which ability it is by this. None for a spell (`source` is the spell),
+        /// for a question whose `source` is what does the changing (Spellskite's "to this creature", CR 115.7b), and for any
+        /// question not about something on the stack - nor for a copy whose targets are chosen as it is made (CR 707.10c),
+        /// which is on no stack yet: the question's `label` says the targets are the copy's.
+        ability: Option<u32>,
     },
     /// One or more of these labelled options (a pile, a mode), by index.
     /// `count` to `at_most` of them when `at_most` is more than `count` (zero `count` is "up to"). `affordable` is
     /// the eligible modes whose own cost the chooser could pay as well, advice for a default; `additional_cost`
     /// marks choices that are costs (Phyrexian mana paid with life, CR 107.4f) rather than modes; `repeat` lets one
-    /// mode be chosen more than once (CR 700.2d).
-    ChooseModes { source: ObjectId, modes: Vec<Label>, eligible: Vec<u8>, count: u8, at_most: u8, affordable: Vec<u8>, additional_cost: bool, repeat: bool },
+    /// mode be chosen more than once (CR 700.2d). `pawprints`, when not empty, is how many pawprint symbols each mode lists
+    /// (CR 700.2i): then `at_most` bounds the pawprints of the modes chosen together, not their number.
+    ChooseModes { source: ObjectId, modes: Vec<Label>, eligible: Vec<u8>, count: u8, at_most: u8, affordable: Vec<u8>, additional_cost: bool, repeat: bool, pawprints: Vec<u8> },
     /// `purpose` says what the colors are for, which a player or a bot choosing them reads (`ColorUse`).
-    ChooseColors { source: ObjectId, choices: ColorSet, count: u8, purpose: ColorUse },
+    ChooseColors { source: ObjectId, choices: ColorSet, count: u32, purpose: ColorUse },
     /// A card name (CR 201.3, 614.12a): any card the game knows. `looked_at` are the cards the player has just been
     /// shown, and `suggestion` the name an unscripted player takes (the costliest nonland card among them).
     /// `kind` is what the name must be the name of (CR 201.4a): any card, a nonland card or a land card. A name must be
@@ -604,7 +637,7 @@ pub enum RequestKind {
     /// values) add up to `minimum` or more. With `symbols`, the `values` are instead the mana symbols of that color among
     /// each card's mana cost (CR 700.5): Baron Helmut Zemo's "exile any number of black cards ... with fifteen or more
     /// black mana symbols among their mana costs".
-    CollectEvidence { source: ObjectId, cards: Vec<ObjectId>, values: Vec<u8>, minimum: u8, symbols: Option<Color> },
+    CollectEvidence { source: ObjectId, cards: Vec<ObjectId>, values: Vec<u32>, minimum: u32, symbols: Option<Color> },
     /// Craft's materials (CR 702.167a): exile `minimum` to `maximum` of `cards`, which are permanents the player controls
     /// and cards in their graveyard, each one of what `quality` names ("artifact", "creature"). An exact number of
     /// materials has `minimum == maximum`; "one or more" has `maximum` of every card offered.
@@ -617,7 +650,7 @@ pub enum RequestKind {
     /// With `up_to`, an effect's "remove up to `total` counters from target creature" (Heartless Act, Hex Parasite) as it
     /// resolves (CR 608.2d, 122.1): any number of them from none to `total`, of whichever kinds the player chooses. Without
     /// it, exactly `total` (a cost, CR 118.3, or an effect that removes a fixed number).
-    RemoveCounters { source: ObjectId, pools: Vec<CounterPool>, total: u8, up_to: bool },
+    RemoveCounters { source: ObjectId, pools: Vec<CounterPool>, total: u32, up_to: bool },
     /// The targets of a slot that divides a total among them, and each one's share (CR 601.2d): "distribute two +1/+1
     /// counters among up to two target creatures". At most `max_targets` of `candidates` (any number when 0), each with a
     /// share of at least 1, adding up to `total`; none at all when the slot is `optional`.
@@ -671,18 +704,20 @@ pub enum RequestKind {
     /// what it is as the effects applied so far have left it (whom it would now be dealt to, CR 614.6); `turn`, whether the
     /// event is the beginning of the asked player's turn, which effects would skip (CR 614.10); `counters`, for counters
     /// about to be put on `subject` (CR 122.6), how many of each kind as the effects so far have left them; `draw`, whether
-    /// the event is a card the asked player would draw (CR 121.6).
+    /// the event is a card the asked player would draw (CR 121.6); mana, whether the event is the asked player losing their
+    /// unspent mana (CR 106.4, 500.5).
     /// Which simultaneous event's replacement choice to make next; `CostPayment` is the full-width occurrence index.
     OrderReplacementOccurrences { occurrences: Vec<ReplacementOccurrence> },
     ChooseReplacement {
         subject: Option<ObjectId>,
         life: Option<i32>,
         sources: Vec<ObjectId>,
-        hints: Vec<&'static str>,
+        hints: Vec<std::borrow::Cow<'static, str>>,
         damage: Option<DamageAbout>,
         turn: bool,
         counters: Vec<(CounterKind, i32)>,
         draw: bool,
+        mana: bool,
     },
 }
 
@@ -704,6 +739,7 @@ impl RequestKind {
             K::ChooseCostPayment { source, .. }
             | K::PayCosts { source, .. }
             | K::UnlessPays { source, .. }
+            | K::ActivateManaAbility { source, .. }
             | K::ChooseCards { source, .. }
             | K::ChooseTarget { source, .. }
             | K::ChooseModes { source, .. }
@@ -769,6 +805,10 @@ impl RequestKind {
             RequestKind::UnlessPays { options: o, source, subject, .. } => {
                 options(&mut add, o);
                 add(&[*source, *subject]);
+            }
+            RequestKind::ActivateManaAbility { source, options: o } => {
+                add(&[*source]);
+                options(&mut add, o);
             }
             RequestKind::PayCosts { source, options: o, attackers, blockers, .. } => {
                 add(&[*source]);
@@ -941,6 +981,13 @@ pub fn without_departed(state: &crate::GameState, mut kind: RequestKind, may_can
         // A payment for an object that has left (Tidal Flats' "for each attacking creature") is for nothing: not made.
         RequestKind::UnlessPays { source, subject, .. } if subject != source && gone(*subject) => return Err(Answer::Pass),
         RequestKind::Priority { options: o } | RequestKind::PayCosts { options: o, .. } | RequestKind::UnlessPays { options: o, .. } => options(o),
+        // A permanent that left with a player who has left the game has nothing left to activate.
+        RequestKind::ActivateManaAbility { options: o, .. } => {
+            options(o);
+            if o.is_empty() {
+                return Err(Answer::Pass);
+            }
+        }
         RequestKind::ChooseCards { cards, rule, .. } | RequestKind::SearchLibrary { library: cards, rule, .. } => {
             cards.retain(|&c| !gone(c));
             if let Some(among) = &mut rule.among {
@@ -1540,9 +1587,10 @@ impl Selection {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Destination {
     pub kind: DestinationKind,
-    pub min: u8,
-    /// `u8::MAX` for "the rest".
-    pub max: u8,
+    /// Counts of cards, 32-bit (CR 107.1): a distribution may take more than 255 cards (Stargaze with X of 128).
+    pub min: u32,
+    /// `u32::MAX` for "the rest".
+    pub max: u32,
     /// The cards it may take; every card looked at, when it takes any.
     pub eligible: Vec<ObjectId>,
 }
@@ -1703,6 +1751,10 @@ pub enum Purpose {
     /// applied so far have left it: Blood of the Martyr asked once for each creature Pyroclasm would deal damage to says
     /// which creature, how much and from what.
     AskDamage(&'static Question, DamageAbout),
+    /// An optional replacement of an object's move to another zone (CR 614.1a), worded as `Ask` is, with the object it
+    /// would move: Library of Leng asked once for each card one effect discards (the rulings: "decide whether or not to use
+    /// it on each of the cards"), Pulmonic Sliver's slivers once for each one a wrath destroys, say which card this is.
+    AskMove(&'static Question, ObjectId),
     /// "The player whose turn it is may end the turn" (CR 724.1): Obeka, Brute Chronologist.
     EndTurn,
     /// The rest of the C# engine's purposes (CardChoicePurpose), one for one.
@@ -1815,6 +1867,9 @@ pub enum Label {
     Extra(CardId, u8),
     /// The nth way of paying the part of an activated ability's cost that names a choice (`ActivatedDef::cost_choice`).
     AbilityExtra(AbilityRef, u8),
+    /// The nth way of paying the additional cost a way of casting gives that names a choice (`GrantedWay::additional_choice`),
+    /// the way named by its `Grant`'s ability.
+    WayExtra(AbilityRef, u8),
     /// "Pay 2 life for {W/P}": one Phyrexian symbol paid with life (CR 107.4f).
     PayLife(Color),
     /// "Pay {2} for {2/W}": one monocolored hybrid symbol paid with two generic mana rather than its color (CR 107.4e).
@@ -1824,6 +1879,10 @@ pub enum Label {
     PayHybridAs(Mana, Mana, Mana),
     /// "Reduce by {R} for {U/R}": a hybrid symbol {a/b} of a reduction taken as its half `as` (CR 118.7e).
     ReduceAs(Mana, Mana, Mana),
+    /// "Apply the cost reductions so {2} is left to pay": an order of applying a cost's reductions (CR 601.2f, "the player may
+    /// apply them in any order"), named by the total it locks in, where the orders lock in different totals
+    /// (`announce_order`); `true` where emerge's sacrifice, chosen as the mana is paid, is still to come off it.
+    ReductionOrder(ManaCost, bool),
     /// "Reduce by {2} for {2/W}": a {2/C} symbol of a reduction taken as two generic mana (CR 118.7e).
     ReduceGeneric(Color),
     /// A kind of counter, to remove one of as a cost (CR 118.3).

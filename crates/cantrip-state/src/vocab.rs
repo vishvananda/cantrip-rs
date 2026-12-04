@@ -77,6 +77,10 @@ pub const WAY_TRANSFORMED: u8 = 252;
 /// cost or an alternative cost (the ruling: casting it prototyped is no alternative cost).
 pub const WAY_PROTOTYPE: u8 = 248;
 
+/// How a card is cast face down as a 2/2 creature spell by an effect, with no way of its own to be (CR 708.4, 708.2a):
+/// Illusionary Mask's "cast that card face down as a 2/2 creature spell", as a way number.
+pub const WAY_FACE_DOWN: u8 = 247;
+
 /// What made an action possible beyond the rules every player has (CR 601.3, 305.1, 118.9, 113.6): the object, and
 /// which of its abilities. A permanent's static ability (Lurrus of the Dream-Den's way from the graveyard, Bolas's Citadel's
 /// and Mystic Forge's rules for the top of the library, Primal Prayers' alternative cost), the spell or ability whose effect
@@ -104,6 +108,14 @@ impl Grant {
     pub fn of(grant: Option<Grant>) -> Grant {
         grant.unwrap_or(Grant::NONE)
     }
+}
+
+/// What caused a triggered ability to trigger (CR 603.2): the kind of event, the number of its `EventMask` bit
+/// (`EventMask::bit`), and whether that event was about the ability's own source (a creature that attacked, not another one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TriggerCause {
+    pub kind: u8,
+    pub about_source: bool,
 }
 
 /// One ability of one card: the card's definition and the ability's index in it. A copy of a card has the copied
@@ -182,6 +194,11 @@ impl ColorSet {
 
     pub fn intersects(self, other: ColorSet) -> bool {
         self.0 & other.0 != 0
+    }
+
+    /// "Monocolored" (CR 105.2a): exactly one color. A colorless object is not (CR 105.2c), nor is one of two or more (CR 105.2b).
+    pub fn is_monocolored(self) -> bool {
+        self.0.count_ones() == 1
     }
 
     pub fn iter(self) -> impl Iterator<Item = Color> {
@@ -289,28 +306,47 @@ impl ManaTally {
 /// each color may be spent this way." (Emblazoned Golem). X itself is generic mana (CR 107.3a): a generic reduction may
 /// reduce it (Drain Life's ruling), and what pays generic mana without spending mana (convoke, delve, improvise) may pay
 /// it. A cost increase is not X (Atalya's ruling), so it is not restricted.
+///
+/// "Black" and "red" in it are color words of the text (CR 612.1): a text-changing effect on the spell or on the ability's
+/// text changes which mana may pay X (`through`). "Colored" and "colorless" are no color words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct XMana {
     /// The types of mana that may be spent on X: a bit for each `Mana`, W U B R G C.
     pub types: u8,
     /// No more than one mana of each type may be spent on X: once a type has paid for X, `types` loses it.
     pub one_each: bool,
+    /// The colors of `types` are named by color words of the text ("Spend only black mana on X"), which a text change
+    /// changes (`through`); not for "colored mana" (Emblazoned Golem) or no restriction.
+    pub color_words: bool,
 }
 
 impl XMana {
     /// Any mana: no restriction.
-    pub const ANY: XMana = XMana { types: 0b11_1111, one_each: false };
+    pub const ANY: XMana = XMana { types: 0b11_1111, one_each: false, color_words: false };
     /// "Spend only colored mana on X. No more than one mana of each color may be spent this way." (Emblazoned Golem)
-    pub const COLORED_ONE_EACH: XMana = XMana { types: 0b1_1111, one_each: true };
+    pub const COLORED_ONE_EACH: XMana = XMana { types: 0b1_1111, one_each: true, color_words: false };
 
     /// "Spend only [type] mana on X."
     pub const fn only(mana: Mana) -> XMana {
-        XMana { types: 1 << mana as u8, one_each: false }
+        XMana { types: 1 << mana as u8, one_each: false, color_words: !matches!(mana, Mana::C) }
     }
 
     /// "Spend only [type] and/or [type] mana on X."
     pub const fn either(a: Mana, b: Mana) -> XMana {
-        XMana { types: 1 << a as u8 | 1 << b as u8, one_each: false }
+        XMana { types: 1 << a as u8 | 1 << b as u8, one_each: false, color_words: !matches!((a, b), (Mana::C, Mana::C)) }
+    }
+
+    /// The restriction as a text with `words` says it (CR 612.1, 612.2): each color it names by a color word is the color
+    /// that word is now, so "Spend only black mana on X" with "black" changed to "green" lets only green mana pay X, and
+    /// "black and/or red" with "black" changed to "red" says "red and/or red": red alone. Colorless mana is named by no
+    /// color word ("colorless" is not one), so it stays; "colored mana" names no color and is unchanged.
+    pub fn through(self, words: &Words) -> XMana {
+        if !self.color_words || words.is_printed() {
+            return self;
+        }
+        let colorless = self.types & 1 << Mana::C as u8;
+        let types = Mana::ALL.into_iter().filter(|&m| self.may_pay(m)).filter_map(Mana::color).fold(colorless, |t, c| t | 1 << words.color(c).mana() as u8);
+        XMana { types, ..self }
     }
 
     pub const fn is_any(self) -> bool {
@@ -324,7 +360,7 @@ impl XMana {
 
     /// After a unit of `mana` was spent on X: one of each type takes that type away.
     pub const fn spent(self, mana: Mana) -> XMana {
-        if self.one_each { XMana { types: self.types & !(1 << mana as u8), one_each: true } } else { self }
+        if self.one_each { XMana { types: self.types & !(1 << mana as u8), ..self } } else { self }
     }
 
     /// How many units of X it could still pay at most: one for each type where it takes one of each, unbounded otherwise.
@@ -499,11 +535,16 @@ impl ManaCost {
     /// Its mana symbols of `color` (CR 107.4, 202.2): hybrid ({U/R}, {2/U}, {C/U}) and Phyrexian symbols of the color each
     /// count once, numeric and other colors' symbols not.
     pub fn symbols_of(&self, color: Color) -> u32 {
-        let mana = color.mana();
-        self.symbols[mana as usize]
-            + self.hybrid.iter().flatten().filter(|(a, b)| *a == mana || *b == mana).count() as u32
-            + self.phyrexian[mana as usize]
-            + self.twobrid[mana as usize]
+        self.symbols_among(ColorSet::of(color))
+    }
+
+    /// Its mana symbols that are any of `colors` (CR 107.4, 202.2), what "devotion to [color 1] and [color 2]" counts (CR
+    /// 700.5: symbols that are "[color 1], [color 2], or both colors"): a hybrid symbol of two of them ({W/B}) once, numeric
+    /// symbols and other colors' not.
+    pub fn symbols_among(&self, colors: ColorSet) -> u32 {
+        let among = |mana: Mana| colors.iter().any(|c| c.mana() == mana);
+        colors.iter().map(|c| c.mana() as usize).map(|i| self.symbols[i] + self.phyrexian[i] + self.twobrid[i]).sum::<u32>()
+            + self.hybrid.iter().flatten().filter(|(a, b)| among(*a) || among(*b)).count() as u32
     }
 
     pub fn mana_value(&self) -> u32 {
@@ -598,6 +639,46 @@ impl ManaCost {
         paid.twobrid = [0; 5];
         paid.generic = self.generic + symbols + hybrid;
         paid.lift_x(self);
+        paid
+    }
+
+    /// The cost as it is paid when mana as though it were of any color (`any_type` false) or of any type may pay the symbols of
+    /// `part` that it has, and only those (CR 609.4b: "to pay that spell's mana cost", `part` the mana cost's share of a total
+    /// that has additional costs and cost increases beside it, which are still paid normally, CR 601.2f). Each of `part`'s
+    /// symbols the cost still has that such mana pays - colored and hybrid ones, and {C} ones of any type - is paid as generic,
+    /// a {2/W} as one mana, as `paid_with_any_color` and `paid_with_any_type` pay them all; the rest keeps its symbols. An X
+    /// `part` has (its {X}) is its own, so what restricts X's mana is lifted as those lift it. The cost itself is not changed:
+    /// this is the payment's view of it.
+    pub fn paid_with_any_on(&self, part: &ManaCost, any_type: bool) -> ManaCost {
+        let mut paid = *self;
+        let mut moved = 0;
+        for m in (0..6).filter(|&m| any_type || m != Mana::C as usize) {
+            let n = part.symbols[m].min(self.symbols[m]);
+            paid.symbols[m] -= n;
+            moved += n;
+        }
+        for pair in part.hybrid.iter().flatten() {
+            if let Some(slot) = paid.hybrid.iter().position(|h| *h == Some(*pair)) {
+                paid.hybrid[slot] = None;
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            let kept: Vec<Option<(Mana, Mana)>> = paid.hybrid.iter().copied().filter(Option::is_some).collect();
+            paid.hybrid = [None; 6];
+            paid.hybrid[..kept.len()].copy_from_slice(&kept);
+        }
+        for c in 0..5 {
+            let n = part.twobrid[c].min(self.twobrid[c]);
+            paid.twobrid[c] -= n;
+            moved += n;
+        }
+        paid.generic = self.generic + moved;
+        if part.x > 0 && (any_type || self.x_mana.types & 0b1_1111 != 0) {
+            paid.lift_x(self);
+        } else if !self.x_mana.is_any() {
+            paid.not_x = self.not_x + moved;
+        }
         paid
     }
 
@@ -1456,6 +1537,10 @@ pub enum Keyword {
     /// can't attack" - it is `EffectKind::CantAttack`, a `LastingRuleKind::CantAttack` or another permanent's
     /// `CardDef::attack_rules`, which hold whatever abilities it loses.
     CantAttack = 92,
+    /// Rebound (CR 702.88a): a spell has it by the rebound it prints (`CardDef::rebound`, which `CardDef::printed_keywords` turns into
+    /// this) or gains it - Ojer Pakpatiq's "it gains rebound" - so whether the resolving spell is exiled instead of put into its
+    /// owner's graveyard reads its characteristics, not its card (`resolve::leave_stack`). Instances are redundant (CR 702.88c).
+    Rebound = 93,
 }
 
 impl Keyword {
@@ -1752,6 +1837,19 @@ counter_kinds! {
     Possession = 101, "possession", "Possession";
     Pin = 102, "pin", "Pin";
     Nest = 103, "nest", "Nest";
+    Bloodstain = 104, "bloodstain", "Bloodstain";
+    Bore = 105, "bore", "Bore";
+    Coin = 106, "coin", "Coin";
+    Dread = 107, "dread", "Dread";
+    Impostor = 108, "impostor", "Impostor";
+    Landmark = 109, "landmark", "Landmark";
+    Loot = 110, "loot", "Loot";
+    Point = 111, "point", "Point";
+    Skewer = 112, "skewer", "Skewer";
+    Supply = 113, "supply", "Supply";
+    Unlock = 114, "unlock", "Unlock";
+    Bait = 115, "bait", "Bait";
+    Gold = 116, "gold", "Gold";
 }
 
 impl CounterKind {
@@ -2087,13 +2185,16 @@ impl AbilityRef {
     pub const EXILE_CAST: u8 = 72;
     pub const SPELL_ALTERNATIVE: u8 = 80;
     pub const PLAY_RULE: u8 = 88;
+    /// The kth of a card's `lasting_ways`: a way of casting cards a resolved spell or ability of it gave a player for a duration
+    /// (`EffectKind::LastingWay`, CR 611.2a, 601.3).
+    pub const LASTING_WAY: u8 = 96;
     /// The kth of a card's `ability_alternatives`: a cost it lets a player pay rather than an activated ability's (CR 118.9).
     pub const ABILITY_ALTERNATIVE: u8 = 104;
     /// The kth of a card's `lasting_spell_alternatives`: an alternative cost a resolved spell or ability of it gave the spells a
     /// player casts for a duration (`EffectKind::SpellAlternative`, CR 118.9).
     pub const LASTING_SPELL_ALTERNATIVE: u8 = 112;
     const BAND: u8 = 8;
-    const PLAY_RULES: u8 = 16;
+    const PLAY_RULES: u8 = 8;
     /// The history's marker of extra loyalty activations allowed this turn (`actions::EXTRA_LOYALTY_ALLOWED`).
     pub const EXTRA_LOYALTY_ALLOWED: u8 = 123;
     /// A spell itself, in the history's record that it resolved (`Event::Resolved`, CR 608.2): no ability of the card.
@@ -2127,6 +2228,15 @@ impl AbilityRef {
     pub fn lasting_spell_alternative(card: CardId, k: usize) -> AbilityRef {
         debug_assert!(k < Self::BAND as usize);
         AbilityRef { card, index: Self::LASTING_SPELL_ALTERNATIVE + k as u8 }
+    }
+
+    pub fn lasting_way(card: CardId, k: usize) -> AbilityRef {
+        debug_assert!(k < Self::BAND as usize);
+        AbilityRef { card, index: Self::LASTING_WAY + k as u8 }
+    }
+
+    pub fn as_lasting_way(self) -> Option<usize> {
+        self.band(Self::LASTING_WAY, Self::BAND)
     }
 
     pub fn as_lasting_spell_alternative(self) -> Option<usize> {
@@ -2439,7 +2549,20 @@ mod carrion_counter_tests {
         assert_eq!(CounterKind::Possession as usize, 101);
         assert_eq!(CounterKind::Pin as usize, 102);
         assert_eq!(CounterKind::Nest as usize, 103);
-        assert_eq!(CounterKind::COUNT, 104);
+        assert_eq!(CounterKind::Bloodstain as usize, 104);
+        assert_eq!(CounterKind::Bore as usize, 105);
+        assert_eq!(CounterKind::Coin as usize, 106);
+        assert_eq!(CounterKind::Dread as usize, 107);
+        assert_eq!(CounterKind::Impostor as usize, 108);
+        assert_eq!(CounterKind::Landmark as usize, 109);
+        assert_eq!(CounterKind::Loot as usize, 110);
+        assert_eq!(CounterKind::Point as usize, 111);
+        assert_eq!(CounterKind::Skewer as usize, 112);
+        assert_eq!(CounterKind::Supply as usize, 113);
+        assert_eq!(CounterKind::Unlock as usize, 114);
+        assert_eq!(CounterKind::Bait as usize, 115);
+        assert_eq!(CounterKind::Gold as usize, 116);
+        assert_eq!(CounterKind::COUNT, 117);
         assert!(!CounterKind::POWER_TOUGHNESS.iter().any(|(kind, _, _)| *kind == carrion));
     }
     #[test]

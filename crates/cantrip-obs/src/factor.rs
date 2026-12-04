@@ -9,11 +9,10 @@
 //! - blockers: a creature with menace (or "can't be blocked except by N") blocked by too few, and the block
 //!   requirements' maximum (CR 509.1c);
 //! - attackers: where a cap on how many may attack a defender (CR 508.1c) leaves a declaration short of the most
-//!   requirements it must obey (CR 508.1d); without a cap the mask carries the requirements exactly. A creature that
-//!   can't attack alone (CR 508.1c) is masked exactly: a lone attacker is left only where another can still join it. So
-//!   is a restriction on how many creatures a whole declaration of attackers or blockers has (CR 506.5, 508.1c, 509.1b:
-//!   Caverns of Despair, Errantry, Orcish Conscripts): a choice is left only where the creatures still to come can make
-//!   a declaration that obeys every one;
+//!   requirements it must obey (CR 508.1d); without a cap the mask carries the requirements exactly. A restriction on
+//!   how many creatures a whole declaration of attackers or blockers has is masked exactly (CR 506.5, 508.1c, 509.1b:
+//!   Caverns of Despair, Errantry, Orcish Conscripts, and a creature that can't attack or block alone: Pet Sehlat, Toby's
+//!   Beast): a choice is left only where the creatures still to come can make a declaration that obeys every one;
 //! - a band with more than one creature without banding (CR 702.22c);
 //! - targets that break their slot's rule together past a running total of mana value (different mana values: Agadeem's
 //!   Awakening), and cards that break a selection rule (CR 601.2c);
@@ -30,7 +29,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Ask, AskKind, OptionObs, Ref, action};
+use crate::{Ask, AskKind, DivisionObs, OptionObs, Ref, action};
 
 /// The values of X (or a kicker count) a policy chooses among: every value to ten, then wider steps. Those over what
 /// the seat could pay (`x_most`), or that the request cannot move to, are masked.
@@ -69,6 +68,8 @@ pub enum Tok {
     /// Choose mode `n`.
     Mode,
     Yes,
+    /// No. In combat damage (`Damage`), creature `a` spares creature `b` (`n` its index in the division): it is dealt
+    /// less than lethal damage.
     No,
     /// Player `a` (`n` its seat).
     Player,
@@ -86,7 +87,8 @@ pub enum Tok {
     NoBlock,
     /// Creature `a` blocks attacker `b` (`n` its index among the attackers).
     Block,
-    /// One of `a`'s combat damage to creature `b` (`n` its index in the division), or with `b` none to the defender.
+    /// Creature `a` deals lethal combat damage to creature `b` (`n` its index in the division); `No` spares it
+    /// (`divide`).
     Damage,
     /// One unit to `a` (`n` its index): a divided amount to a target, a counter from a pool.
     Unit,
@@ -305,13 +307,11 @@ pub fn bound(ask: &Ask) -> usize {
         AskKind::ChooseNumber { .. } => 8,
         AskKind::ChooseCostPayment { .. } => usize::BITS as usize / 4,
         AskKind::UnlessPays { .. } => 2,
-        AskKind::ChooseCards { count, .. }
-        | AskKind::ChooseTarget { count, .. }
-        | AskKind::SearchLibrary { count, .. } => *count as usize + 1,
+        AskKind::ChooseCards { count, .. } | AskKind::SearchLibrary { count, .. } => *count as usize + 1,
+        AskKind::ChooseTarget { count, .. } => *count as usize + 1,
         AskKind::ChooseModes { count, at_most, .. } => (*at_most).max(*count) as usize + 1,
-        AskKind::ChooseColors { count, .. } | AskKind::DiscardToHandSize { count, .. } => {
-            *count as usize
-        }
+        AskKind::ChooseColors { count, .. } => *count as usize,
+        AskKind::DiscardToHandSize { count, .. } => *count as usize,
         AskKind::TapForPower { cards, .. } | AskKind::CollectEvidence { cards, .. } => {
             cards.len() + 1
         }
@@ -327,9 +327,8 @@ pub fn bound(ask: &Ask) -> usize {
                 None => 1,
             })
             .sum(),
-        AskKind::AssignCombatDamage { divisions } => {
-            divisions.iter().map(|d| d.damage as usize).sum()
-        }
+        // A step for each creature at most: whether it is dealt lethal damage (`divide`).
+        AskKind::AssignCombatDamage { divisions } => divisions.iter().map(|d| d.creatures.len()).sum(),
         AskKind::OrderTriggers { sources, .. } => sources.len(),
         AskKind::DistributeCards { cards, .. } => cards.len() + 1,
         AskKind::ChooseName { .. }
@@ -451,15 +450,16 @@ fn picks(
 fn picks_to_minimum(
     p: &mut Picker,
     cards: &[Ref],
-    values: &[i32],
+    values: &[i64],
     minimum: u32,
     one: bool,
 ) -> Flow<Vec<Ref>> {
+    let minimum = i64::from(minimum);
     let mut chosen: Vec<Ref> = Vec::new();
-    let mut sum = 0i32;
+    let mut sum = 0i64;
     let value = |i: usize| values.get(i).copied().unwrap_or(0);
-    let most: i32 = (0..cards.len()).map(|i| value(i).max(0)).sum();
-    if !one && most < minimum as i32 && p.offers_cancel() {
+    let most: i64 = (0..cards.len()).map(|i| value(i).max(0)).sum();
+    if !one && most < minimum && p.offers_cancel() {
         let mut step = Step::default();
         for &c in cards {
             step.push(Token::on(Tok::Pick, c), false);
@@ -472,7 +472,7 @@ fn picks_to_minimum(
         // A card is offered only while the minimum stays within reach: a negative value (a creature with negative power,
         // CR 107.1b) takes from the total, and the cards left might no longer make it up. Every legal answer's picks pass
         // this in any order, since its other cards are among those left.
-        let left: i32 = (0..cards.len())
+        let left: i64 = (0..cards.len())
             .filter(|&i| !chosen.contains(&cards[i]))
             .map(|i| value(i).max(0))
             .sum();
@@ -481,10 +481,10 @@ fn picks_to_minimum(
             let reach = sum + left - value(i).max(0) + value(i);
             step.push(
                 Token::on(Tok::Pick, c),
-                !chosen.contains(&c) && (one || reach >= minimum as i32),
+                !chosen.contains(&c) && (one || reach >= minimum),
             );
         }
-        step.push(Token::new(Tok::Done), one || sum >= minimum as i32);
+        step.push(Token::new(Tok::Done), one || sum >= minimum);
         let t = p.pick(step.or_done())?;
         if t.kind == Tok::Done {
             break;
@@ -508,6 +508,70 @@ fn names_with(ask: &Ask, names: &[String]) -> Vec<String> {
         all.push(s.clone());
     }
     all
+}
+
+/// One creature's combat damage as the AI divides it (CR 510.1c-d), a blocker at a time rather than a point at a time: for
+/// each creature it may be dealt to, in order, whether it is dealt lethal damage. `kill(i)` is asked only where both are
+/// possible: the damage left is lethal to it, and sparing it still leaves the rest somewhere to go. A creature the damage
+/// left can't kill is spared, and one whose lethal is nothing (already dealt lethal damage) counts as dealt it, without a
+/// step. Then the rest goes, with no step of its own: to the defender where it may (trample) and every creature was dealt
+/// lethal; otherwise onto the first creature dealt lethal damage, where more changes nothing; with none, spread under
+/// lethal over the spared ones. The engine still asks for the division point by point, as a person divides it as they
+/// please (CR 510.1c); what the AI chooses is what changes the game - which blockers die, and so whether any tramples
+/// over - in as many steps as there are blockers, however much damage there is.
+fn divide<E>(d: &DivisionObs, mut kill: impl FnMut(usize) -> Result<bool, E>) -> Result<Vec<(Ref, Option<Ref>, u32)>, E> {
+    let n = d.creatures.len();
+    let lethal = |i: usize| d.lethal.get(i).copied().unwrap_or(0);
+    let mut left = d.damage;
+    let mut dealt = vec![0u32; n];
+    let mut killed = vec![false; n];
+    for i in 0..n {
+        let l = lethal(i);
+        let can_kill = l <= left;
+        // Sparing it leaves room for the rest: a creature already dealt lethal takes any more, a later one the rest can
+        // still kill would, and otherwise every creature left spared must hold it under lethal.
+        let can_spare = l > 0
+            && (killed.iter().any(|&k| k)
+                || (i + 1..n).any(|j| lethal(j) <= left)
+                || left as u64 <= (0..n).filter(|&j| j >= i || !killed[j]).map(|j| lethal(j).saturating_sub(1) as u64).sum::<u64>());
+        let dies = match (can_kill, can_spare) {
+            (true, true) => kill(i)?,
+            (true, false) => true,
+            (false, _) => false,
+        };
+        if dies {
+            killed[i] = true;
+            dealt[i] = l;
+            left -= l;
+        }
+    }
+    let mut to_defender = 0u32;
+    if left > 0 {
+        if d.may_assign_to_defender && killed.iter().all(|&k| k) {
+            to_defender = left;
+        } else if let Some(i) = killed.iter().position(|&k| k) {
+            dealt[i] += left;
+        } else {
+            for i in 0..n {
+                let room = lethal(i).saturating_sub(1).saturating_sub(dealt[i]).min(left);
+                dealt[i] += room;
+                left -= room;
+            }
+            // Never left over (sparing is offered only where the rest fits); kept somewhere all the same.
+            if left > 0 {
+                match n.checked_sub(1) {
+                    Some(last) => dealt[last] += left,
+                    None => to_defender = left,
+                }
+            }
+        }
+    }
+    let mut shares: Vec<(Ref, Option<Ref>, u32)> =
+        d.creatures.iter().zip(&dealt).filter(|(_, g)| **g > 0).map(|(c, g)| (d.source, Some(*c), *g)).collect();
+    if to_defender > 0 {
+        shares.push((d.source, None, to_defender));
+    }
+    Ok(shares)
 }
 
 /// Whether every permanent `attacks` cost (`sacrifices`) can be a different one of its candidates (CR 118.3, 508.1j): a
@@ -555,13 +619,11 @@ type To<'a> = dyn Fn(&[(Ref, Ref)], &[usize], Ref, usize) -> Option<Ref> + 'a;
 
 /// Whether the creatures still to come (`later`, each once at most) can complete `pairs` - each a creature and what it
 /// attacks or blocks, `counts` how many at each of `targets` targets - to a declaration that obeys every one of `groups`
-/// (CR 506.5, 508.1c, 509.1b: `cantrip_state::CombatGroup`, the validator's judgement, in the factoring's terms) and
-/// whose one attacker, where it has only one, is not forbidden to attack alone (`lone`, CR 508.1c). `to` says where a
-/// creature may go; a pair added never opens a place, so where the creatures to come can go now bounds where they may
+/// (CR 506.5, 508.1c, 509.1b: `cantrip_state::CombatGroup`, the validator's judgement, in the factoring's terms). `to`
+/// says where a creature may go; a pair added never opens a place, so where the creatures to come can go now bounds where they may
 /// later. One pair for each creature is enough: a creature blocking several is still one member.
 fn completes(
     groups: &[crate::CombatGroupObs],
-    lone: &[Ref],
     targets: usize,
     to: &To,
     pairs: &mut Vec<(Ref, Ref)>,
@@ -584,18 +646,18 @@ fn completes(
             return false;
         }
         if later.is_empty() {
-            return groups.iter().all(|g| g.allows(has)) && !matches!(pairs[..], [(a, _)] if lone.contains(&a));
+            return groups.iter().all(|g| g.allows(has));
         }
     }
     let (c, rest) = (later[0], &later[1..]);
-    if completes(groups, lone, targets, to, pairs, counts, rest) {
+    if completes(groups, targets, to, pairs, counts, rest) {
         return true;
     }
     for i in 0..targets {
         if let Some(t) = to(pairs, counts, c, i) {
             pairs.push((c, t));
             counts[i] += 1;
-            let done = completes(groups, lone, targets, to, pairs, counts, rest);
+            let done = completes(groups, targets, to, pairs, counts, rest);
             pairs.pop();
             counts[i] -= 1;
             if done {
@@ -812,7 +874,7 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
             powers,
             minimum,
         } => {
-            let values: Vec<i32> = powers.iter().map(|&v| i32::from(v)).collect();
+            let values: Vec<i64> = powers.iter().map(|&v| i64::from(v)).collect();
             Ok(F::Refs(picks_to_minimum(
                 p,
                 cards,
@@ -826,12 +888,12 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
             values,
             minimum,
         } => {
-            let values: Vec<i32> = values.iter().map(|&v| i32::from(v)).collect();
+            let values: Vec<i64> = values.iter().map(|&v| i64::from(v)).collect();
             Ok(F::Refs(picks_to_minimum(
                 p,
                 cards,
                 &values,
-                u32::from(*minimum),
+                *minimum,
                 false,
             )?))
         }
@@ -840,16 +902,21 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
             count,
             at_most,
             repeat,
+            pawprints,
             ..
         } => {
             let most = (*at_most).max(*count) as usize;
+            // Pawprints (CR 700.2i): `at_most` bounds the modes' pawprints together, each mode one at least.
+            let weight = |m: u8| pawprints.get(usize::from(m)).map_or(1, |&w| usize::from(w.max(1)));
+            let mut spent = 0usize;
             let mut modes: Vec<u8> = Vec::new();
-            while modes.len() < most {
+            while if pawprints.is_empty() { modes.len() < most } else { spent < most } {
                 let mut step = Step::default();
                 for &m in eligible {
+                    let fits = pawprints.is_empty() || spent + weight(m) <= most;
                     step.push(
                         Token::n(Tok::Mode, u32::from(m)),
-                        *repeat || !modes.contains(&m),
+                        fits && (*repeat || !modes.contains(&m)),
                     );
                 }
                 step.push(Token::new(Tok::Done), modes.len() >= *count as usize);
@@ -858,6 +925,7 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
                     break;
                 }
                 modes.push(t.n as u8);
+                spent += weight(t.n as u8);
             }
             Ok(F::Modes(modes))
         }
@@ -985,7 +1053,6 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
             most,
             max_attackers,
             barred,
-            alone,
             sacrifices,
             groups,
             ..
@@ -997,7 +1064,7 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
             // is room the attackers share, so there the best of each is only a bound: no legal declaration is ever
             // masked, and one the caps leave short of the most is the validator's to refuse (a global refusal). Where
             // the choices so far leave nothing that can make up the most, staying home is offered, for the validator.
-            let cap = |i: usize| max_attackers.get(i).copied().unwrap_or(u8::MAX);
+            let cap = |i: usize| max_attackers.get(i).copied().unwrap_or(u32::MAX);
             let gain = |c: Ref, d: Ref| {
                 requirements
                     .iter()
@@ -1011,11 +1078,7 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
             let mut obeyed = 0u32;
             let mut attacking = vec![0usize; defenders.len()];
             let mut attacks: Vec<(Ref, Ref)> = Vec::new();
-            // CR 508.1c: a declaration whose one attacker is forbidden to attack alone is illegal, whatever else it
-            // obeys - exactly, not as a bound. A choice that leaves such a lone attacker is offered only where a creature
-            // still to come can attack something with room beside it (the ones between staying home); one attacker
-            // beside it mends it, and no attack is ever taken back.
-            let room = |attacking: &[usize], i: usize| cap(i) == u8::MAX || attacking[i] < usize::from(cap(i));
+            let room = |attacking: &[usize], i: usize| attacking[i] < cap(i) as usize;
             // CR 508.1j, 118.3: an attack whose permanents to sacrifice the declaration with it can't spare is never
             // offered - exactly, as nothing added later pays for it, and staying home costs nothing.
             let payable = |attacks: &[(Ref, Ref)], more: (Ref, Ref)| {
@@ -1024,15 +1087,15 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
                 sacrifices_payable(sacrifices, &with)
             };
             // CR 506.5, 508.1c: a declaration with more or fewer creatures than a restriction on the whole declaration
-            // allows (Caverns of Despair, Errantry, Orcish Conscripts) is illegal, and so is a lone attacker forbidden to
-            // attack alone - both exactly: a choice is offered only where the creatures still to come can make a
-            // declaration that obeys them all, each attack open, with room and payable.
+            // allows (Caverns of Despair, Errantry, Orcish Conscripts, "can't attack alone") is illegal, exactly: a choice is
+            // offered only where the creatures still to come can make a declaration that obeys them all, each attack open,
+            // with room and payable; no attack is ever taken back.
             let to = |attacks: &[(Ref, Ref)], attacking: &[usize], c: Ref, i: usize| {
                 let d = defenders[i];
                 (open(c, d) && room(attacking, i) && payable(attacks, (c, d))).then_some(d)
             };
             let mended = |attacks: &[(Ref, Ref)], attacking: &[usize], later: &[Ref]| {
-                completes(groups, alone, defenders.len(), &to, &mut attacks.to_vec(), &mut attacking.to_vec(), later)
+                completes(groups, defenders.len(), &to, &mut attacks.to_vec(), &mut attacking.to_vec(), later)
             };
             for (j, &c) in eligible.iter().enumerate() {
                 rest -= best(c);
@@ -1086,13 +1149,13 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
             // the creatures still to come can make a declaration that obeys them all.
             let to = |blocks: &[(Ref, Ref)], blocked: &[usize], c: Ref, i: usize| {
                 let a = attackers[i];
-                let most = max_blockers.get(i).copied().unwrap_or(u8::MAX);
-                let room = most == u8::MAX || blocked[i] < usize::from(most);
+                let most = max_blockers.get(i).copied().unwrap_or(u32::MAX);
+                let room = blocked[i] < most as usize;
                 (room && allowed.contains(&(c, a)) && !blocks.contains(&(c, a))).then_some(a)
             };
             let mended = |blocks: &[(Ref, Ref)], blocked: &[usize], later: &[Ref]| {
                 groups.is_empty()
-                    || completes(groups, &[], attackers.len(), &to, &mut blocks.to_vec(), &mut blocked.to_vec(), later)
+                    || completes(groups, attackers.len(), &to, &mut blocks.to_vec(), &mut blocked.to_vec(), later)
             };
             let mut blocked = vec![0usize; attackers.len()];
             let mut blocks = Vec::new();
@@ -1134,37 +1197,12 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
         AskKind::AssignCombatDamage { divisions } => {
             let mut shares = Vec::new();
             for d in divisions {
-                let mut got = vec![0u32; d.creatures.len()];
-                let mut to_defender = 0u32;
-                for _ in 0..d.damage {
-                    let lethal = got.iter().zip(&d.lethal).all(|(g, l)| g >= l);
+                shares.extend(divide(d, |i| {
                     let mut step = Step::default();
-                    for (i, &c) in d.creatures.iter().enumerate() {
-                        step.push(Token::of(Tok::Damage, d.source, c, i as u32), true);
-                    }
-                    step.push(
-                        Token::of(Tok::Damage, d.source, Ref::None, d.creatures.len() as u32),
-                        d.may_assign_to_defender && lethal,
-                    );
-                    if !step.mask.iter().any(|&m| m) {
-                        break;
-                    }
-                    let t = p.pick(step)?;
-                    match got.get_mut(t.n as usize) {
-                        Some(g) => *g += 1,
-                        None => to_defender += 1,
-                    }
-                }
-                shares.extend(
-                    d.creatures
-                        .iter()
-                        .zip(got)
-                        .filter(|g| g.1 > 0)
-                        .map(|(&c, g)| (d.source, Some(c), g)),
-                );
-                if to_defender > 0 {
-                    shares.push((d.source, None, to_defender));
-                }
+                    step.push(Token::of(Tok::Damage, d.source, d.creatures[i], i as u32), true);
+                    step.push(Token::of(Tok::No, d.source, d.creatures[i], i as u32), true);
+                    Ok(p.pick(step)?.kind == Tok::Damage)
+                })?);
             }
             Ok(F::Shares(shares))
         }
@@ -1211,7 +1249,7 @@ fn program(ask: &Ask, names: &[String], p: &mut Picker) -> Flow<FactoredAnswer> 
                 for (k, &c) in cards.iter().enumerate() {
                     for (i, d) in destinations.iter().enumerate() {
                         let n = placements[i].len();
-                        let room = d.max == u8::MAX || n < d.max as usize;
+                        let room = d.max == u32::MAX || n < d.max as usize;
                         let fills = n < d.min as usize;
                         let legal = !placed[k]
                             && d.eligible.get(k).copied().unwrap_or(false)
@@ -1396,7 +1434,7 @@ pub fn decompose(
             for &t in targets {
                 push(Token::on(Tok::Target, t));
             }
-            if (targets.len() as u8) < o.targets_required {
+            if targets.len() < o.targets_required as usize {
                 push(Token::new(Tok::Done));
             }
             if color_step(o).is_some() {
@@ -1564,30 +1602,16 @@ pub fn decompose(
             }
         }
         (AskKind::AssignCombatDamage { divisions }, F::Shares(shares)) => {
+            // Any division, a person's or another bot's, as the choices `divide` asks: each creature dealt lethal
+            // damage or not. What it did with the rest is no choice of the AI's.
             for d in divisions {
-                for (i, &c) in d.creatures.iter().enumerate() {
-                    let n: u32 = shares
-                        .iter()
-                        .filter(|s| s.0 == d.source && s.1 == Some(c))
-                        .map(|s| s.2)
-                        .sum();
-                    for _ in 0..n {
-                        push(Token::of(Tok::Damage, d.source, c, i as u32));
-                    }
-                }
-                let n: u32 = shares
-                    .iter()
-                    .filter(|s| s.0 == d.source && s.1.is_none())
-                    .map(|s| s.2)
-                    .sum();
-                for _ in 0..n {
-                    push(Token::of(
-                        Tok::Damage,
-                        d.source,
-                        Ref::None,
-                        d.creatures.len() as u32,
-                    ));
-                }
+                divide(d, |i| -> Result<bool, String> {
+                    let c = d.creatures[i];
+                    let given: u32 = shares.iter().filter(|s| s.0 == d.source && s.1 == Some(c)).map(|s| s.2).sum();
+                    let lethal = given >= d.lethal.get(i).copied().unwrap_or(0);
+                    push(Token::of(if lethal { Tok::Damage } else { Tok::No }, d.source, c, i as u32));
+                    Ok(lethal)
+                })?;
             }
         }
         (AskKind::OrderTriggers { sources, .. }, F::Order(order)) => {
@@ -1707,6 +1731,11 @@ mod tests {
         Ref::Object(i)
     }
 
+    /// "Can't attack alone" (CR 508.1c): `subject` attacks only with another of `members` beside it.
+    fn lone(subject: Ref, members: &[Ref]) -> crate::CombatGroupObs {
+        crate::CombatGroupObs { subjects: vec![subject], members: members.to_vec(), at_least: 2, at_most: u32::MAX }
+    }
+
     /// Choose the tokens equal to `tokens` in order; the answer.
     fn walk(ask: &Ask, tokens: &[Token]) -> Machine {
         let mut m = Machine::new(ask, &[]);
@@ -1738,7 +1767,7 @@ mod tests {
         let a = ask(AskKind::DeclareBlockers {
             eligible: vec![o(1)], attackers: vec![o(2), o(3)],
             allowed: vec![(o(1), o(2)), (o(1), o(3))], required: vec![], most: 0,
-            min_blockers: vec![1, 1], max_blockers: vec![255, 255], capacities: vec![(o(1), 2)], groups: vec![],
+            min_blockers: vec![1, 1], max_blockers: vec![u32::MAX; 2], capacities: vec![(o(1), 2)], groups: vec![],
         });
         round_trip(&a, &FactoredAnswer::Block(vec![]));
         round_trip(&a, &FactoredAnswer::Block(vec![(o(1), o(2))]));
@@ -1750,7 +1779,7 @@ mod tests {
         let ordinary = ask(AskKind::DeclareBlockers {
             eligible: vec![o(1)], attackers: vec![o(2), o(3)],
             allowed: vec![(o(1), o(2)), (o(1), o(3))], required: vec![], most: 0,
-            min_blockers: vec![1, 1], max_blockers: vec![255, 255], capacities: vec![], groups: vec![],
+            min_blockers: vec![1, 1], max_blockers: vec![u32::MAX; 2], capacities: vec![], groups: vec![],
         });
         round_trip(&ordinary, &FactoredAnswer::Block(vec![(o(1), o(2))]));
         assert!(decompose(&ordinary, &[], &FactoredAnswer::Block(vec![(o(1), o(2)), (o(1), o(3))])).is_err());
@@ -1766,7 +1795,7 @@ mod tests {
             required: vec![(o(2), o(4))],
             most: 1,
             min_blockers: vec![2, 1],
-            max_blockers: vec![255, 1],
+            max_blockers: vec![u32::MAX, 1],
             capacities: vec![], groups: vec![],
         });
         let mut m = Machine::new(&a, &[]);
@@ -1803,7 +1832,7 @@ mod tests {
             required: vec![],
             most: 0,
             min_blockers: vec![1, 1, 1],
-            max_blockers: vec![255, 255, 255],
+            max_blockers: vec![u32::MAX; 3],
             capacities: vec![(o(1), u32::MAX), (o(2), 2)], groups: vec![],
         });
         let mut m = Machine::new(&a, &[]);
@@ -1921,9 +1950,8 @@ mod tests {
             most: 1,
             costs: vec![],
             can_pay: 0,
-            max_attackers: vec![u8::MAX, u8::MAX],
+            max_attackers: vec![u32::MAX, u32::MAX],
             barred: vec![],
-            alone: vec![],
             sacrifices: vec![],
             groups: vec![],
         });
@@ -1948,9 +1976,8 @@ mod tests {
             most: 1,
             costs: vec![],
             can_pay: 0,
-            max_attackers: vec![u8::MAX, u8::MAX],
+            max_attackers: vec![u32::MAX, u32::MAX],
             barred: vec![(o(1), Ref::Player(1))],
-            alone: vec![],
             sacrifices: vec![],
             groups: vec![],
         });
@@ -1972,7 +1999,6 @@ mod tests {
             can_pay: 0,
             max_attackers: vec![1, 1],
             barred: vec![],
-            alone: vec![],
             sacrifices: vec![],
             groups: vec![],
         });
@@ -1998,9 +2024,8 @@ mod tests {
             most: 1,
             costs: vec![],
             can_pay: 0,
-            max_attackers: vec![u8::MAX, 1],
+            max_attackers: vec![u32::MAX, 1],
             barred: vec![],
-            alone: vec![],
             sacrifices: vec![],
             groups: vec![],
         });
@@ -2014,9 +2039,8 @@ mod tests {
             most: 0,
             costs: vec![(o(3), Ref::Player(1), 2)],
             can_pay: 0,
-            max_attackers: vec![u8::MAX],
+            max_attackers: vec![u32::MAX],
             barred: vec![],
-            alone: vec![],
             sacrifices: vec![],
             groups: vec![],
         });
@@ -2039,9 +2063,8 @@ mod tests {
             most: 2,
             costs: vec![],
             can_pay: 0,
-            max_attackers: vec![u8::MAX; 3],
+            max_attackers: vec![u32::MAX; 3],
             barred: vec![],
-            alone: vec![],
             sacrifices: vec![],
             groups: vec![],
         });
@@ -2057,9 +2080,8 @@ mod tests {
             most: 0,
             costs: vec![],
             can_pay: 0,
-            max_attackers: vec![u8::MAX],
+            max_attackers: vec![u32::MAX],
             barred: vec![],
-            alone: vec![],
             sacrifices: vec![],
             groups: vec![],
         });
@@ -2076,9 +2098,8 @@ mod tests {
             most: 2,
             costs: vec![(o(2), o(9), 3)],
             can_pay: 3,
-            max_attackers: vec![u8::MAX; 2],
+            max_attackers: vec![u32::MAX; 2],
             barred: vec![],
-            alone: vec![],
             sacrifices: vec![],
             groups: vec![],
         });
@@ -2099,11 +2120,10 @@ mod tests {
             most: 0,
             costs: vec![],
             can_pay: 0,
-            max_attackers: vec![u8::MAX, 1],
+            max_attackers: vec![u32::MAX, 1],
             barred: vec![(o(3), Ref::Player(1))],
-            alone: vec![o(1), o(2)],
             sacrifices: vec![],
-            groups: vec![],
+            groups: vec![lone(o(1), &[o(1), o(2), o(3)]), lone(o(2), &[o(1), o(2), o(3)])],
         });
         // Alone, the first may attack: either other creature can join it.
         let m = walk(&a, &[Token::of(Tok::Attack, o(1), o(9), 0)]);
@@ -2128,11 +2148,10 @@ mod tests {
             most: 0,
             costs: vec![],
             can_pay: 0,
-            max_attackers: vec![u8::MAX],
+            max_attackers: vec![u32::MAX],
             barred: vec![],
-            alone: vec![o(1)],
             sacrifices: vec![],
-            groups: vec![],
+            groups: vec![lone(o(1), &[o(1)])],
         });
         assert!(!legal(&Machine::new(&lone, &[]), Token::of(Tok::Attack, o(1), Ref::Player(1), 0)));
         round_trip(&a, &FactoredAnswer::Attack(vec![(o(1), Ref::Player(1)), (o(2), Ref::Player(1))]));
@@ -2151,9 +2170,8 @@ mod tests {
             most: 0,
             costs: vec![(o(1), Ref::Player(1), 0), (o(2), Ref::Player(1), 0)],
             can_pay: 0,
-            max_attackers: vec![u8::MAX],
+            max_attackers: vec![u32::MAX],
             barred: vec![],
-            alone: vec![],
             sacrifices: vec![land(o(1)), land(o(2))],
             groups: vec![],
         });
@@ -2173,11 +2191,10 @@ mod tests {
             most: 0,
             costs: vec![(o(1), Ref::Player(1), 0)],
             can_pay: 0,
-            max_attackers: vec![u8::MAX],
+            max_attackers: vec![u32::MAX],
             barred: vec![],
-            alone: vec![o(3)],
             sacrifices: vec![crate::AttackSacrificeObs { attacker: o(1), defender: Ref::Player(1), count: 1, candidates: vec![] }],
-            groups: vec![],
+            groups: vec![lone(o(3), &[o(3), o(1)])],
         });
         let m = Machine::new(&lone, &[]);
         assert!(!legal(&m, Token::of(Tok::Attack, o(3), Ref::Player(1), 0)));
@@ -2233,48 +2250,83 @@ mod tests {
         round_trip(&optional, &FactoredAnswer::Divided(vec![]));
     }
 
-    #[test]
-    fn trample_reaches_the_player_only_past_lethal_damage() {
-        // A 5-power trampler blocked by two creatures needing 2 and 1.
-        let a = ask(AskKind::AssignCombatDamage {
+    fn division(damage: u32, lethal: Vec<u32>, trample: bool) -> Ask {
+        ask(AskKind::AssignCombatDamage {
             divisions: vec![DivisionObs {
                 source: o(1),
                 banding: false,
-                damage: 5,
-                creatures: vec![o(2), o(3)],
-                lethal: vec![2, 1],
-                may_assign_to_defender: true,
+                damage,
+                creatures: (0..lethal.len() as u32).map(|i| o(2 + i)).collect(),
+                lethal,
+                may_assign_to_defender: trample,
                 defender: Ref::Player(1),
             }],
-        });
-        let mut m = Machine::new(&a, &[]);
-        assert_eq!(m.bound(), 5);
-        let to = |c: Ref, i: u32| Token::of(Tok::Damage, o(1), c, i);
-        assert!(!legal(&m, to(Ref::None, 2)));
-        m.choose_token(to(o(2), 0));
-        m.choose_token(to(o(3), 1));
-        assert!(!legal(&m, to(Ref::None, 2)));
-        m.choose_token(to(o(2), 0));
-        assert!(legal(&m, to(Ref::None, 2)));
-        m.choose_token(to(Ref::None, 2));
-        m.choose_token(to(Ref::None, 2));
+        })
+    }
+
+    fn kill(i: u32) -> Token {
+        Token::of(Tok::Damage, o(1), o(2 + i), i)
+    }
+
+    fn spare(i: u32) -> Token {
+        Token::of(Tok::No, o(1), o(2 + i), i)
+    }
+
+    #[test]
+    fn combat_damage_is_decided_a_blocker_at_a_time_and_trample_reaches_the_player_past_lethal_to_all() {
+        // A 5-power trampler blocked by two creatures needing 2 and 1: a step a blocker, never one a point.
+        let a = division(5, vec![2, 1], true);
+        assert_eq!(Machine::new(&a, &[]).bound(), 2);
+        let both = walk(&a, &[kill(0), kill(1)]);
+        assert_eq!(
+            both.answer(),
+            Some(&FactoredAnswer::Shares(vec![(o(1), Some(o(2)), 2), (o(1), Some(o(3)), 1), (o(1), None, 2)]))
+        );
+        // Sparing either keeps the rest off the player: it goes onto the one dealt lethal damage.
+        let first = walk(&a, &[kill(0), spare(1)]);
+        assert_eq!(first.answer(), Some(&FactoredAnswer::Shares(vec![(o(1), Some(o(2)), 5)])));
+        // Sparing the first, the second must die: 5 damage can't all stay under lethal (1 and 0).
+        let mut m = walk(&a, &[spare(0)]);
+        assert!(m.step().is_none(), "the second is no choice");
+        assert_eq!(m.answer(), Some(&FactoredAnswer::Shares(vec![(o(1), Some(o(3)), 5)])));
+        assert!(!m.choose_token(kill(1)));
+        for answer in [both.answer(), first.answer()] {
+            round_trip(&a, answer.unwrap());
+        }
+    }
+
+    #[test]
+    fn a_blocker_the_damage_cannot_kill_is_no_choice() {
+        // 3 damage, no trample, blockers needing 5 and 2: only the second can die.
+        let a = division(3, vec![5, 2], false);
+        let m = Machine::new(&a, &[]);
+        assert!(legal(&m, kill(1)) && legal(&m, spare(1)));
+        assert!(!m.step().unwrap().tokens.iter().any(|t| t.b == o(2)));
+        // Killed, the rest goes onto it; spared, all of it under lethal onto the first.
+        assert_eq!(walk(&a, &[kill(1)]).answer(), Some(&FactoredAnswer::Shares(vec![(o(1), Some(o(3)), 3)])));
+        assert_eq!(walk(&a, &[spare(1)]).answer(), Some(&FactoredAnswer::Shares(vec![(o(1), Some(o(2)), 3)])));
+    }
+
+    #[test]
+    fn enormous_damage_takes_a_step_a_blocker() {
+        // A creature with billions of power, its counters doubled turn after turn: as few steps as one with 3.
+        let a = division(4_000_000_000, vec![3, 4], true);
+        assert_eq!(Machine::new(&a, &[]).bound(), 2);
+        let m = walk(&a, &[kill(0), kill(1)]);
         assert_eq!(
             m.answer(),
-            Some(&FactoredAnswer::Shares(vec![
-                (o(1), Some(o(2)), 2),
-                (o(1), Some(o(3)), 1),
-                (o(1), None, 2)
-            ]))
+            Some(&FactoredAnswer::Shares(vec![(o(1), Some(o(2)), 3), (o(1), Some(o(3)), 4), (o(1), None, 3_999_999_993)]))
         );
-        round_trip(
-            &a,
-            &FactoredAnswer::Shares(vec![
-                (o(1), Some(o(2)), 2),
-                (o(1), Some(o(3)), 1),
-                (o(1), None, 2),
-            ]),
-        );
-        round_trip(&a, &FactoredAnswer::Shares(vec![(o(1), Some(o(3)), 5)]));
+    }
+
+    #[test]
+    fn any_division_decomposes_into_which_blockers_die() {
+        // A person's 1 and 4 against needs of 2 and 1: the first spared, the second dealt lethal (no choice then).
+        let a = division(5, vec![2, 1], true);
+        let given = FactoredAnswer::Shares(vec![(o(1), Some(o(2)), 1), (o(1), Some(o(3)), 4)]);
+        let tokens = decompose(&a, &[], &given).unwrap();
+        assert_eq!(tokens, vec![spare(0)]);
+        assert_eq!(walk(&a, &tokens).answer(), Some(&FactoredAnswer::Shares(vec![(o(1), Some(o(3)), 5)])));
     }
 
     #[test]
@@ -2286,13 +2338,13 @@ mod tests {
                 DestinationObs {
                     kind: 0,
                     min: 0,
-                    max: 255,
+                    max: u32::MAX,
                     eligible: vec![true, true],
                 },
                 DestinationObs {
                     kind: 1,
                     min: 0,
-                    max: 255,
+                    max: u32::MAX,
                     eligible: vec![true, true],
                 },
             ],
@@ -2320,7 +2372,7 @@ mod tests {
                 DestinationObs {
                     kind: 2,
                     min: 0,
-                    max: 255,
+                    max: u32::MAX,
                     eligible: vec![true, true, true],
                 },
             ],
@@ -2485,8 +2537,35 @@ mod tests {
             affordable: vec![],
             additional_cost: false,
             repeat: false,
+            pawprints: vec![],
         });
         round_trip(&modes, &FactoredAnswer::Modes(vec![2]));
         round_trip(&modes, &FactoredAnswer::Modes(vec![2, 0]));
+    }
+
+    #[test]
+    fn pawprint_modes_stop_at_their_budget() {
+        // A Season (CR 700.2i): {P}, {P}{P}, {P}{P}{P}, up to five {P} worth, the same mode again, none at all.
+        let a = ask(AskKind::ChooseModes {
+            labels: vec![],
+            eligible: vec![0, 1, 2],
+            count: 0,
+            at_most: 5,
+            affordable: vec![],
+            additional_cost: false,
+            repeat: true,
+            pawprints: vec![1, 2, 3],
+        });
+        let mut m = Machine::new(&a, &[]);
+        assert!(legal(&m, Token::new(Tok::Done)), "none is a choice");
+        m.choose_token(Token::n(Tok::Mode, 2));
+        assert!(legal(&m, Token::n(Tok::Mode, 1)));
+        assert!(!legal(&m, Token::n(Tok::Mode, 2)), "3 + 3 is over five");
+        m.choose_token(Token::n(Tok::Mode, 0));
+        assert!(!legal(&m, Token::n(Tok::Mode, 1)), "4 + 2 is over five");
+        assert!(legal(&m, Token::n(Tok::Mode, 0)));
+        round_trip(&a, &FactoredAnswer::Modes(vec![2, 1]));
+        round_trip(&a, &FactoredAnswer::Modes(vec![0, 0, 0, 0, 0]));
+        round_trip(&a, &FactoredAnswer::Modes(vec![]));
     }
 }

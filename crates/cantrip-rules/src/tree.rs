@@ -7,9 +7,12 @@
 //! The game holds one working state and moves it through the tree as a checkout does: undo up to the common ancestor,
 //! redo down to the target. For the nodes on the current path, the writes are the working state's own journal and the
 //! events its own history, so nothing about them is copied; a node keeps its writes and events itself only while the
-//! working state is off it. Going up undoes each write and keeps the entry that redoes it; going down applies those and
-//! puts the original entries back on the journal. Answering a question a node already has an answer for moves to that
+//! working state is off it, and of its writes only the entries that redo them. Going up undoes each write and keeps
+//! the entry that redoes it; going down applies those and journals for each the entry that undoes it again
+//! (`GameState::step_back`, `step_forward`). Answering a question a node already has an answer for moves to that
 //! child instead of playing it out again.
+//!
+//! Nodes are only ever added, but a search may let go of what the ones it will not go back to hold (`Tree::prune`).
 
 use cantrip_api::*;
 use cantrip_state::{Mark, Undo};
@@ -22,10 +25,11 @@ impl NodeId {
     pub const ROOT: NodeId = NodeId(0);
 }
 
-/// What a node holds while the working state is not on it: its writes, the entries that redo them, its events.
+/// What a node holds while the working state is not on it: the entries that redo its writes, and its events. The
+/// entries that undo them are no part of it: each is what its redo entry's inverse is where it is applied, and a
+/// search's tree is nearly all nodes off the path.
 #[derive(Clone, Debug, Default)]
 struct Away {
-    undos: Vec<Undo>,
     redos: Vec<Undo>,
     events: Vec<Record>,
 }
@@ -136,6 +140,39 @@ impl Tree {
         id
     }
 
+    /// Lets go of every node that is not on the way from the root to one of `keep`: what they hold (the entries that
+    /// redo their writes, their events, their answers) is freed, and none is its parent's child any more, so its
+    /// answer given there again is played out again, as it was. For a search that will never go back to them: a kept
+    /// tree re-rooted, whose lines under the answers not taken would otherwise be held for the rest of the game. Ids
+    /// are not reused, so a node let go keeps its place. The nodes let go.
+    pub(crate) fn prune(&mut self, keep: &[NodeId]) -> usize {
+        let mut kept = vec![false; self.nodes.len()];
+        for &node in keep {
+            let mut at = Some(node);
+            while let Some(n) = at {
+                let i = self.ix(n);
+                if std::mem::replace(&mut kept[i], true) {
+                    break;
+                }
+                at = self.nodes[i].parent;
+            }
+        }
+        let first = self.first;
+        let mut gone = 0;
+        for i in 0..self.nodes.len() {
+            if kept[i] {
+                self.nodes[i].children.retain(|c| kept[(c.0 - first) as usize]);
+            } else if self.nodes[i].answer.is_some() {
+                let n = &mut self.nodes[i];
+                n.away = None;
+                n.answer = None;
+                n.children = Vec::new();
+                gone += 1;
+            }
+        }
+        gone
+    }
+
     pub(crate) fn start(&self, node: NodeId) -> (Mark, usize) {
         self.nodes[self.ix(node)].start
     }
@@ -157,15 +194,15 @@ impl Tree {
         }
     }
 
-    pub(crate) fn put_away(&mut self, node: NodeId, undos: Vec<Undo>, redos: Vec<Undo>, events: Vec<Record>) {
+    pub(crate) fn put_away(&mut self, node: NodeId, redos: Vec<Undo>, events: Vec<Record>) {
         let i = self.ix(node);
-        self.nodes[i].away = Some(Away { undos, redos, events });
+        self.nodes[i].away = Some(Away { redos, events });
     }
 
-    pub(crate) fn take_back(&mut self, node: NodeId) -> (Vec<Undo>, Vec<Undo>, Vec<Record>) {
+    pub(crate) fn take_back(&mut self, node: NodeId) -> (Vec<Undo>, Vec<Record>) {
         let i = self.ix(node);
         let away = self.nodes[i].away.take().expect("a node off the path holds its writes");
-        (away.undos, away.redos, away.events)
+        (away.redos, away.events)
     }
 }
 

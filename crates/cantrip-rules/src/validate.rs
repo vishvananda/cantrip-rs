@@ -14,7 +14,8 @@ fn distinct<T: PartialEq>(items: &[T]) -> bool {
     items.iter().enumerate().all(|(i, a)| items[..i].iter().all(|b| b != a))
 }
 
-fn fits(option: &ActionOption, action: &Action) -> bool {
+/// Whether `action` is `option` taken: the same action of the same source, with only what the option offers.
+pub(crate) fn fits(option: &ActionOption, action: &Action) -> bool {
     if option.kind != action.kind || option.source != action.source || option.index != action.index {
         return false;
     }
@@ -23,8 +24,9 @@ fn fits(option: &ActionOption, action: &Action) -> bool {
         return false;
     }
     // Restricted mana is a kind of its own (CR 106.6): spending it is answered with its restriction. So is the mana each
-    // "when that mana is spent" ability rides (CR 603.7a): answered with its rider.
-    if option.kind == ActionKind::AssignMana && (option.mana != action.mana || option.restriction != action.restriction || option.snow != action.snow || option.pay_snow != action.pay_snow || option.rider != action.rider) {
+    // "when that mana is spent" ability rides (CR 603.7a): answered with its rider. Mana spent as though it were another type
+    // (CR 609.4b) is answered with that type.
+    if option.kind == ActionKind::AssignMana && (option.mana != action.mana || option.restriction != action.restriction || option.snow != action.snow || option.pay_snow != action.pay_snow || option.rider != action.rider || option.spend_as != action.spend_as) {
         return false;
     }
     match action.color {
@@ -59,7 +61,7 @@ pub fn distribution_problem(cards: &[ObjectId], destinations: &[Destination], pl
     let mut placed: Vec<ObjectId> = Vec::new();
     for (i, (d, p)) in destinations.iter().zip(placements).enumerate() {
         let n = p.len();
-        if n < d.min as usize || (d.max != u8::MAX && n > d.max as usize) {
+        if n < d.min as usize || (d.max != u32::MAX && n > d.max as usize) {
             return Some(format!("destination {i} takes from {} to {}, not {n}", d.min, d.max));
         }
         for card in p {
@@ -169,8 +171,8 @@ pub fn selection_verdict(game: &Game, request: &Request, selected: &[ObjectId]) 
         // Collect evidence (CR 701.59a): total mana value `minimum` or more; or total mana symbols of a color, as Baron Helmut
         // Zemo's cost counts them.
         RequestKind::CollectEvidence { cards, values, minimum, .. } => {
-            let total: u32 = selected.iter().filter_map(|c| cards.iter().position(|x| x == c)).map(|i| u32::from(values[i])).sum();
-            (cards.clone(), Verdict { complete: among(cards) && total >= u32::from(*minimum), addable: unchosen(cards) })
+            let total: u32 = selected.iter().filter_map(|c| cards.iter().position(|x| x == c)).map(|i| values[i]).sum();
+            (cards.clone(), Verdict { complete: among(cards) && total >= *minimum, addable: unchosen(cards) })
         }
         // Craft's materials (CR 702.167a): `minimum` to `maximum` of them.
         RequestKind::Craft { cards, minimum, maximum, .. } => {
@@ -198,7 +200,8 @@ pub fn check(game: &Game, request: &Request, answer: &Answer) -> Result<(), Reje
         (RequestKind::Priority { .. }, Answer::Pass) => Ok(()),
         (RequestKind::Priority { options }, Answer::Act(action))
         | (RequestKind::PayCosts { options, .. }, Answer::Act(action))
-        | (RequestKind::UnlessPays { options, .. }, Answer::Act(action)) => {
+        | (RequestKind::UnlessPays { options, .. }, Answer::Act(action))
+        | (RequestKind::ActivateManaAbility { options, .. }, Answer::Act(action)) => {
             if options.iter().any(|o| fits(o, action)) { Ok(()) } else { no("that action is not one of the options") }
         }
         (RequestKind::PayCosts { announcing: true, most, least, .. }, Answer::Announce(value)) => {
@@ -235,10 +238,16 @@ pub fn check(game: &Game, request: &Request, answer: &Answer) -> Result<(), Reje
                 Ok(())
             }
         }
-        (RequestKind::ChooseModes { eligible, count, at_most, repeat, .. }, Answer::Modes(modes)) => {
+        (RequestKind::ChooseModes { eligible, count, at_most, repeat, pawprints, .. }, Answer::Modes(modes)) => {
             let most = (*at_most).max(*count) as usize;
+            // With pawprints the modes' pawprints together are at most `at_most`, however many modes that is (CR 700.2i).
+            let size = if pawprints.is_empty() {
+                modes.len()
+            } else {
+                modes.iter().map(|&m| pawprints.get(usize::from(m)).map_or(usize::MAX / 256, |&w| usize::from(w))).sum()
+            };
             if modes.len() >= *count as usize
-                && modes.len() <= most
+                && size <= most
                 && (*repeat || distinct(modes))
                 && modes.iter().all(|m| eligible.contains(m))
             {
@@ -248,7 +257,7 @@ pub fn check(game: &Game, request: &Request, answer: &Answer) -> Result<(), Reje
             }
         }
         (RequestKind::ChooseColors { choices, count, .. }, Answer::Colors(colors)) => {
-            if colors.len() == usize::from(*count) && colors.iter().all(|c| choices.has(*c)) {
+            if colors.len() == *count as usize && colors.iter().all(|c| choices.has(*c)) {
                 Ok(())
             } else {
                 no("not a choice of the colors offered")
@@ -314,18 +323,18 @@ pub fn check(game: &Game, request: &Request, answer: &Answer) -> Result<(), Reje
             }
             if *up_to {
                 // "Up to" (CR 608.2d): none at all is a choice, more than the number is not.
-                if sum > *total as u32 { no(format!("{sum} counters removed, up to {total} allowed")) } else { Ok(()) }
-            } else if sum != *total as u32 {
+                if sum > *total { no(format!("{sum} counters removed, up to {total} allowed")) } else { Ok(()) }
+            } else if sum != *total {
                 no(format!("{sum} counters removed, {total} wanted (CR 118.3)"))
             } else {
                 Ok(())
             }
         }
         (RequestKind::CollectEvidence { cards, values, minimum, .. }, Answer::Cards(chosen)) => {
-            let total: u32 = chosen.iter().filter_map(|c| cards.iter().position(|x| x == c)).map(|i| values[i] as u32).sum();
+            let total: u32 = chosen.iter().filter_map(|c| cards.iter().position(|x| x == c)).map(|i| values[i]).sum();
             if !distinct(chosen) || !chosen.iter().all(|c| cards.contains(c)) {
                 no("not among the cards that may be exiled")
-            } else if total < *minimum as u32 {
+            } else if total < *minimum {
                 no(format!("total {total}, {minimum} needed"))
             } else {
                 Ok(())

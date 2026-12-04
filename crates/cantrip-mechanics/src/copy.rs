@@ -90,6 +90,17 @@ pub fn enter_as_copy_of_creature_you_control(
     enter_as_copy_of_one_you_control(g, entry, |c| c.is(CardType::Creature), exception)
 }
 
+/// "You may have this creature enter as a copy of a creature you control, except it's a Shapeshifter Rogue in addition to its
+/// other types" (CR 614.1c, 707.2, 707.9): `enter_as_copy_of_creature_you_control` with the added types, which become part of the
+/// copy's own copiable values, on top of the copied creature's own and any copy exceptions already in them (CR 707.9b). Use it as
+/// `CardDef::enters_as_copy`. Glasspool Mimic and Visage Bandit print it.
+pub fn enter_as_copy_of_creature_you_control_and_a_shapeshifter_rogue(g: &mut dyn Game, entry: &mut Entering) -> Result<(), Suspend> {
+    enter_as_copy_of_creature_you_control(g, entry, |_, mut copy| {
+        copy.extra_subtypes = copy.extra_subtypes.with(Subtype::Shapeshifter).with(Subtype::Rogue);
+        copy
+    })
+}
+
 /// What a land that may "enter tapped as a copy" asks: entering as a copy is entering tapped, so the question says both.
 const ENTER_TAPPED_AS_A_COPY: Question = Question::new(
     "CopyAsEnters",
@@ -138,7 +149,7 @@ pub fn choose_copy_of_one_of(
     let chosen = if candidates.len() == 1 {
         candidates[0]
     } else {
-        let ask = RequestKind::ChooseTarget { replacing: None, label: "", slot_player: None, together: None,
+        let ask = RequestKind::ChooseTarget { replacing: None, ability: None, label: "", slot_player: None, together: None,
             source: entering,
             purpose: Purpose::CopyWhich,
             candidates: candidates.iter().map(|&id| Target::Object(id)).collect(),
@@ -155,25 +166,28 @@ pub fn choose_copy_of_one_of(
     Ok(Some(chosen))
 }
 
-/// The intervening "if it isn't a token" of "When this creature dies, if it isn't a token, create a token that's a copy
-/// of it" (CR 603.4, 111.7): judged on the creature as it last existed on the battlefield (CR 603.10a). Use as
-/// `TriggeredDef::condition` of a dies ability, which looks back. Sphinx of False Conclusions and Vaultborn Tyrant print it.
+/// The intervening "if it isn't a token" of "When this creature dies / enters, if it isn't a token, create [tokens that are]
+/// copies of it" (CR 603.4, 111.7): of a dies ability, which looks back, judged on the creature as it last existed on the
+/// battlefield (CR 603.10a); of an enters ability, on the permanent as it is, or as it last was if it has left. Use as
+/// `TriggeredDef::condition`. Sphinx of False Conclusions and Vaultborn Tyrant (dies), Gruff Triplets and The Notary Hobbits
+/// (enters) print it.
 pub fn not_a_token(q: &dyn Query, asker: &Asker) -> bool {
     !q.obj(asker.source).token
 }
 
-/// "Create a token that's a copy of it" (CR 707.2, 111.1) for the ability's controller: the copiable values of the
-/// ability's object as it last existed, with `exception` applied for the copy's exceptions (CR 707.9b), as
-/// `enter_as_copy` takes them. Sphinx of False Conclusions copies as is; Vaultborn Tyrant's copy is an artifact in
-/// addition to its other types.
-pub fn create_token_copy_of_it(
-    g: &mut dyn Game,
-    item: &StackItem,
-    exception: fn(&dyn Query, Copiable) -> Copiable,
-) -> Result<(), Suspend> {
+/// "Create a token that's a copy of it" (CR 707.2, 111.1) for the ability's controller: `create_token_copies_of_it` once. Sphinx of
+/// False Conclusions copies as is; Vaultborn Tyrant's copy is an artifact in addition to its other types.
+pub fn create_token_copy_of_it(g: &mut dyn Game, item: &StackItem, exception: fn(&dyn Query, Copiable) -> Copiable) -> Result<(), Suspend> {
+    create_token_copies_of_it(g, item, 1, exception)
+}
+
+/// "Create `count` tokens that are copies of it" (CR 707.2, 111.1) for the ability's controller, all at once: the copiable values of
+/// the ability's object as it last existed (CR 608.2h), with `exception` applied for the copies' exceptions (CR 707.9b), as
+/// `enter_as_copy` takes them. Gruff Triplets copies as is; The Notary Hobbits' copies aren't legendary.
+pub fn create_token_copies_of_it(g: &mut dyn Game, item: &StackItem, count: u32, exception: fn(&dyn Query, Copiable) -> Copiable) -> Result<(), Suspend> {
     let values = g.copiable_values(item.object);
     let values = exception(g, values);
-    g.create_token_copies_of(values, item.controller, 1)?;
+    g.create_token_copies_of(values, item.controller, count)?;
     Ok(())
 }
 
@@ -221,17 +235,29 @@ pub fn may_cast_a_copy_without_paying(g: &mut dyn Game, player: PlayerId, of: Ob
     Ok(())
 }
 
+/// "Exile target [card]. Copy it. You may cast the copy without paying its mana cost" (CR 400.7, 707.12, 608.2g): the first target is
+/// exiled (a new object) and "it" is the card in exile, copied there and cast as `may_cast_a_copy_without_paying` says. With the
+/// target gone, or none chosen ("up to one"), nothing is exiled or copied (CR 608.2b). Shiko, Paragon of the Way, Roving Actuator and
+/// Reenact the Crime print it.
+pub fn exile_first_target_and_may_cast_a_copy_without_paying(g: &mut dyn Game, item: &StackItem) -> Result<(), Suspend> {
+    let Some(card) = crate::targets::object(g, item, 0) else { return Ok(()) };
+    let exiled = g.exile(card);
+    may_cast_a_copy_without_paying(g, item.controller, exiled)
+}
+
 /// "Copy it. You may cast the copy" (CR 707.12, 608.2g): `may_cast_a_copy_without_paying` with every cost paid (CR 601.2f-h), its mana
 /// cost or an alternative cost it has, and an {X} chosen as it is cast. It is cast as the effect resolves or not at all; a copy not
-/// cast ceases to exist in exile (CR 707.10a, 704.5e). Founding the Third Path's chapter III and Demilich print it.
-pub fn may_cast_a_copy_paying_costs(g: &mut dyn Game, player: PlayerId, of: ObjectId) -> Result<(), Suspend> {
+/// cast ceases to exist in exile (CR 707.10a, 704.5e). Whether the copy was cast comes back, for an "if you do" (CR 608.2c): false
+/// when it could not be cast, was declined or the player gave the cast up (CR 733.1). Founding the Third Path's chapter III, Q,
+/// Stacking the Deck and Kaervek, the Punisher print it.
+pub fn may_cast_a_copy_paying_costs(g: &mut dyn Game, player: PlayerId, of: ObjectId) -> Result<bool, Suspend> {
     let copy = g.create_copy_in_exile(of, player);
     if g.could_cast_during_resolution_by(copy, player) && g.ask(player, RequestKind::May { source: copy, purpose: Purpose::Cast })? == Answer::Yes {
         let ways = g.cast_ways_during_resolution_by(copy, player);
         let way = crate::choose::cast_way(g, player, copy, ways)?.map(|w| w.way);
-        g.cast_during_resolution_as(copy, CastTerms { instead: None, way, caster: Some(player), ..CastTerms::default() })?;
+        return g.cast_during_resolution_as(copy, CastTerms { instead: None, way, caster: Some(player), ..CastTerms::default() });
     }
-    Ok(())
+    Ok(false)
 }
 
 /// "Create a token that's a copy of target [permanent]" (CR 707.2, 111.1): the copiable values of the first target, for
@@ -265,28 +291,31 @@ pub fn create_hasty_token_copy_sacrificed_at_end_step(g: &mut dyn Game, item: &S
     Ok(())
 }
 
-/// "Create a token that's a copy of [it]. That token gains haste. Sacrifice it at the beginning of the next end step." (CR 707.2,
-/// 613.1f, 603.7c): the token copies `of` as it is now, and its haste is a separate effect on the token (CR 611.2a), not a copiable
-/// value, so a copy of the token doesn't have it (unlike `create_hasty_token_copy_sacrificed_at_end_step`'s exception). Each
-/// sentence ends where the text's does (CR 608.2c). The delayed ability is the `delayed` list's ability number `ability` of the
-/// resolving ability's card, `SACRIFICE_IT_AT_END_STEP`, about every token made (CR 603.7c). Chrome Dome and Blastoneuron
-/// print it.
-pub fn create_token_copy_with_haste_sacrificed_at_end_step(g: &mut dyn Game, item: &StackItem, of: ObjectId, ability: u8) -> Result<(), Suspend> {
-    let tokens = create_token_copy_with_haste(g, item, of)?;
+/// "Create a token that's a copy of [it][, except ...]. That token gains haste[ until end of turn]. Sacrifice it at the beginning of
+/// the next end step." (CR 707.2, 707.9b, 613.1f, 603.7c): the token has the copiable `values` (what it copies as it is now, with any
+/// exception the text states), and its haste is a separate effect on the token lasting `haste` (CR 611.2a), not a copiable value, so a
+/// copy of the token doesn't have it (unlike `create_hasty_token_copy_sacrificed_at_end_step`'s exception). Each sentence ends where
+/// the text's does (CR 608.2c). The delayed ability is the `delayed` list's ability number `ability` of the resolving ability's card,
+/// `SACRIFICE_IT_AT_END_STEP`, about every token made (CR 603.7c). Chrome Dome and Blastoneuron (haste with no duration), Gray and
+/// Adira, Forever Joined (except it isn't legendary) and Molten Duplication (except it's an artifact in addition to its other types;
+/// both until end of turn) print it.
+pub fn create_token_copy_with_haste_sacrificed_at_end_step(g: &mut dyn Game, item: &StackItem, values: Copiable, haste: Duration, ability: u8) -> Result<(), Suspend> {
+    let tokens = create_token_copy_with_haste(g, item, values, haste)?;
     crate::delayed::at_next_end_step_about(g, item, ability, &tokens);
     Ok(())
 }
 
-/// "Create a token that's a copy of [it]. It gains haste." (CR 707.2, 613.1f, 611.2a): the token copies `of` as it is now, and its
-/// haste is a separate effect on the token, not a copiable value. Each sentence ends where the text's does (CR 608.2c). The tokens
-/// made (a replacement may make more), for what the rest of the text does to them. Chrome Dome, Blastoneuron and Esper Terra print it.
-pub fn create_token_copy_with_haste(g: &mut dyn Game, item: &StackItem, of: ObjectId) -> Result<Vec<ObjectId>, Suspend> {
-    let tokens = g.create_token_copies(of, item.controller, 1)?;
+/// "Create a token that's a copy of [it][, except ...]. It gains haste[ until end of turn]." (CR 707.2, 707.9b, 613.1f, 611.2a): the
+/// token has the copiable `values`, and its haste is a separate effect on the token lasting `haste`, not a copiable value. Each
+/// sentence ends where the text's does (CR 608.2c). The tokens made (a replacement may make more), for what the rest of the text does
+/// to them. Chrome Dome, Blastoneuron, Esper Terra, Gray and Adira, Forever Joined and Molten Duplication print it.
+pub fn create_token_copy_with_haste(g: &mut dyn Game, item: &StackItem, values: Copiable, haste: Duration) -> Result<Vec<ObjectId>, Suspend> {
+    let tokens = g.create_token_copies_of(values, item.controller, 1)?;
     g.end_sentence();
     // "That token gains haste" is one instruction, applying to every token made (CR 608.2c).
     g.one_instruction(&mut |g| {
         for &token in &tokens {
-            crate::effects::gain_haste(g, item.object, token);
+            g.add_effect(item.object, token, EffectKind::AddKeywords(Keywords::of(&[Keyword::Haste])), haste);
         }
         Ok(())
     })?;
@@ -370,3 +399,15 @@ pub const COPY_IT_THE_NEXT_INSTANT_OR_SORCERY_YOU_CAST: AbilityDef = triggered(
     copy_the_cast_spell,
     "When you next cast an instant or sorcery spell this turn, copy it. You may choose new targets for the copy.",
 );
+
+/// "[These permanents] become copies of it [for `duration`]" (CR 707.2, 611.2c): every one of `permanents` becomes a copy of
+/// `values`, the copiable values of the object they copy, as one instruction. `source` is the spell or ability doing it. The set is
+/// fixed as the effect begins (CR 611.2c), each keeps its own counters and effects that are no copiable value (CR 613.1). Naga
+/// Fleshcrafter's other creatures and Niko, Light of Hope's Shards print it.
+pub fn become_copies(g: &mut dyn Game, source: ObjectId, permanents: &[ObjectId], values: Copiable, duration: Duration) {
+    instruction(g, |g| {
+        for &permanent in permanents {
+            g.become_copy(source, permanent, values, duration);
+        }
+    });
+}

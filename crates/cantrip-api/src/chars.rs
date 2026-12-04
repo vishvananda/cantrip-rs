@@ -101,22 +101,44 @@ pub fn current_words(state: &GameState, id: ObjectId) -> Words {
     words
 }
 
-/// Text changes on a permanent spell carry to the permanent it becomes
-/// (CR 400.7a). Other old-zone text changes do not affect the new object.
-/// Shared with the native prospective-entry projection (CR 614.12).
-pub fn text_change_carries(from: Zone, kind: EffectKind) -> bool {
-    from.is(ZoneKind::Stack) && matches!(kind, EffectKind::ChangeText { .. })
+/// Whether `id`, about to enter the battlefield, is a permanent spell becoming the permanent it becomes as it resolves
+/// (CR 608.3), whose effects on it are those that permanent keeps (CR 400.7a):
+/// - a card's spell on the stack whose own resolution is under way (a `FrameKind::Resolve` of its stack item in the agenda,
+///   on the stack still or just taken off it): a permanent spell resolving (CR 608.3a), a bestowed Aura spell that
+///   resolves as a creature spell (CR 702.103e, 608.3b), a mutating spell that does not merge (CR 608.3b). Not a spell
+///   an effect puts onto the battlefield from the stack (Desertion's), a new object that keeps none of them (CR 400.7);
+/// - or the token a copy of a permanent spell becomes (CR 608.3f), not yet in any zone, which the copy's effects were carried
+///   to as it was made (`ops::create_tokens_entering`, for `ops::resolve_copy_as_token` alone): no other effect can name an
+///   object not yet made (CR 611.2c), so a token an effect creates has none.
+///
+/// The one answer for whatever judges or makes the entering object: the carry (`ops::move_together`), the projection
+/// (`ops::as_it_would_exist`), its guards, and `words_for_entry`.
+pub fn enters_as_spell(state: &GameState, id: ObjectId) -> bool {
+    let obj = state.obj(id);
+    if obj.token {
+        return obj.zone.is(ZoneKind::Gone);
+    }
+    if !obj.zone.is(ZoneKind::Stack) {
+        return false;
+    }
+    // Its stack item: on the stack, or the last it had there if its resolution has taken it off (`GameState::left_stack`).
+    let item = state.stack.iter().find(|i| i.kind == StackKind::Spell && i.object == id).or_else(|| state.left_stack(id));
+    item.is_some_and(|item| state.agenda.iter().any(|frame| matches!(frame.kind, FrameKind::Resolve { serial } if serial == item.serial)))
 }
 
-/// The words of the permanent as it would enter: its prospective copy values,
-/// then the spell's applicable text changes, never its old copy's words twice.
+/// The words of the permanent as it would enter: its prospective copy values, then the text changes it carries as a
+/// permanent spell (CR 400.7a, `enters_as_spell`), as every effect that changes its characteristics carries
+/// (`ops::carry_effects`), never its old copy's words twice. Other old-zone text changes do not affect the new object.
 pub fn words_for_entry(state: &GameState, entering: &crate::Entering) -> Words {
     let obj = state.obj(entering.object);
     let mut words = if obj.face_down_values().is_some() { Words::NONE }
         else { entering.copy.or(obj.copy).map_or(Words::NONE, |c| c.words) };
+    if state.effects.is_empty() || !enters_as_spell(state, entering.object) {
+        return words;
+    }
     for effect in &state.effects {
-        if effect.affected == entering.object && text_change_carries(obj.zone, effect.kind)
-            && let EffectKind::ChangeText { from, to } = effect.kind
+        if let EffectKind::ChangeText { from, to } = effect.kind
+            && effect.affected == entering.object
         {
             words = words.changed(from, to);
         }
@@ -139,30 +161,39 @@ pub fn token_values(def: &CardDef, card: CardId, words: Words) -> Option<Copiabl
 
 thread_local! {
     /// While the layers work out which object put each ability of one object's there (`noting_lent`): the abilities a
-    /// physical donor lent it (`Chars::grant_ability_from`), by the characteristics they went into, their slot and the donor.
-    static LENT: std::cell::RefCell<Option<Vec<(usize, usize, ObjectId)>>> = const { std::cell::RefCell::new(None) };
+    /// physical donor lent it (`Chars::grant_ability_lent`), by the characteristics they went into, their slot and the
+    /// lending.
+    static LENT: std::cell::RefCell<Option<Vec<(usize, usize, Lent)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Runs `f`, noting which slots of the characteristics at `chars` (an address) an ability lent by a physical donor filled
-/// (`Chars::grant_ability_from`), with the donor: what the layers keep in the acquisition key of an ability another object
-/// lent (CR 607.5, Agatha's Soul Cauldron), read only while they work it out, so no characteristics carry it.
-pub fn noting_lent(chars: usize, f: impl FnOnce()) -> Vec<(usize, ObjectId)> {
+/// (`Chars::grant_ability_lent`), with the lending: what the layers keep in the acquisition of an ability another object
+/// lent (`Acquired::lent`, CR 607.5: Agatha's Soul Cauldron, Koh, the Face Stealer), read only while they work it out, so
+/// no characteristics carry it.
+pub fn noting_lent(chars: usize, f: impl FnOnce()) -> Vec<(usize, Lent)> {
     let outer = LENT.with(|l| l.replace(Some(Vec::new())));
     f();
     let lent = LENT.with(|l| l.replace(outer)).unwrap_or_default();
-    lent.into_iter().filter(|&(at, _, _)| at == chars).map(|(_, slot, origin)| (slot, origin)).collect()
+    lent.into_iter().filter(|&(at, _, _)| at == chars).map(|(_, slot, lent)| (slot, lent)).collect()
 }
 
 impl Chars {
-    /// Gives one ability with its physical donor, preserving equal definitions as independent instances.
+    /// Gives one ability with its physical donor, lent for as long as that object exists (`Lent::of`), preserving equal
+    /// definitions as independent instances.
     pub fn grant_ability_from(&mut self, ability: AbilityRef, origin: ObjectId) {
+        self.grant_ability_lent(ability, Lent::of(origin));
+    }
+
+    /// Gives one ability another object lends (`Lent`): an instance of its own (CR 113.2c), and with the other abilities of
+    /// the same lending, a linked group of its own (CR 607.5). With every slot taken it is given no more.
+    pub fn grant_ability_lent(&mut self, ability: AbilityRef, lent: Lent) {
         if let Some(slot) = self.abilities.iter().position(Option::is_none) {
             self.abilities[slot] = Some(ability);
-            if origin != ObjectId::NONE {
+            if lent.is_some() {
                 let at = self as *const Chars as usize;
                 LENT.with(|l| {
-                    if let Some(lent) = l.borrow_mut().as_mut() {
-                        lent.push((at, slot, origin));
+                    if let Some(noted) = l.borrow_mut().as_mut() {
+                        noted.push((at, slot, lent));
                     }
                 });
             }

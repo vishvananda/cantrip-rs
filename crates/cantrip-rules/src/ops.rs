@@ -38,8 +38,10 @@ pub(crate) fn commit_crime(cx: &mut Cx, player: PlayerId, by: ObjectId, targets:
 /// instances of the word "target" (CR 115.3) becomes the target of that spell or ability once, not once per instance, so a
 /// ward or "whenever this becomes the target" ability triggers once for it. Called as a spell is cast, an ability activated
 /// or put on the stack, a copy put on the stack (CR 707.10) and targets changed or chosen anew (CR 115.7), with that
-/// procedure's targets; an empty slot (`Target::None`) is no target.
-pub(crate) fn became_targets(cx: &mut Cx, targets: impl IntoIterator<Item = Target>, by: ObjectId, controller: PlayerId, ability: bool) {
+/// procedure's targets; an empty slot (`Target::None`) is no target. `item` is the spell or ability on the stack: each event
+/// names it by its stack serial as well as its object, so "that spell or ability" is that very item (CR 702.21a).
+pub(crate) fn became_targets(cx: &mut Cx, targets: impl IntoIterator<Item = Target>, item: &StackItem) {
+    let (by, controller, ability, serial) = (item.object, item.controller, item.kind != StackKind::Spell, item.serial);
     // The first few in place, any past them in a list made only when there are that many.
     let mut seen = [Target::None; cantrip_state::INLINE_TARGETS];
     let mut more: Vec<Target> = Vec::new();
@@ -54,7 +56,7 @@ pub(crate) fn became_targets(cx: &mut Cx, targets: impl IntoIterator<Item = Targ
         } else {
             more.push(target);
         }
-        cx.emit(Event::BecameTarget { target, by, controller, ability });
+        cx.emit(Event::BecameTarget { target, by, controller, ability, serial });
     }
 }
 
@@ -92,7 +94,10 @@ pub struct Moving {
     /// A spell leaving the stack, its own replacements of that move (`ZoneChange::flashback`, `ZoneChange::exile_instead`):
     /// set by the spell's leaving (`resolve::leave_stack`, `resolve::send_spell`).
     pub flashback: bool,
-    pub exile_instead: ExileInstead,
+    pub exile_instead: ExileInsteads,
+    /// A spell countered by an instruction that puts it elsewhere instead of its owner's graveyard (`ZoneChange::countered_to`):
+    /// set by `resolve::counter_to`, whose move is to the graveyard.
+    pub countered_to: Option<CounterTo>,
     /// A spell resolving, the rules' own "instead of putting it into its owner's graveyard as it resolves" that it is subject
     /// to (`ZoneChange::adventure`, `omen`, `rebound`): set by `resolve::leave_stack`.
     pub adventure: bool,
@@ -107,7 +112,7 @@ pub struct Moving {
 
 impl Moving {
     pub fn to(id: ObjectId, to: Zone) -> Moving {
-        Moving { id, to, entering: None, put_by: PutBy::Current, reason: None, revealed: false, pays_characteristic: false, flashback: false, exile_instead: ExileInstead::Never, adventure: false, omen: false, rebound: false, destroy: false, aura_host_left: None }
+        Moving { id, to, entering: None, put_by: PutBy::Current, reason: None, revealed: false, pays_characteristic: false, flashback: false, exile_instead: ExileInsteads::NONE, countered_to: None, adventure: false, omen: false, rebound: false, destroy: false, aura_host_left: None }
     }
 }
 
@@ -132,7 +137,7 @@ struct Plan {
     seen_by_all: bool,
     /// A merged permanent leaving the battlefield (CR 730.3): each of its components, and where its card components go if it
     /// is a token a replacement effect for cards alone would have moved elsewhere (CR 730.3e).
-    components: Option<(Vec<crate::merge::Component>, Option<(Zone, Option<Linked>)>)>,
+    components: Option<(Vec<crate::merge::Component>, Option<(Zone, Option<Linked>, ObjectId)>)>,
 }
 
 /// Whether every player can see `id` as it moves now (CR 603.10a: "an object that all players can see"), the instruction
@@ -206,8 +211,8 @@ fn seen_by_all_in(g: &crate::Game, id: ObjectId, revealed_by_move: bool) -> bool
             revealed_by_move
                 || effect_reveals(g).contains(&id)
                 || (o.zone.is(ZoneKind::Library)
-                    && crate::library_visibility::reveals(g, o.owner)
-                    && crate::library_visibility::top(g, o.owner) == Some(id))
+                    && crate::library_visibility::top(g, o.owner) == Some(id)
+                    && crate::library_visibility::reveals(g, o.owner))
                 || (o.zone.is(ZoneKind::Hand) && crate::hand_visibility::revealed(g, g.cards, id))
                 || s.stack.iter().any(|i| match i.kind {
                     // The cards its cost or announcement revealed are among the objects its cost chose (`StackItem::members`):
@@ -296,7 +301,7 @@ fn move_together_seen(cx: &mut Cx, moves: &[Moving], reason: ZoneReason) -> (Vec
 fn move_together_entering(cx: &mut Cx, moves: &[Moving], reason: ZoneReason, attacking: Option<Target>) -> (Vec<ObjectId>, Vec<ObjectId>) {
     // A simultaneous move, including its replacement bookkeeping, is one rules
     // instruction (CR 614.6, 603.2c), not one instruction per saved permanent.
-    let (created, seen, _) = cx.instruction(|cx| move_together_entering_event(cx, moves, reason, attacking, &[], &[]), |_| true);
+    let (created, seen, _) = cx.instruction(|cx| move_together_entering_event(cx, moves, reason, attacking, &[], false, &[]), |_| true);
     (created, seen)
 }
 
@@ -337,14 +342,18 @@ fn moving_proposal(cx: &Cx, mut m: Moving, reason: ZoneReason) -> (Moving, ZoneC
         madness: false,
         pays_characteristic: m.pays_characteristic,
         exiled_with: None,
+        sent_by: ObjectId::NONE,
         flashback: m.flashback,
         exile_instead: m.exile_instead,
+        bottom: false,
+        countered_to: m.countered_to,
         adventure: m.adventure,
         commander_components: [ObjectId::NONE; 8],
         omen: m.omen,
         rebound: m.rebound,
         on_adventure: false,
         rebounding: false,
+        plotted: false,
         destroy: m.destroy || reason == ZoneReason::Destroy,
         regenerated: false,
         regeneration_shield: false,
@@ -364,12 +373,13 @@ fn move_together_entering_event(
     reason: ZoneReason,
     attacking: Option<Target>,
     life: &[(PlayerId, i64)],
+    paid: bool,
     with: &[Event],
 ) -> (Vec<ObjectId>, Vec<ObjectId>, i32) {
     // The replacement effects that apply to these moves with more of their modified events to do once the moves have
     // happened (CR 614.6), done at the end.
     let outer = replace::afterward_scope(cx);
-    let moved = move_together_entering_moves(cx, moves, reason, attacking, life, with);
+    let moved = move_together_entering_moves(cx, moves, reason, attacking, life, paid, with);
     let rest = replace::afterward_done(cx, outer);
     replace::rest_of_replacements(cx, rest);
     moved
@@ -381,15 +391,18 @@ fn move_together_entering_moves(
     reason: ZoneReason,
     attacking: Option<Target>,
     life: &[(PlayerId, i64)],
+    paid: bool,
     with: &[Event],
 ) -> (Vec<ObjectId>, Vec<ObjectId>, i32) {
     // An object moves once however many times the batch names it: a permanent a spell targets twice ("destroy target
     // artifact and target creature" at an artifact creature, CR 115.3) is destroyed once (CR 400.7). The first move kept.
     // And an object that has changed zones or ceased to exist since it was named is not moved at all: it became a new
     // object with no memory of the old one, and an instruction to move the old one does nothing (CR 400.7) - every verb
-    // that moves objects comes here, so none can make a second copy of a card from a stale id.
+    // that moves objects comes here, so none can make a second copy of a card from a stale id. Nor does a token that has
+    // left the battlefield: it can't move to another zone or come back onto the battlefield, and stays where it is
+    // instead (CR 111.8) - no zone change, so no event, until the state-based actions end it (CR 704.5d).
     let distinct;
-    let kept = |i: usize, m: &Moving| live(cx.s(), m.id) && !moves[..i].iter().any(|n| n.id == m.id);
+    let kept = |i: usize, m: &Moving| live(cx.s(), m.id) && !cx.s().obj(m.id).left_battlefield_token() && !moves[..i].iter().any(|n| n.id == m.id);
     let moves = if moves.iter().enumerate().any(|(i, m)| !kept(i, m)) {
         distinct = moves.iter().enumerate().filter(|&(i, m)| kept(i, m)).map(|(_, m)| *m).collect::<Vec<_>>();
         &distinct[..]
@@ -463,7 +476,7 @@ fn move_together_entering_moves(
         proposals.extend(life.iter().filter_map(|&(player, amount)| {
             let delta = amount as i32;
             (delta != 0 && cx.s().in_game(player) && !blocked(cx, player, delta) && !life_total_cant_change(cx.s(), player))
-                .then_some(Proposal::LifeChange(LifeChange::of(player, delta)))
+                .then_some(Proposal::LifeChange(if paid { LifeChange::paying(player, delta) } else { LifeChange::of(player, delta) }))
         }));
         let replacements_possible = replace::mixed_life_and_zone(cx, &mut proposals, &dependencies);
         Some((proposals, component_indices, replacements_possible))
@@ -567,9 +580,9 @@ fn move_together_entering_moves(
                 } else {
                     replace::zone_change(cx, ZoneChange { is_card: true, ..proposed })
                 };
-                if as_card.regenerated || as_card.shielded || as_card.replaced { (to, change.exiled_with) } else { (as_card.to, as_card.exiled_with) }
+                if as_card.regenerated || as_card.shielded || as_card.replaced { (to, change.exiled_with, change.sent_by) } else { (as_card.to, as_card.exiled_with, as_card.sent_by) }
             });
-            (all, card_to.filter(|&(z, _)| z != to))
+            (all, card_to.filter(|&(z, _, _)| z != to))
         });
         // Whatever it leaves, it is as it last existed there (CR 400.7, 608.2h, 113.7a): what an ability of it, or one it
         // created, reads once it is gone.
@@ -701,6 +714,7 @@ fn move_together_entering_moves(
         }
     }
     let mut rebounds: Vec<(ObjectId, PlayerId, CardId)> = Vec::new();
+    let mut plots: Vec<ObjectId> = Vec::new();
     // A card from a hand, a library or outside the game that all players can see as it is put into a hand or a library is
     // looked back on too (CR 603.10a), which the moves' planned destinations and reveals say.
     let then = if !then.taken() && plans.iter().any(|p| p.seen_by_all) {
@@ -721,6 +735,10 @@ fn move_together_entering_moves(
     let mut separated: Vec<ObjectId> = Vec::new();
     // The components put into one library together, the owner's to order (CR 730.3a).
     let mut into_library: Vec<(PlayerId, Vec<ObjectId>)> = Vec::new();
+    // The cards replacement effects put into a library in place of another zone: (library, bottom, card, effect's source).
+    let mut redirected: Vec<(PlayerId, bool, ObjectId, ObjectId)> = Vec::new();
+    // Every card this move puts on an end of a library rather than shuffling it in, with whether it is the bottom.
+    let mut placed: Vec<(ObjectId, bool)> = Vec::new();
     // CR 400.7f follows only Auras that actually reach their owner's graveyard, and only a host that actually leaves
     // in this simultaneous batch (not one whose destruction was regenerated/replaced). Preserve that relation in the
     // history: adjacent same-cause records alone cannot distinguish separate instructions from simultaneous moves.
@@ -740,6 +758,9 @@ fn move_together_entering_moves(
     } else { Vec::new() };
     for Plan { m, reason, old, from, to, requested_to, change, madness, entering, mut new, counts, counts_by, last_known, components, .. } in plans {
         let m = &m;
+        // A permanent spell resolving into the permanent it becomes (CR 608.3), not one an effect puts onto the battlefield
+        // from the stack (CR 400.7): asked while it is still where it was.
+        let carries = entering && from.is(ZoneKind::Stack) && !cx.s().effects.is_empty() && cantrip_api::enters_as_spell(cx.s(), m.id);
         let row = cx.st().last_known_push(last_known);
         cx.st().zone_remove(from, m.id);
         // A basic land of a Limited event's supply (`GameState::outside_supply`) that leaves the sideboard, however it is
@@ -759,6 +780,14 @@ fn move_together_entering_moves(
         new.timestamp = cx.st().timestamp();
         let new_token = new.token;
         let new_id = cx.st().push_obj(new);
+        // A permanent spell becoming a permanent as it resolves (CR 608.3) has, from the instant it is one, the effects of
+        // spells and abilities that changed it on the stack (CR 400.7a), each keeping its own timestamp (CR 613.7b): before
+        // its counters are put on it, before anything sees it arrive (CR 603.6a) and its triggers' conditions are checked
+        // (CR 603.4) - as it was judged with them as it entered (`cantrip_api::enters_as_spell`; the token a copy of one
+        // becomes has them as it is made, `create_tokens_entering`).
+        if carries {
+            carry_effects(cx, m.id, new_id);
+        }
         // Its meld counterpart arrives with it, the one permanent (CR 712.14c): part of it from here on.
         let melded = m.entering.and_then(|e| e.melded).filter(|_| entering).map(|card| crate::merge::meld_with(cx, new_id, card));
         // What the effect putting it there says it is, it is as it arrives (CR 614.12), before anything sees it arrive.
@@ -772,10 +801,21 @@ fn move_together_entering_moves(
         let mut put = Vec::new();
         counters::place_arrived(cx, new_id, counts, counts_by, &mut put);
         note_statics(cx, new_id);
-        if to.is(ZoneKind::Library) {
+        // A library is entered at its top (CR 401.4), unless the replacement that put it there says its bottom.
+        if to.is(ZoneKind::Library) && !change.bottom {
             cx.st().zone_insert(to, 0, new_id);
         } else {
             cx.st().zone_push(to, new_id);
+        }
+        // Put into a library by a replacement effect in place of another zone (Library of Leng's discard): with the others
+        // put on the same end of it in this move, in the order its owner arranges (CR 401.4). A move asked for into a library
+        // is arranged by the instruction making it (`put_into_library`), a merged permanent's cards by CR 730.3a below.
+        if to.is(ZoneKind::Library) && !change.shuffle && !requested_to.is(ZoneKind::Library) && components.is_none() {
+            redirected.push((to.player, change.bottom, new_id, change.sent_by));
+        }
+        // Put on an end of a library, not shuffled in: a library this move shuffles keeps it there (CR 701.24g).
+        if to.is(ZoneKind::Library) && !change.shuffle {
+            placed.push((new_id, change.bottom));
         }
         if to.is(ZoneKind::Graveyard) && !new_token && !old.card_copy {
             binned.push((to.player, new_id));
@@ -791,10 +831,10 @@ fn move_together_entering_moves(
         if let Some((all, card_to)) = &components {
             let mut group = vec![new_id];
             for c in all.iter().filter(|c| !c.top) {
-                let (mut to_c, exiled_with) = match card_to {
-                    Some((z, by)) if !c.token => (*z, *by),
-                    _ if to.is(ZoneKind::Command) && (requested_to.is(ZoneKind::Hand) || requested_to.is(ZoneKind::Library)) => (requested_to, change.exiled_with),
-                    _ => (to, change.exiled_with),
+                let (mut to_c, exiled_with, sent_by) = match card_to {
+                    Some((z, by, sent_by)) if !c.token => (*z, *by, *sent_by),
+                    _ if to.is(ZoneKind::Command) && (requested_to.is(ZoneKind::Hand) || requested_to.is(ZoneKind::Library)) => (requested_to, change.exiled_with, ObjectId::NONE),
+                    _ => (to, change.exiled_with, change.sent_by),
                 };
                 if c.commander_id.is_some_and(|identity| change.commander_components.contains(&identity)) {
                     to_c = Zone::COMMAND;
@@ -816,13 +856,17 @@ fn move_together_entering_moves(
                 let part_id = cx.st().push_obj(part);
                 if to_c.is(ZoneKind::Library) {
                     cx.st().zone_insert(to_c, 0, part_id);
+                    // On top with the permanent's own card, unless the move shuffles them in (CR 730.3a, 701.24g).
+                    if !change.shuffle {
+                        placed.push((part_id, false));
+                    }
                 } else {
                     cx.st().zone_push(to_c, part_id);
                 }
                 if to_c.is(ZoneKind::Graveyard) && !c.token {
                     binned.push((to_c.player, part_id));
                 }
-                part_events.push(Event::ZoneChange { old: m.id, new: part_id, from: Zone::GONE, to: to_c, reason, part: true, put_by: None, enchanted_left: None, from_revealed_hand: false, to_revealed_hand: false });
+                part_events.push(Event::ZoneChange { old: m.id, new: part_id, from: Zone::GONE, to: to_c, reason, part: true, put_by: None, enchanted_left: None, from_revealed_hand: false, to_revealed_hand: false, sent_by });
                 if c.face_down {
                     part_events.push(Event::Revealed { player: old.owner, card: part_id });
                 }
@@ -850,9 +894,9 @@ fn move_together_entering_moves(
         if change.reveal {
             cx.emit(Event::Revealed { player: old.owner, card: new_id });
         }
-        // Shuffled now, announced after the move that put it there is: the history says it arrived, then was shuffled.
+        // Shuffled once every card of the move has arrived (below), announced after the move that put it there is: one
+        // shuffle of that library for each effect that shuffles it (CR 701.24f).
         if change.shuffle && to.is(ZoneKind::Library) {
-            crate::turn::shuffle_in(cx, to);
             shuffled.push(to.player);
         }
         // Rebound exiled it as it resolved (CR 702.88a), if no later effect sent it elsewhere: its delayed triggered ability is
@@ -860,9 +904,13 @@ fn move_together_entering_moves(
         if change.rebounding && to.is(ZoneKind::Exile) {
             rebounds.push((new_id, old.controller, old.card));
         }
+        // Lilah's exile put it there (CR 702.170a), if no later effect sent it elsewhere: it becomes plotted, for its owner.
+        if change.plotted && to.is(ZoneKind::Exile) {
+            plots.push(new_id);
+        }
         if madness {
             // "When you do" (CR 702.35a, 603.12): a reflexive trigger of the exiled card, its owner's.
-            cx.st().trigger_push(PendingTrigger { event_amount: None,
+            cx.st().trigger_push(PendingTrigger { chosen: None, cause: None, event_amount: None,
                 source: new_id,
                 ability: AbilityRef::madness(old.card),
                 controller: old.owner,
@@ -880,7 +928,7 @@ fn move_together_entering_moves(
         if from.is(ZoneKind::Battlefield) {
             remove_from_combat(cx, &[m.id]);
         }
-        events.push(Event::ZoneChange { old: m.id, new: new_id, from, to, reason, part: false, put_by: change.put_by.filter(|_| to.is(ZoneKind::Battlefield)), enchanted_left: aura_hosts.iter().find_map(|&(a, h)| (a == m.id).then_some(h)), from_revealed_hand: from.is(ZoneKind::Hand) && (hands_before & (1 << from.player.0) != 0 || cards_before.contains(&m.id)), to_revealed_hand: false });
+        events.push(Event::ZoneChange { old: m.id, new: new_id, from, to, reason, part: false, put_by: change.put_by.filter(|_| to.is(ZoneKind::Battlefield)), enchanted_left: aura_hosts.iter().find_map(|&(a, h)| (a == m.id).then_some(h)), from_revealed_hand: from.is(ZoneKind::Hand) && (hands_before & (1 << from.player.0) != 0 || cards_before.contains(&m.id)), to_revealed_hand: false, sent_by: change.sent_by });
         events.extend(melded);
         events.append(&mut part_events);
         // CR 708.9: a face-down permanent or spell that moves to any other zone is revealed to all players by its owner as
@@ -928,8 +976,24 @@ fn move_together_entering_moves(
     if binned.len() > 1 {
         arrange_graveyards(cx, &binned);
     }
+    // The moves are one simultaneous event: every card of it is in place first, and then each library a replacement of it
+    // shuffles is randomized except the cards the same move put in a specific position in it, which keep their end (CR
+    // 701.24g: Darksteel Colossus shuffled in while Gravebane Zombie goes on top) - whatever order the move listed its
+    // cards in. Shuffled physically once however many effects shuffle it (each is still its own shuffle, CR 701.24f, as
+    // recorded below), in seat order, so the game's generator is drawn in an order the move's own order does not change.
+    // The cards on an end are ordered by their owner afterwards as in any library (CR 401.4, 730.3a), the question naming
+    // only them.
+    shuffled.sort_by_key(|p| p.0);
+    let mut libraries = shuffled.clone();
+    libraries.dedup();
+    for player in libraries {
+        shuffle_except_placed(cx, player, &placed);
+    }
     for (owner, group) in into_library {
         crate::merge::arrange_in_library(cx, owner, &group);
+    }
+    if redirected.len() > 1 {
+        arrange_redirected_into_libraries(cx, &redirected);
     }
     created.extend(separated);
     for effect in retained_statics {
@@ -963,7 +1027,7 @@ fn move_together_entering_moves(
     // "At the beginning of your next upkeep, you may cast this card from exile without paying its mana cost" (CR 702.88a).
     for (card, controller, printed) in rebounds {
         let since = cx.g.log.len() as u32;
-        cx.st().delayed_push(cantrip_state::Delayed {
+        cx.st().delayed_push(cantrip_state::Delayed { chosen: None,
             when: DelayedWhen::Step { step: Step::Upkeep, on_turn_of: Some(controller) },
             source: card,
             controller,
@@ -976,11 +1040,98 @@ fn move_together_entering_moves(
             unless: None,
         });
     }
+    // "It becomes plotted" (CR 702.170a, 702.170d): its owner may cast it without paying its mana cost, as a sorcery, on a later
+    // turn. It is plotted the one way every card is (`Game::become_plotted`), so it is a plotted event too.
+    for card in plots {
+        cantrip_api::Game::become_plotted(cx, card);
+    }
     // A permanent left the battlefield: what was exiled or phased out until it left comes back now (CR 610.3, 610.4).
     if left_battlefield {
         return_until_left(cx);
     }
     (created, seen, lost)
+}
+
+/// CR 701.24g: "If an effect would cause a player to shuffle a library at the same time that an object would be put into a
+/// certain position in that library, the result is a shuffled library that's randomized except that the object is in the
+/// specified position." `player`'s library is shuffled with the cards `placed` there by the same move taken out of it - those
+/// on top and those on the bottom each keep their order and their end - and put back on their ends after.
+fn shuffle_except_placed(cx: &mut Cx, player: PlayerId, placed: &[(ObjectId, bool)]) {
+    let library = Zone::library(player);
+    let end = |bottom: bool| -> Vec<ObjectId> {
+        cx.s().zone(library).iter().copied().filter(|id| placed.iter().any(|&(p, b)| p == *id && b == bottom)).collect()
+    };
+    let (top, bottom) = (end(false), end(true));
+    for &card in top.iter().chain(&bottom) {
+        cx.st().zone_remove(library, card);
+    }
+    crate::turn::shuffle_in(cx, library);
+    for (at, &card) in top.iter().enumerate() {
+        cx.st().zone_insert(library, at, card);
+    }
+    for &card in &bottom {
+        cx.st().zone_push(library, card);
+    }
+}
+
+/// CR 401.4: "If an effect puts two or more cards in a specific position in a library at the same time, the owner of those
+/// cards may arrange them in any order", and doesn't reveal it - the cards replacement effects put on one end of a library
+/// together in place of another zone (Library of Leng's "you get to decide the order the cards are placed on the library",
+/// the rulings; Pulmonic Sliver's slivers dying together; Wheel of Sun and Moon's bottom). Each owner, in APNAP order (CR
+/// 101.4), is asked for the order of those on each end, top first, the question theirs alone; the cards take the places
+/// they arrived at in that order.
+fn arrange_redirected_into_libraries(cx: &mut Cx, redirected: &[(PlayerId, bool, ObjectId, ObjectId)]) {
+    let players: Vec<PlayerId> = cx.s().apnap().collect();
+    for owner in players {
+        for bottom in [false, true] {
+            let mine: Vec<(ObjectId, ObjectId)> =
+                redirected.iter().filter(|&&(p, b, _, _)| p == owner && b == bottom).map(|&(_, _, card, by)| (card, by)).collect();
+            if mine.len() < 2 {
+                continue;
+            }
+            let library = Zone::library(owner);
+            // Top first, as they lie, and the places they hold.
+            let (places, listed): (Vec<usize>, Vec<ObjectId>) = cx
+                .s()
+                .zone(library)
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| mine.iter().any(|&(card, _)| card == **id))
+                .map(|(at, &id)| (at, id))
+                .unzip();
+            if listed.len() < 2 {
+                continue;
+            }
+            let source = match mine[0].1 {
+                by if by != ObjectId::NONE => by,
+                _ => listed[0],
+            };
+            let kind = if bottom { DestinationKind::LibraryBottom } else { DestinationKind::LibraryTop };
+            let ask = RequestKind::DistributeCards {
+                source,
+                cards: listed.clone(),
+                destinations: vec![Destination { kind, min: listed.len() as u32, max: listed.len() as u32, eligible: listed.clone() }],
+                may_shuffle: false,
+            };
+            // Unanswered yet, the run goes on with the order they arrived in and is replayed with the answer (`Cx::ask_core`).
+            let order = match cx.ask_rule(owner, ask) {
+                Ok(Some(Answer::Placements { placements, .. })) => placements.into_iter().next().unwrap_or_default(),
+                _ => continue,
+            };
+            if order == listed || order.len() != listed.len() || !listed.iter().all(|id| order.contains(id)) {
+                continue;
+            }
+            for &card in &listed {
+                cx.st().zone_remove(library, card);
+            }
+            // The places ascending, each filled in turn: every card goes back to a place one of them held.
+            for (&at, &card) in places.iter().zip(&order) {
+                cx.st().zone_insert(library, at, card);
+            }
+            // A library whose top is revealed shows the card now on top (CR 401.5).
+            crate::library_visibility::sync(cx);
+        }
+    }
 }
 
 /// "If an effect or rule puts two or more cards into the same graveyard at the same time, the owner of those cards may
@@ -995,7 +1146,7 @@ fn move_together_entering_moves(
 /// happen in the game, so the order they arrived in is as good as any their owner could choose, and no game pays a prompt
 /// for it - as several effects that each prevent all of some damage are not ordered (`replace::prevents_all`).
 fn arrange_graveyards(cx: &mut Cx, binned: &[(PlayerId, ObjectId)]) {
-    if !graveyard_order_read(cx) {
+    if !graveyard_order_read(cx) || crate::speculate::graveyard_order_unread(cx) {
         return;
     }
     let players: Vec<PlayerId> = cx.s().apnap().collect();
@@ -1014,7 +1165,7 @@ fn arrange_graveyards(cx: &mut Cx, binned: &[(PlayerId, ObjectId)]) {
         let ask = RequestKind::DistributeCards {
             source,
             cards: listed.clone(),
-            destinations: vec![Destination { kind: DestinationKind::GraveyardOrder, min: 0, max: u8::MAX, eligible: listed.clone() }],
+            destinations: vec![Destination { kind: DestinationKind::GraveyardOrder, min: 0, max: u32::MAX, eligible: listed.clone() }],
             may_shuffle: false,
         };
         // Unanswered yet, the run goes on with the order they arrived in and is replayed with the answer (`Cx::ask_core`).
@@ -1068,11 +1219,8 @@ pub fn attach(cx: &mut Cx, attachment: ObjectId, host: ObjectId) -> bool {
     {
         cx.emit(Event::Unattached { attachment, from: old });
     }
-    let timestamp = cx.st().timestamp();
-    cx.st().update_obj(attachment, |o| {
-        o.attached_to = Some(host);
-        o.timestamp = timestamp;
-    });
+    cx.st().update_obj(attachment, |o| o.attached_to = Some(host));
+    cx.st().give_new_timestamp(attachment);
     cx.emit(Event::Attached { attachment, to: Target::Object(host) });
     true
 }
@@ -1276,12 +1424,30 @@ pub fn turn_face_up_as(cx: &mut Cx, id: ObjectId, player: PlayerId, megamorph: b
         return;
     }
     // Turned up it is its own card under whatever copy effects are on it (CR 708.8, 613.2b): the face-down values of layer
-    // 1b no longer apply over them.
+    // 1b no longer apply over them. It has a new timestamp (CR 613.7f), and so do the effects of its static abilities (CR
+    // 613.7a): later than every effect already on it, which still applies (CR 708.8).
     cx.st().update_obj(id, |o| {
         o.face_down = false;
         o.marks.face_down_as = None;
     });
+    cx.st().give_new_timestamp(id);
     note_statics(cx, id);
+    // CR 708.11: "As this permanent is turned face up" abilities it would have face up are applied while it is turned up. Read
+    // from the permanent as it is now (the card it is, or what a copy effect makes it, CR 708.8), unless it has lost all its
+    // abilities (CR 613.1f).
+    let texts: Vec<(CardId, Option<Linked>)> = cx.cards().texts_linked(cx.s(), id).collect();
+    for (face, by) in texts {
+        if let Some(as_turned_face_up) = cx.cards().get(face).as_turned_face_up
+            && !cx.lost_all_abilities(id)
+        {
+            // The ability is the permanent's, so what it does is its controller's doing (CR 122.6a), whichever player's special
+            // action or effect turns it up.
+            let controller = cx.s().obj(id).controller;
+            let doer = cx.doer.replace(controller);
+            as_turned_face_up(cx, &Asker { instance: None, source: id, controller, by, spell: false });
+            cx.doer = doer;
+        }
+    }
     // Put by its own megamorph ability, the permanent's controller's (CR 122.6a), as it is turned face up.
     if megamorph {
         let controller = cx.s().obj(id).controller;
@@ -1347,7 +1513,11 @@ pub fn remember_chosen(cx: &mut Cx, by: Linked, value: Kept) {
     }
     // Kept with the ability that chose it (CR 607.2d): only abilities linked to that one refer to it.
     let mut choices = cx.s().obj(id).marks.choices;
-    if choices.keep(by, value) {
+    // An object chosen anew is chosen from now (`Chosen::since`, read by `GameState::chosen_object_since`); one that still
+    // stands keeps its own.
+    let fresh = matches!(value, Kept::Object(_)) && !choices.holds(by, value);
+    let stamp = if fresh { cx.st().timestamp() } else { 0 };
+    if choices.keep_at(by, value, stamp) {
         cx.st().update_obj(id, |o| o.marks.choices = choices);
     }
 }
@@ -1456,8 +1626,10 @@ pub fn move_to_for(cx: &mut Cx, id: ObjectId, to: Zone, reason: ZoneReason) -> O
 /// under Blood Moon, Blood Moon's ruling) has none of its own "enters tapped", "enters with" and "as this enters"
 /// replacements, nor daybound's "enters transformed" - a Walking Ballista enters with no counters, a Clone copies nothing.
 pub fn prepare_entry(cx: &mut Cx, entering: &mut Entering) -> R<()> {
+    // CR 111.8: a token that has left the battlefield can't come back onto it, so nothing of an entering is asked or applied
+    // (the move that would follow keeps it where it is, `move_together`).
     // CR 708.3: a face-down permanent has no abilities, so none of its card's "enters" replacements apply.
-    if cx.s().obj(entering.object).copy.is_some_and(|c| cx.card(c.card).face_down) {
+    if cx.s().obj(entering.object).left_battlefield_token() || cx.s().obj(entering.object).copy.is_some_and(|c| cx.card(c.card).face_down) {
         return Ok(());
     }
     // CR 614.17c-d: a permanent a static ability keeps from entering, as it would exist so far, can't: no replacement effect
@@ -1473,7 +1645,13 @@ pub fn prepare_entry(cx: &mut Cx, entering: &mut Entering) -> R<()> {
         || own.statics.iter().any(|s| s.loses_all || s.sets_land_subtypes)
         || entering.copy.is_some_and(|c| cx.card(c.card).statics.iter().any(|s| s.loses_all || s.sets_land_subtypes))
         || entering.becomes.is_some_and(|b| b.what.loses_other_abilities);
-    let lost = |cx: &mut Cx, entering: &Entering| may_lose && as_it_would_exist(cx, entering).lost;
+    // So do the effects a resolved spell or ability had on it as a permanent spell, which the permanent it becomes keeps
+    // (CR 400.7a): one that took its abilities, or set its land subtypes (CR 305.7) - looked for only where it has a
+    // replacement of its own to lose.
+    let lost = |cx: &mut Cx, entering: &Entering| {
+        (may_lose || spell_changed(cx, entering, |k| matches!(k, EffectKind::LoseAllAbilities | EffectKind::SetLandType(_))))
+            && as_it_would_exist(cx, entering).lost
+    };
     // A token made as a copy, its copy values over its card (a copy of a Clone, of Glasspool Mimic copying a creature):
     // what it enters as is that copy's, not its card's. (A bestowed Aura spell's copy values are its own card's Aura face.)
     let copied = cx.s().obj(entering.object).token && copy_over(cx, entering);
@@ -1562,6 +1740,8 @@ pub(crate) fn final_chapter<'a>(abilities: impl Iterator<Item = &'a AbilityDef>)
 /// there (Barbara Wright's "Sagas you control have read ahead"), and not one that would have lost its abilities there. Its
 /// final chapter number is that of the chapter abilities it would have (CR 714.2d); one with none has no number to choose.
 /// The number chosen is the lore counters it enters with (`counters::intrinsic`), in place of a Saga's one (CR 714.3a).
+/// `may_lose`: a static ability could take its abilities there (`prepare_entry`); a resolved effect that changed it as a
+/// permanent spell (CR 400.7a) is looked for here, once it has chapters.
 fn choose_read_ahead(cx: &mut Cx, entering: &mut Entering, may_lose: bool) -> R<()> {
     // Its chapter abilities are its text's - its face's, or the copy's it enters as (no printed card gives a permanent a
     // chapter ability): with none it has no final chapter, and nothing to choose.
@@ -1569,9 +1749,13 @@ fn choose_read_ahead(cx: &mut Cx, entering: &mut Entering, may_lose: bool) -> R<
     if final_chapter(def.abilities.iter()) == 0 {
         return Ok(());
     }
-    // Where no static ability could give it abilities or take them, and no copy effect or "it's a ..." could make it other
-    // than its card, it is on the battlefield what its card says.
-    let judged = may_lose || entering.copy.is_some() || entering.becomes.is_some() || layers::ability_grants_present(cx.cards(), cx.s());
+    // Where no static ability or effect on the spell could give it abilities or take them (or make it a Saga or not one),
+    // and no copy effect or "it's a ..." could make it other than its card, it is on the battlefield what its card says.
+    let judged = may_lose
+        || entering.copy.is_some()
+        || entering.becomes.is_some()
+        || layers::ability_grants_present(cx.cards(), cx.s())
+        || spell_changed(cx, entering, |_| true);
     let last = if judged {
         let would = as_it_would_exist(cx, entering);
         if would.lost || !would.chars.has(Keyword::ReadAhead) || !would.chars.has_subtype(Subtype::Saga) {
@@ -1603,29 +1787,36 @@ fn choose_read_ahead(cx: &mut Cx, entering: &mut Entering, may_lose: bool) -> R<
 
 /// Whether riot could apply to the permanent `entering` would be (CR 702.136a, 614.12), now or once the other replacements
 /// that modify how it enters have applied (CR 616.1f): its text prints riot (its face's, or the copy's it enters as), an
-/// "it's a ..." or a static ability of its own could give it some, or a static ability on the battlefield could grant it
-/// (Spider-Punk's "Other Spiders you control have riot" to a Roaming Throne whose choice makes it a Spider). The guard that
-/// keeps an entry with no riot free of the judging.
+/// "it's a ..." could give it some, or a layer 6 static ability could grant it - one already on the battlefield
+/// (Spider-Punk's "Other Spiders you control have riot" to a Roaming Throne whose choice makes it a Spider), or one of its
+/// own text that would apply to it once it's there, characteristic-defining or not (CR 614.12: "continuous effects from the
+/// permanent's own static abilities": Rhythm of the Wild's "Nontoken creatures you control have riot" to itself, entering
+/// as a creature under Opalescence) - or a resolved effect gave it some as a permanent spell, which the permanent it becomes
+/// keeps (CR 400.7a: Domri, Chaos Bringer's "If that mana is spent on a creature spell, it gains riot"). The guard that keeps
+/// an entry with no riot free of the judging.
 fn riot_may_apply(cx: &Cx, entering: &Entering) -> bool {
     let def = cx.cards().get(entering_card(cx, entering));
     def.riot
         || entering.becomes.is_some()
-        || def.statics.iter().any(|s| s.own && s.layer == Layer::Ability)
+        || def.statics.iter().any(|s| s.layer == Layer::Ability)
         || layers::ability_grants_present(cx.cards(), cx.s())
+        || spell_changed(cx, entering, |k| layers::effect_layer(k) == Some(Layer::Ability))
 }
 
 /// How many instances of riot the permanent `entering` would have on the battlefield (CR 702.136b, 614.12, `Chars::riot`), as
 /// the replacements applied so far have made it: printed, by the text of a copy it enters as, or given by a static ability
-/// that would apply to it there - none it would have lost there (CR 613.1f, 305.7).
+/// that would apply to it there, or by an effect it had as a permanent spell (CR 400.7a) - none it would have lost there
+/// (CR 613.1f, 305.7).
 fn riot_instances(cx: &mut Cx, entering: &Entering) -> u16 {
     let def = cx.cards().get(entering_card(cx, entering));
-    // Where no static ability could give it abilities or take them, and no copy effect or "it's a ..." could make it other
-    // than its card, it has the riot its card prints.
+    // Where no static ability or effect on the spell could give it abilities or take them, and no copy effect or "it's a
+    // ..." could make it other than its card, it has the riot its card prints.
     let judged = entering.copy.is_some()
         || entering.becomes.is_some()
         || def.statics.iter().any(|s| s.layer == Layer::Ability || s.loses_all || s.sets_land_subtypes)
         || layers::abilities_may_be_lost(cx.cards(), cx.s())
-        || layers::ability_grants_present(cx.cards(), cx.s());
+        || layers::ability_grants_present(cx.cards(), cx.s())
+        || spell_changed(cx, entering, |_| true);
     if !judged {
         return u16::from(def.riot);
     }
@@ -1655,6 +1846,7 @@ pub(crate) fn apply_riot(cx: &mut Cx, entering: &mut Entering) {
         affordable: Vec::new(),
         additional_cost: false,
         repeat: false,
+        pawprints: Vec::new(),
     };
     // The core checks the answer is one offered (`validate`).
     let chosen = match cx.ask_core(entering.controller, ask, false) {
@@ -1827,12 +2019,14 @@ pub(crate) fn entering_card(cx: &Cx, entering: &Entering) -> CardId {
 
 /// CR 702.145b: whether, it being night, the permanent `entering` would be has daybound and is represented by a double-faced
 /// card or token, so that it enters transformed: judged on it front face up as it would exist (CR 614.12) - its card's
-/// daybound, or a copy effect's over it (the example under CR 712.13a), which a "loses all abilities" effect takes.
+/// daybound, or a copy effect's over it (the example under CR 712.13a), which a "loses all abilities" effect takes - as an
+/// effect it had as a permanent spell may give or take it (CR 400.7a, `spell_changed`). `may_lose`: a static ability could
+/// take its abilities there (`prepare_entry`).
 fn enters_by_daybound(cx: &mut Cx, entering: &Entering, may_lose: bool) -> bool {
     if !crate::day_night::night_and_double_faced(cx, entering.object) {
         return false;
     }
-    if entering.copy.is_none() && !may_lose {
+    if entering.copy.is_none() && !may_lose && !spell_changed(cx, entering, |_| true) {
         return crate::day_night::enters_transformed(cx, entering.object);
     }
     let face_up = Entering { transformed: false, ..*entering };
@@ -1862,11 +2056,19 @@ pub(crate) struct WouldExist {
 /// choices and the counters the replacements applied so far gave it, and the timestamp of a permanent entering now
 /// (CR 613.7d), the latest - and taking that back, so every layer judges it as it would be there, other objects' static
 /// abilities and its own alike. Objects entering with it are not there (CR 614.12, 101.4). No resolved effect can name it
-/// (CR 611.2c, 400.7), so only static abilities change it; callers ask only where one could change the answer.
+/// (CR 611.2c, 400.7) but one a permanent spell carries to the permanent it becomes (CR 400.7a, `spell_changed`), so only
+/// those and static abilities change it; callers ask only where one could change the answer.
 pub(crate) fn as_it_would_exist(cx: &mut Cx, entering: &Entering) -> WouldExist {
     let id = entering.object;
     let mark = cx.s().mark();
+    // It is there only for the question: not yet a permanent its controller controls for what counts them, devotion
+    // (`GameState::judged_entering`; CR 614.12, 700.5 and the Theros Gods' ruling). Named before anything of it is worked
+    // out, so every pass made for the question is made with it (`layers::PassKey`), and put back as the question reverts.
+    let judged = cx.s().judged_entering.replace(Some(id));
+    // Where it is, and whether the effects on it there are a permanent spell's, which the permanent it becomes keeps
+    // (CR 400.7a): read before it is moved, and only where any is on it.
     let from = cx.s().obj(id).zone;
+    let spell = cx.s().effects.iter().any(|e| e.affected == id) && cantrip_api::enters_as_spell(cx.s(), id);
     // The permanents leaving the battlefield in the same move (CR 101.4: Goblin Welder's sacrifice) are gone as it arrives.
     let leaving = cx.s().leaving_together.borrow().clone();
     let retained_statics = layers::departing_statics(cx.cards(), cx.s(), &cx.g.log, &leaving);
@@ -1902,9 +2104,11 @@ pub(crate) fn as_it_would_exist(cx: &mut Cx, entering: &Entering) -> WouldExist 
     });
     cx.st().zone_push(Zone::BATTLEFIELD, id);
     // It arrives as a new object (CR 400.7): of the effects on it where it is, only those a permanent spell carries to the
-    // permanent it becomes (CR 400.7a, `carry_effects`) would apply to it there.
+    // permanent it becomes (CR 400.7a, `carry_effects`) would apply to it there - every one that changes its characteristics
+    // or its controller: a creature spell that gained an ability on the stack enters with it (CR 614.12: "continuous effects
+    // that already exist and would apply to the permanent").
     if cx.s().effects.iter().any(|e| e.affected == id) {
-        let carried = |e: &cantrip_state::ContinuousEffect| cantrip_api::text_change_carries(from, e.kind);
+        let carried = |e: &cantrip_state::ContinuousEffect| spell && changes_spell_for_permanent(e.kind);
         let keep: Vec<bool> = cx.s().effects.iter().map(|e| e.affected != id || carried(e)).collect();
         // Taken back below with the rest: no point of the game, so nothing for the state triggers.
         cx.st().effects_keep(&keep);
@@ -1921,6 +2125,7 @@ pub(crate) fn as_it_would_exist(cx: &mut Cx, entering: &Entering) -> WouldExist 
     let chars = layers::chars(cx.cards(), cx.s(), &cx.g.log, id);
     let mana_value = cantrip_api::mana_value_as_permanent(&|c| cx.card(c), cx.s().obj(id), &chars);
     let lost = layers::lost_all_abilities(cx.cards(), cx.s(), &cx.g.log, id);
+    cx.s().judged_entering.set(judged);
     cx.st().revert(mark);
     WouldExist { object: id, entering: *entering, chars, mana_value, lost }
 }
@@ -1930,9 +2135,11 @@ pub(crate) fn as_it_would_exist(cx: &mut Cx, entering: &Entering) -> WouldExist 
 /// it is cast as alone (CR 709.3 a split card's half, 715.3 an Adventure, 712.8 a double-faced card's back, 720.3 an Omen)
 /// and under its caster's control, so what may be targeted is judged on it there: with every effect that applies to it on
 /// the stack - static abilities that read the zone or the controller among them - and none of those on the card where it is
-/// (CR 400.7). Worked out by putting it there for the moment of the question, as the cast does, and taking that back.
-/// The object is the card's own (no new object), so what `f` asks of `card` it asks of the spell.
-pub(crate) fn as_cast<T>(cx: &mut Cx, card: ObjectId, face: Option<CardId>, player: PlayerId, f: impl FnOnce(&mut Cx) -> T) -> T {
+/// (CR 400.7) - but those the way it is cast by (`by`) gives the spell as it is cast (`GrantedWay::spell_effects`, The Tomb
+/// of Aclazotz's "is a Vampire in addition to its other types"). Worked out by putting it there for the moment of the
+/// question, as the cast does, and taking that back. The object is the card's own (no new object), so what `f` asks of
+/// `card` it asks of the spell.
+pub(crate) fn as_cast<T>(cx: &mut Cx, card: ObjectId, face: Option<CardId>, by: Option<Grant>, player: PlayerId, f: impl FnOnce(&mut Cx) -> T) -> T {
     // The position is the same after: what the layers worked out for it is still good (`GameState::set_derived_aside`).
     let aside = cx.s().set_derived_aside();
     let mark = cx.s().mark();
@@ -1954,6 +2161,7 @@ pub(crate) fn as_cast<T>(cx: &mut Cx, card: ObjectId, face: Option<CardId>, play
     }
     let ability = AbilityRef { card: face.unwrap_or(cx.s().obj(card).card), index: u8::MAX };
     cx.st().stack_push(crate::actions::stack_item(StackKind::Spell, card, ability, player, &[]));
+    crate::actions::give_way_spell_effects(cx, by, player, card);
     note_statics(cx, card);
     let done = f(cx);
     cx.st().revert(mark);
@@ -2124,6 +2332,26 @@ pub fn put_onto_battlefield_by(cx: &mut Cx, objects: &[(ObjectId, PlayerId, bool
     put_onto_battlefield_into(cx, Vec::new(), &rows, ZoneReason::Other, with, None, None, None, &actors)
 }
 
+/// `put_onto_battlefield_by` and `return_to_hand_as` in one move (CR 101.4, 608.2c): the cards of `into_hand` go to their
+/// owners' hands for `reason` (revealed as `return_to_hand_as` has it) as the others enter, so what watches either sees one
+/// event (CR 603.2c). Something that is no longer the object it was is not moved (CR 400.7), nor a phased-out permanent
+/// (CR 702.26b).
+pub fn put_onto_battlefield_and_into_hand(
+    cx: &mut Cx,
+    onto: &[(ObjectId, PlayerId, bool, PlayerId)],
+    into_hand: &[ObjectId],
+    reason: ZoneReason,
+    revealed: bool,
+) -> R<Vec<ObjectId>> {
+    let moves: Vec<Moving> = live_ones(cx, into_hand)
+        .into_iter()
+        .map(|id| Moving { revealed, reason: Some(reason), ..Moving::to(id, Zone::hand(cx.s().obj(id).owner)) })
+        .collect();
+    let rows: Vec<_> = onto.iter().map(|&(id, controller, tapped, _)| (id, controller, tapped)).collect();
+    let actors: Vec<_> = onto.iter().map(|&(id, _, _, by)| (id, PutBy::Player(by))).collect();
+    put_onto_battlefield_into(cx, moves, &rows, ZoneReason::Other, &[], None, None, None, &actors)
+}
+
 fn put_onto_battlefield_into(
     cx: &mut Cx,
     mut moves: Vec<Moving>,
@@ -2184,8 +2412,9 @@ fn prepare_entries(
     let bans = crate::static_rules::enter_bans(cx);
     for &(id, controller, tapped) in objects {
         // A card that has changed zones since it was chosen is a new object, not the one to put onto the battlefield
-        // (CR 400.7), as for the other moves of a chosen object.
-        if !live(cx.s(), id) {
+        // (CR 400.7), as for the other moves of a chosen object. A token that has left the battlefield can't come back to
+        // it (CR 111.8): no entering, so nothing of one - an Aura's host among it - is asked.
+        if !live(cx.s(), id) || cx.s().obj(id).left_battlefield_token() {
             continue;
         }
         // A card a static ability keeps from entering stays where it is (CR 101.2, 101.3): nothing of its entering is asked
@@ -2324,9 +2553,10 @@ pub fn meld(cx: &mut Cx, first: ObjectId, second: ObjectId, controller: PlayerId
 }
 
 /// The continuous effects an effect putting `id` onto the battlefield gives it as it enters (`EntersAs`, CR 614.12, 613.1d,
-/// 613.1f): its types (layer 4), then the abilities it loses and gains (layer 6), each at a timestamp of its own in that
-/// order (CR 613.7a), for as long as it is this object (CR 611.2a, 400.7). Its source is the permanent itself, under its
-/// controller: none of these reads either.
+/// 613.1f): its types (layer 4), then the abilities it loses and gains (layer 6), for as long as it is this object (CR
+/// 611.2a, 400.7). They are the parts of one effect, at one timestamp (CR 613.7b), applied together in each layer
+/// (`layers::apply_parts`): an effect that depends on its being an Aura or a creature waits for all of it (CR 613.8b). Its source is
+/// the permanent itself, under its controller: none of these reads either.
 fn enter_as(cx: &mut Cx, id: ObjectId, b: Becomes) {
     let controller = cx.s().obj(id).controller;
     let mut kinds = Vec::new();
@@ -2366,8 +2596,11 @@ fn enter_as(cx: &mut Cx, id: ObjectId, b: Becomes) {
     if let Some((power, toughness)) = b.what.power_toughness {
         kinds.push(EffectKind::SetPt(power, toughness));
     }
+    if kinds.is_empty() {
+        return;
+    }
+    let timestamp = cx.st().timestamp();
     for kind in kinds {
-        let timestamp = cx.st().timestamp();
         // An ability it gains is the text's that puts it onto the battlefield so (CR 611.2c, 612.1).
         let words = if matches!(kind, EffectKind::AddAbility(_)) { b.words } else { Words::NONE };
         cx.st().effect_push(cantrip_state::ContinuousEffect {
@@ -2551,7 +2784,8 @@ pub fn could_enter_attached(cx: &mut Cx, object: ObjectId, controller: PlayerId,
         .is_some_and(|entering| attached_entry(cx, &entering, &[object]) == AttachedEntry::Attached)
 }
 
-/// Transforms a permanent (CR 701.27a): its other face is up. The same object, so nothing about it is new (CR 712.18).
+/// Transforms a permanent (CR 701.27a): its other face is up. The same object, so nothing about it is new (CR 712.18)
+/// but its timestamp (CR 613.7g, `turn_over`).
 /// Only a double-faced card on the battlefield transforms; a copy of one does not (CR 701.27c).
 ///
 /// A permanent with daybound or nightbound "can't transform except due to its daybound (nightbound) ability"
@@ -2622,6 +2856,10 @@ pub fn turn_over(cx: &mut Cx, id: ObjectId) -> R<bool> {
             return Ok(false);
         }
         cx.st().update_obj(id, |o| o.transformed = !o.transformed);
+        // A double-faced permanent that transforms or converts has a new timestamp, and so do the effects of its static
+        // abilities (CR 613.7g, 613.7a). A merged permanent is no double-faced permanent (CR 730.2i): turning its
+        // components over gives it none.
+        cx.st().give_new_timestamp(id);
     }
     note_statics(cx, id);
     // The face now up, or what a copy effect makes it (CR 707.2), and a merged permanent's other components' faces (CR
@@ -2650,6 +2888,12 @@ pub fn create_emblem(cx: &mut Cx, def: CardId, player: PlayerId, subtype: Option
         _ => Words::NONE,
     };
     emblem_with_words(cx, def, player, words, subtype, maker)
+}
+
+/// Puts an emblem a variant gives a player into the command zone before the game begins, as a Vanguard player's vanguard
+/// card begins there (CR 902.3): no effect makes it, so its text is its own, as printed (`Setup::variant`).
+pub(crate) fn begin_with_emblem(cx: &mut Cx, def: CardId, player: PlayerId) -> ObjectId {
+    emblem_with_words(cx, def, player, Words::NONE, None, None)
 }
 
 /// The emblem `entering` gets its controller as it arrives as `permanent` (`Entering::emblem`, CR 614.12, 114.2): the creating
@@ -2704,9 +2948,15 @@ impl Copies<'_> {
 /// its own copiable values, all enter together and what watches them sees one event (CR 603.2c), so each token sees the
 /// others enter (the Face Yourself ruling). `copies` are the values and who controls the token.
 pub fn create_token_copies_together(cx: &mut Cx, copies: &[(Copiable, PlayerId)]) -> R<Vec<ObjectId>> {
+    create_token_copies_together_tapped(cx, copies, false)
+}
+
+/// `create_token_copies_together`, each token entering tapped when `tapped` (CR 110.5b, 614.1c): created tapped, not tapped
+/// afterwards, so nothing sees one of them untapped. "Create a tapped token that's a copy of it" for each of several tokens.
+pub fn create_token_copies_together_tapped(cx: &mut Cx, copies: &[(Copiable, PlayerId)], tapped: bool) -> R<Vec<ObjectId>> {
     let tokens: Vec<(CardId, PlayerId)> = copies.iter().map(|&(values, controller)| (values.card, controller)).collect();
     let values: Vec<Copiable> = copies.iter().map(|&(values, _)| values).collect();
-    create_tokens_onto(cx, &tokens, false, Copies::Each(&values), &[], Words::NONE, None, None, None)
+    create_tokens_onto(cx, &tokens, tapped, Copies::Each(&values), &[], Words::NONE, None, &[], None)
 }
 
 /// One token for each of `entries`, created together as one instruction (CR 101.4, 111.1) and each entering attacking
@@ -2726,7 +2976,7 @@ pub fn create_tokens_attacking_each(cx: &mut Cx, card: CardId, copy: Option<Copi
     let words = creating_words(cx, copy);
     let card = copy.map_or(card, |values| values.card);
     let tokens = vec![(card, controller); entries.len()];
-    create_tokens_onto(cx, &tokens, tapped, Copies::All(copy), &[], words, None, None, Some(AttackEntry::Each(entries)))
+    create_tokens_onto(cx, &tokens, tapped, Copies::All(copy), &[], words, None, &[], Some(AttackEntry::Each(entries)))
 }
 
 /// The words of the text creating tokens (CR 612.4, 612.2a): a token is what the text that makes it says, so a changed text
@@ -2754,9 +3004,9 @@ pub fn create_token_copies_tapped(cx: &mut Cx, values: Copiable, controller: Pla
 /// Thousand-Faced Shadow and Flamerush Rider make token copies entering tapped and attacking (CR 508.4, 707.2).
 /// The explicit defender, or each token's controller's choice, is established before ETB matching (CR 603.6a).
 pub fn create_token_copies_attacking(cx: &mut Cx, values: Copiable, controller: PlayerId, count: u32, tapped: bool, defender: Option<Target>) -> R<Vec<ObjectId>> {
-    let tokens = vec![(values.card, controller); count as usize];
+    let tokens = vec![(values.card, controller); tokens_asked(count)];
     let attack = defender.map_or(AttackEntry::Choose, AttackEntry::Defender);
-    create_tokens_onto(cx, &tokens, tapped, Copies::All(Some(values)), &[], Words::NONE, None, None, Some(attack))
+    create_tokens_onto(cx, &tokens, tapped, Copies::All(Some(values)), &[], Words::NONE, None, &[], Some(attack))
 }
 
 /// An object that ceases to exist where it is, in no zone it can be in (CR 111.7, 111.8, 707.10a, 704.5d, 800.4a), as it
@@ -2800,6 +3050,7 @@ pub(crate) fn departure_known_of(cx: &mut Cx, id: ObjectId) -> LastKnown {
     let enchanted = cx.battlefield_source_is_enchanted(id);
     let mut row = last_known_of(cx, id);
     row.enchanted = enchanted;
+    row.suspected = Query::is_suspected(cx, id);
     row
 }
 
@@ -2872,6 +3123,7 @@ pub fn last_known_from(cx: &mut Cx, id: ObjectId, c: &Chars) -> LastKnown {
         must_attack: c.must_attack,
         attacking: cx.s().attackers.iter().any(|a| a.id == id),
         enchanted: cx.s().last_known(id).or_else(|| cx.s().phased_last_known(id)).is_some_and(|last| last.enchanted),
+        suspected: cx.s().last_known(id).or_else(|| cx.s().phased_last_known(id)).is_some_and(|last| last.suspected),
         blocked_creatures,
         blocking_creatures,
         banded_creatures,
@@ -2881,14 +3133,21 @@ pub fn last_known_from(cx: &mut Cx, id: ObjectId, c: &Chars) -> LastKnown {
     }
 }
 
-/// Creates tokens (CR 111.2): each a new object on the battlefield, from no zone.
 /// The effects of spells and abilities that change a permanent spell's characteristics or controller go on applying to the
-/// permanent it becomes (CR 400.7a): a spell whose text was changed is a permanent with that text, and a creature spell cast
+/// permanent it becomes (CR 400.7a), moved onto it as it arrives (`move_together`, a card's spell) or is made (`create_tokens_entering`,
+/// a copy's token): a spell whose text was changed is a permanent with that text, and a creature spell cast
 /// with suspend that gained haste is a creature with haste (CR 702.62a). Each is an effect of a layer (`layers::effect_layer`)
-/// or a change of control; it keeps its timestamp and duration.
+/// or a change of control; it keeps its timestamp and duration. So does a replacement effect made about the spell for the
+/// permanent it becomes (`GrantedReplacementDef::becomes`, CR 608.3: Illusionary Mask's).
 pub fn carry_effects(cx: &mut Cx, spell: ObjectId, permanent: ObjectId) {
+    if cx.s().effects.is_empty() {
+        return;
+    }
+    let cards = cx.cards();
     let carries = |e: &cantrip_state::ContinuousEffect| {
-        e.affected == spell && (layers::effect_layer(e.kind).is_some() || matches!(e.kind, EffectKind::Control(_)))
+        e.affected == spell
+            && (changes_spell_for_permanent(e.kind)
+                || matches!(e.kind, EffectKind::Replacement { card, index, .. } if cards.get(card).granted_replacements[index as usize].becomes))
     };
     let carried: Vec<cantrip_state::ContinuousEffect> = cx.s().effects.iter().filter(|e| carries(e)).copied().collect();
     if carried.is_empty() {
@@ -2906,6 +3165,66 @@ pub fn carry_effects(cx: &mut Cx, spell: ObjectId, permanent: ObjectId) {
     }
 }
 
+/// Whether an effect of `kind` that a resolved spell or ability put on a permanent spell goes on applying to the permanent
+/// that spell becomes (CR 400.7a: one that changes its characteristics - an effect of a layer, `layers::effect_layer` - or
+/// its controller): what that permanent has once it is there (`carry_effects`) and what it is judged with as it enters
+/// (CR 614.12, `as_it_would_exist`).
+fn changes_spell_for_permanent(kind: EffectKind) -> bool {
+    layers::effect_layer(kind).is_some() || matches!(kind, EffectKind::Control(_))
+}
+
+/// Whether `entering` is a permanent spell that a resolved spell or ability changed on the stack in a way the permanent it
+/// becomes keeps (CR 400.7a, `changes_spell_for_permanent`) and `of` says - so that, as it enters, it is not what its card or
+/// copy effect alone would make it (CR 614.12; whose effects those are: `cantrip_api::enters_as_spell`). Asked only where an
+/// answer depends on it, and nearly every entry has none: with no effect in the game at all it is answered at once, and
+/// otherwise only an effect on it is looked at, and whose it is only where there is one.
+fn spell_changed(cx: &Cx, entering: &Entering, of: impl Fn(EffectKind) -> bool) -> bool {
+    let id = entering.object;
+    let effects = &cx.s().effects;
+    !effects.is_empty()
+        && effects.iter().any(|e| e.affected == id && changes_spell_for_permanent(e.kind) && of(e.kind))
+        && cantrip_api::enters_as_spell(cx.s(), id)
+}
+
+/// The most tokens a creation makes a player control, phased-out ones among them: a limit the repository owner allowed
+/// (`docs/rules-exceptions.md`, RX-11), not a rule. Doublers of token doublers - Extravagant Replication copying Doubling
+/// Season each upkeep - ask for 2^2059 tokens in four upkeeps, which no machine holds; and the engine's cost of each entry,
+/// and what the client can draw, grow with the permanents there (KI-180). A creation makes tokens for a player only while
+/// they control fewer than this (`token_room`), and the game goes on. Per player, so that one player at the limit never
+/// stops another's tokens being made. A token that comes under a player's control otherwise (a control-changing effect) is
+/// never refused or removed: the limit is on creating. One constant: the owner's figure was "255 or 512", and 512 keeps a
+/// player's count of creatures, targets and the like past 255 - where a narrow type would wrap - reachable and tested.
+pub const MOST_TOKENS_A_PLAYER_CONTROLS: usize = 512;
+
+/// How many more tokens a creation can make for `player`: the room left under `MOST_TOKENS_A_PLAYER_CONTROLS` by the tokens
+/// they control, on the battlefield or phased out, none once they are at it (or past it, by taking control of others).
+/// Nontoken permanents are bounded by decks and by hand play: not counted, nor limited. The token a copy of a permanent
+/// spell becomes is not created (CR 111.13), so it is not limited, but once there it counts as any token does. The one
+/// place the rule of the limit is decided.
+pub(crate) fn token_room(s: &GameState, player: PlayerId) -> usize {
+    let theirs = s.battlefield().iter().chain(s.zone(Zone::PHASED_OUT)).filter(|&&id| s.obj(id).token && s.obj(id).controller == player).count();
+    MOST_TOKENS_A_PLAYER_CONTROLS.saturating_sub(theirs)
+}
+
+/// A count of tokens asked for, as the length of the list that asks for them: held at `MOST_TOKENS_A_PLAYER_CONTROLS` before
+/// the list is made, since no creation makes a player more than that (RX-11).
+pub(crate) fn tokens_asked(count: u32) -> usize {
+    (count as usize).min(MOST_TOKENS_A_PLAYER_CONTROLS)
+}
+
+/// The room `player` has left in a creation under way: their `token_room` as it is first asked, kept in `rooms`.
+fn room_left<'a>(s: &GameState, rooms: &'a mut Vec<(PlayerId, usize)>, player: PlayerId) -> &'a mut usize {
+    let at = match rooms.iter().position(|&(p, _)| p == player) {
+        Some(at) => at,
+        None => {
+            rooms.push((player, token_room(s, player)));
+            rooms.len() - 1
+        }
+    };
+    &mut rooms[at].1
+}
+
+/// Creates tokens (CR 111.2): each a new object on the battlefield, from no zone.
 pub fn create_tokens(cx: &mut Cx, card: CardId, controller: PlayerId, count: u32, tapped: bool) -> R<Vec<ObjectId>> {
     create_tokens_as(cx, card, controller, count, tapped, None, &[])
 }
@@ -2919,7 +3238,7 @@ fn create_tokens_as(
     copy: Option<Copiable>,
     with: &[(CounterKind, i32)],
 ) -> R<Vec<ObjectId>> {
-    let tokens: Vec<(CardId, PlayerId)> = (0..count).map(|_| (card, controller)).collect();
+    let tokens = vec![(card, controller); tokens_asked(count)];
     create_tokens_batch(cx, &tokens, tapped, copy, with)
 }
 
@@ -2993,23 +3312,29 @@ pub fn create_tokens_worded(
     spell: Option<&StackItem>,
     attacking: Option<Target>,
 ) -> R<Vec<ObjectId>> {
-    create_tokens_onto(cx, tokens, tapped, Copies::All(copy), with, words, spell, None, attacking.map(AttackEntry::Defender))
+    create_tokens_onto(cx, tokens, tapped, Copies::All(copy), with, words, spell, &[], attacking.map(AttackEntry::Defender))
 }
 
-/// Creates a token "attached to" a permanent (CR 111.1, 303.4): `Game::create_token_attached`, with the words of the text
-/// making it (CR 612.4).
-pub fn create_token_attached(cx: &mut Cx, card: CardId, controller: PlayerId, host: ObjectId) -> R<Vec<ObjectId>> {
+/// Creates tokens, each "attached to" its own permanent, as one instruction (CR 111.1, 303.4, 101.4):
+/// `Game::create_tokens_attached`, with the words of the text making them (CR 612.4). All enter at once and what watches
+/// tokens entering sees one event (CR 603.2c).
+pub fn create_tokens_attached(cx: &mut Cx, tokens: &[(CardId, PlayerId, ObjectId)]) -> R<Vec<ObjectId>> {
     let words = match cx.cause() {
         Cause::Spell(source) | Cause::Ability { source, .. } => Query::words(&*cx, source),
         _ => Words::NONE,
     };
-    create_tokens_onto(cx, &[(card, controller)], false, Copies::All(None), &[], words, None, Some(host), None)
+    let made: Vec<(CardId, PlayerId)> = tokens.iter().map(|&(card, controller, _)| (card, controller)).collect();
+    let hosts: Vec<ObjectId> = tokens.iter().map(|&(_, _, host)| host).collect();
+    create_tokens_onto(cx, &made, false, Copies::All(None), &[], words, None, &hosts, None)
 }
 
-/// `create_tokens_worded`, each token an effect says is created attached to `host` entering so (CR 303.4): an Aura only
-/// if it could legally enchant `host` as it enters, and not created otherwise (CR 303.4i); an Equipment if it could
-/// equip it, and unattached otherwise (CR 301.5e); a Fortification follows the same rule for a land (CR 301.6);
-/// anything else enters unattached (CR 303.4h). The choice is the effect's, not a target (hexproof does not matter).
+/// `create_tokens_worded`, each token an effect says is created attached to a host entering so (CR 303.4): `hosts` are
+/// the hosts of the tokens asked for, by place in `tokens` (none when empty), and each token made enters attached to the
+/// host of the token asked for that it is one of "those tokens" for, or that an effect added it for (`replace::token_batch`;
+/// a token an effect added for the whole event has none). An Aura only if it could legally enchant its host as it enters, and not created otherwise
+/// (CR 303.4i); an Equipment if it could equip it, and unattached otherwise (CR 301.5e); a Fortification follows the
+/// same rule for a land (CR 301.6); anything else enters unattached (CR 303.4h). The choice is the effect's, not a target
+/// (hexproof does not matter).
 #[allow(clippy::too_many_arguments)]
 fn create_tokens_onto(
     cx: &mut Cx,
@@ -3019,13 +3344,13 @@ fn create_tokens_onto(
     with: &[(CounterKind, i32)],
     words: Words,
     spell: Option<&StackItem>,
-    host: Option<ObjectId>,
+    hosts: &[ObjectId],
     defender: Option<AttackEntry<'_>>,
 ) -> R<Vec<ObjectId>> {
     // The replacement effects that apply to the tokens' entry with more of their modified events to do once they are
     // created (CR 614.6), done at the end; none where the creation stops on a question.
     let outer = replace::afterward_scope(cx);
-    let created = create_tokens_entering(cx, tokens, tapped, copies, with, words, spell, host, defender);
+    let created = create_tokens_entering(cx, tokens, tapped, copies, with, words, spell, hosts, defender);
     let rest = replace::afterward_done(cx, outer);
     if created.is_ok() {
         replace::rest_of_replacements(cx, rest);
@@ -3042,7 +3367,7 @@ fn create_tokens_entering(
     with: &[(CounterKind, i32)],
     words: Words,
     spell: Option<&StackItem>,
-    host: Option<ObjectId>,
+    hosts: &[ObjectId],
     defender: Option<AttackEntry<'_>>,
 ) -> R<Vec<ObjectId>> {
     // Replacements inspect copy exceptions and changed text too (CR 614.12).
@@ -3069,7 +3394,17 @@ fn create_tokens_entering(
     let mut arriving: Vec<(ObjectId, PlayerId, Entering, Option<PlayerId>, usize)> = Vec::with_capacity(tokens.len());
     // The token asked for that each token made is one of "those tokens" for, once a replacement has changed the creation.
     let mut places: Vec<Option<usize>> = Vec::with_capacity(tokens.len());
+    // A creation makes each player no more tokens than they have room for (`token_room`, RX-11): the first of theirs that
+    // enter, in the order asked for and then added, and none once they are at the limit; the game goes on. Each player's
+    // room is judged by their own tokens, as it is first needed, and only a token that enters uses it up: one that is not
+    // created (below) leaves its place to the next. The one place every creation is held to it; the token a copy of a
+    // permanent spell becomes is not created, and is not held to it.
+    let mut rooms: Vec<(PlayerId, usize)> = Vec::new();
     for (place, &(card, copy, controller)) in tokens.iter().enumerate() {
+        let made_for = controller;
+        if spell.is_none() && *room_left(cx.s(), &mut rooms, made_for) == 0 {
+            continue;
+        }
         let (card, copy, back_up, one_face) = token_faces(cx.cards(), card, copy);
         let turn = cx.s().turn.number;
         let timestamp = cx.st().timestamp();
@@ -3083,6 +3418,12 @@ fn create_tokens_entering(
         // The token a copy of a permanent spell becomes was promised the gift the spell was (CR 707.10, ruling 2024-07-26).
         token.gift = spell.and_then(|s| s.gift);
         let id = cx.st().push_obj(token);
+        // The token a copy of a permanent spell becomes is "the permanent that spell becomes" (CR 608.3f, 707.10f): the
+        // effects of spells and abilities that changed the copy on the stack go on applying to it (CR 400.7a), and it is
+        // judged with them as it enters (CR 614.12), as a card's spell is - carried to it now, before its entry is worked out.
+        if let Some(spell) = spell {
+            carry_effects(cx, spell.object, id);
+        }
         let aura = spell.filter(|_| cx.card(card).enchant.is_some());
         let mut entering = Entering { object: id, controller, tapped, counters: entry_counters(with), copy, prepared: false, chosen_color: None, chosen_subtype: None, chosen_subtype_pair: None, chosen_player: None, chosen_card: None, chosen_option: None, chosen_number: None, chosen_object: None, emblem: None, attach: aura.and_then(|i| i.target(0).object()), attach_player: aura.and_then(|i| i.target(0).player()), x: 0 , transformed: back_up, protector: None, read_ahead: None, riot_haste: false, instead: None, becomes: None, own: None, melded: None, counters_if: None };
         prepare_entry(cx, &mut entering)?;
@@ -3111,7 +3452,7 @@ fn create_tokens_entering(
         }
         // "Create a token attached to [a permanent]" (CR 303.4h-i, 301.5e): an Aura that could not enchant it is not
         // created; an Equipment that could not equip it is created unattached; anything else enters unattached.
-        if let Some(host) = host {
+        if let Some(host) = stands_for(place).and_then(|asked| hosts.get(asked).copied()) {
             // CR 614.12: attachment legality is determined as the token would
             // exist on the battlefield, including entry changes and continuous effects.
             let prospective = as_it_would_exist(cx, &entering);
@@ -3125,6 +3466,22 @@ fn create_tokens_entering(
                 entering.attach = Some(host);
             } else if (chars.has_subtype(Subtype::Equipment) || chars.has_subtype(Subtype::Fortification)) && allowed {
                 entering.attach = Some(host);
+            }
+        } else if spell.is_none() {
+            // An Aura token created attached to nothing in particular chooses what it enchants as it enters, as an Aura card put onto
+            // the battlefield does (CR 303.4f), and with nothing it could enchant is not created (CR 303.4g, 111.7): a token copy of an Aura
+            // (Yenna, Redtooth Regent). A copy of an Aura spell has the spell's target (above).
+            let prospective = as_it_would_exist(cx, &entering);
+            if prospective.chars.has_subtype(Subtype::Aura) {
+                let hosts = crate::attach::aura_hosts(cx, id, &prospective.chars, entering.controller, prospective.mana_value, &[id]);
+                match crate::attach::choose_among_hosts(cx, id, entering.controller, hosts)? {
+                    crate::attach::HostChoice::None => continue,
+                    crate::attach::HostChoice::Unanswered => {}
+                    crate::attach::HostChoice::Host(chosen) => {
+                        entering.attach = chosen.object();
+                        entering.attach_player = chosen.player();
+                    }
+                }
             }
         }
         // A token enters the battlefield as it is created (CR 111.1): the replacements of a permanent's entry apply to it
@@ -3146,14 +3503,18 @@ fn create_tokens_entering(
             madness: false,
             pays_characteristic: false,
             exiled_with: None,
+            sent_by: ObjectId::NONE,
             flashback: false,
-            exile_instead: ExileInstead::Never,
+            exile_instead: ExileInsteads::NONE,
+            bottom: false,
+            countered_to: None,
             adventure: false,
             commander_components: [ObjectId::NONE; 8],
             omen: false,
             rebound: false,
             on_adventure: false,
             rebounding: false,
+            plotted: false,
             destroy: false,
             regenerated: false,
             regeneration_shield: false,
@@ -3184,6 +3545,9 @@ fn create_tokens_entering(
             attacking.push(id);
         }
         arriving.push((id, controller, entering, change.put_by, place));
+        if spell.is_none() {
+            *room_left(cx.s(), &mut rooms, made_for) -= 1;
+        }
     }
     for (id, controller, entering, put_by, place) in arriving {
         let chosen = keep_chosen(cx, &entering);
@@ -3211,8 +3575,8 @@ fn create_tokens_entering(
         cx.st().zone_push(Zone::BATTLEFIELD, id);
         emblem_as_it_arrives(cx, &entering, id);
         events.push(match spell {
-            Some(spell) => Event::ZoneChange { old: spell.object, new: id, from: Zone::STACK, to: Zone::BATTLEFIELD, part: false, reason: ZoneReason::Resolve, put_by, enchanted_left: None, from_revealed_hand: false, to_revealed_hand: false },
-            None => Event::ZoneChange { old: id, new: id, from: Zone::GONE, to: Zone::BATTLEFIELD, part: false, reason: ZoneReason::Created, put_by, enchanted_left: None, from_revealed_hand: false, to_revealed_hand: false },
+            Some(spell) => Event::ZoneChange { old: spell.object, new: id, from: Zone::STACK, to: Zone::BATTLEFIELD, part: false, reason: ZoneReason::Resolve, put_by, enchanted_left: None, from_revealed_hand: false, to_revealed_hand: false, sent_by: ObjectId::NONE },
+            None => Event::ZoneChange { old: id, new: id, from: Zone::GONE, to: Zone::BATTLEFIELD, part: false, reason: ZoneReason::Created, put_by, enchanted_left: None, from_revealed_hand: false, to_revealed_hand: false , sent_by: ObjectId::NONE },
         });
         // CR 303.4f, 301.5e: created attached to something, it became attached to it.
         events.extend(entered_attached(cx, id));
@@ -3413,7 +3777,7 @@ pub fn copy_spell_as(cx: &mut Cx, spell: ObjectId, copier: PlayerId, new_targets
     cx.st().stack_push(item);
     let item = *cx.s().stack.last().expect("the copy was just put on the stack");
     let targets = cx.s().targets(&item).to_vec();
-    became_targets(cx, targets, copy, copier, false);
+    became_targets(cx, targets, &item);
     cx.emit(Event::Copied { copy, original: spell, player: copier });
     Ok(Some(copy))
 }
@@ -3466,24 +3830,32 @@ pub fn copy_ability(cx: &mut Cx, ability: Target, copier: PlayerId, new_targets:
     let item = *cx.s().stack.last().expect("the ability copy was just put on the stack");
     // Each object or player it targets becomes a target once, however many of its slots name it (CR 115.2).
     let targets = cx.s().targets(&item).to_vec();
-    became_targets(cx, targets, item.object, copier, true);
+    became_targets(cx, targets, &item);
     Ok(Some(item.serial))
 }
 
 /// "You may choose new targets" (CR 115.7d-e, 707.10c): for each target occurrence, either keep its original
 /// identity or choose a different target. The completed set, not an intermediate set, must be legal; an original
-/// target that was already illegal may remain unchanged. `asked_about` names the original object in the prompt.
-/// Copies are not put on the stack until this returns; an existing spell is updated only after it returns.
+/// target that was already illegal may remain unchanged. `asked_about` names the original object in the prompt (a spell, or
+/// an ability's source); an ability on the stack is named by its serial too (`RequestKind::ChooseTarget::ability`), and an
+/// ability copy being made is asked about as the copy. Copies are not put on the stack until this returns; an existing
+/// spell or ability is updated only after it returns.
 fn retarget(cx: &mut Cx, mut item: StackItem, asked_about: ObjectId, chooser: PlayerId) -> R<StackItem> {
     let specs = crate::resolve::spell_specs(cx.cards(), cx.s(), &item);
     // The chooser decides; the spell or ability's controller supplies "you"
     // and determines whose hexproof is relevant (CR 115.7d).
-    let asker = cx.item_asker(&item, item.controller);
+    let asker = crate::resolve::item_targeting_asker(&*cx, &item);
     let original = cx.s().targets(&item).to_vec();
     let originally_legal: Vec<bool> = (0..original.len())
         .map(|at| crate::resolve::target_legal(cx.cards(), cx.s(), &cx.g.log, &item, at))
         .collect();
     let (of, shares) = (cx.s().spec_of(&item).to_vec(), cx.s().shares(&item).to_vec());
+    // Which ability the question is about, when it is one on the stack (CR 115.7d): its source alone does not say, since two
+    // of its abilities may be there and it may have left (CR 113.7a). An ability copy whose targets are chosen as it is made
+    // is on no stack yet (CR 707.10c), and is not the ability it copies: its question says the targets are the copy's.
+    let ability = (item.kind != StackKind::Spell && cx.s().stack.iter().any(|i| i.kind != StackKind::Spell && i.serial == item.serial))
+        .then_some(item.serial);
+    let copy = item.kind != StackKind::Spell && ability.is_none();
     // Each empty answer retains that occurrence, including an illegal or gone
     // object. Never put such an object into a target-candidate UI (CR 115.7d).
     let mut retry = false;
@@ -3504,14 +3876,15 @@ fn retarget(cx: &mut Cx, mut item: StackItem, asked_about: ObjectId, chooser: Pl
                     let mut candidates = crate::actions::item_target_candidates(cx, &asker, &spec, earlier, &item, slot_player);
                     candidates.retain(|candidate| *candidate != current && !targets[run.start..index].contains(candidate));
                     if candidates.is_empty() { continue; }
-                    let label = if retry {
-                        "Those targets can't be chosen together. Choose a new target or none to keep the current one."
-                    } else {
-                        "Choose a new target or none to keep the current one."
+                    let label = match (retry, copy) {
+                        (true, false) => "Those targets can't be chosen together. Choose a new target or none to keep the current one.",
+                        (false, false) => "Choose a new target or none to keep the current one.",
+                        (true, true) => "Those targets can't be chosen together. Choose a new target for the copy, or none to keep the one it copied.",
+                        (false, true) => "Choose a new target for the copy, or none to keep the one it copied.",
                     };
                     let ask = RequestKind::ChooseTarget { replacing: Some((index as u32, current)), label, slot_player, source: asked_about,
                         purpose: Purpose::Targets, candidates, optional: true, least: 0, count: 1,
-                        any_number: false, together: None };
+                        any_number: false, together: None, ability };
                     if let Answer::Targets(chosen) = cx.ask_core(chooser, ask, false)?
                         && let Some(&target) = chosen.first()
                     {
@@ -3559,17 +3932,26 @@ fn fits_together(cx: &Cx, item: &StackItem, targets: &[Target], slot: usize, spe
     select::targets_together(&crate::resolve::as_item(cx, item), spec.together_at(u32::from(item.counted)).as_slice(), item.controller, item.object, &set)
 }
 
-/// `chooser` may choose new targets for a spell on the stack (CR 115.7d): Sudden Substitution's "then the spell's controller
-/// may choose new targets for it". Nothing for anything but a spell on the stack. Each new target becomes a target.
-pub fn choose_new_targets(cx: &mut Cx, spell: ObjectId, chooser: PlayerId) -> R<()> {
-    let Some(at) = cx.s().stack.iter().position(|i| i.kind == StackKind::Spell && i.object == spell) else {
-        return Ok(());
+/// `chooser` may choose new targets for the spell or ability on the stack that `of` names (CR 115.7d-f): a `Target::Object`
+/// spell (Sudden Substitution's "then the spell's controller may choose new targets for it", Invert Polarity, Speedball) or a
+/// `Target::Ability` activated or triggered ability (Deflecting Swat's "target spell or ability"). Any number of its targets
+/// may be left as they are, even illegal ones; each new one must be legal and leave the unchanged legal ones legal, judged
+/// only as the completed set (CR 115.7e); a divided total keeps its division (CR 115.7f). Its targets are judged as the
+/// spell's or ability's own (its source and controller), whoever chooses. Nothing for anything not on the stack, or with no
+/// targets (a mana ability never is there, CR 605.3b). Each new target becomes a target of it (CR 601.2c, 602.2b, 603.3d).
+pub fn choose_new_targets(cx: &mut Cx, of: Target, chooser: PlayerId) -> R<()> {
+    let at = match of {
+        Target::Object(o) => cx.s().stack.iter().position(|i| i.kind == StackKind::Spell && i.object == o),
+        Target::Ability(serial) => cx.s().stack.iter().position(|i| i.kind != StackKind::Spell && i.serial == serial),
+        _ => None,
     };
-    let before = cx.s().targets(&cx.s().stack[at]).to_vec();
-    let after = retarget(cx, cx.s().stack[at], spell, chooser)?;
+    let Some(at) = at else { return Ok(()) };
+    let item = cx.s().stack[at];
+    let before = cx.s().targets(&item).to_vec();
+    let after = retarget(cx, item, item.object, chooser)?;
     cx.st().stack_set(at, after);
     let new: Vec<Target> = cx.s().targets(&after).iter().copied().filter(|t| !before.contains(t)).collect();
-    became_targets(cx, new, spell, after.controller, false);
+    became_targets(cx, new, &after);
     Ok(())
 }
 
@@ -3589,7 +3971,7 @@ pub fn change_target(cx: &mut Cx, of: Target, chooser: PlayerId, new: Option<fn(
     let mut item = cx.s().stack[at];
     let count = item.target_count as usize;
     // Its targets are judged as the spell or ability it is (CR 607.5).
-    let asker = cx.item_asker(&item, item.controller);
+    let asker = crate::resolve::item_targeting_asker(&*cx, &item);
     let all = cx.s().targets(&item).to_vec();
     // Nobody is asked anything when some target has nowhere else to go, since then nothing changes at all.
     let mut options: Vec<Vec<Target>> = Vec::with_capacity(count);
@@ -3623,8 +4005,10 @@ pub fn change_target(cx: &mut Cx, of: Target, chooser: PlayerId, new: Option<fn(
         let new = if others.len() == 1 {
             others[0]
         } else {
+            // Which ability it is, when it is one, as `retarget` names it (CR 115.7a).
             let ask = RequestKind::ChooseTarget { replacing: None, label: "", slot_player: None, together: None,
                 source: item.object,
+                ability: (item.kind != StackKind::Spell).then_some(item.serial),
                 purpose: Purpose::Targets,
                 candidates: others.clone(),
                 optional: false,
@@ -3642,7 +4026,7 @@ pub fn change_target(cx: &mut Cx, of: Target, chooser: PlayerId, new: Option<fn(
     let (of, shares) = (cx.s().spec_of(&item).to_vec(), cx.s().shares(&item).to_vec());
     cx.st().set_item_targets(&mut item, &changed, &of, &shares);
     cx.st().stack_set(at, item);
-    became_targets(cx, changed, item.object, item.controller, item.kind != StackKind::Spell);
+    became_targets(cx, changed, &item);
     Ok(())
 }
 
@@ -3667,7 +4051,7 @@ pub fn change_a_target_to(cx: &mut Cx, of: Target, to: ObjectId, chooser: Player
     let mut item = cx.s().stack[at];
     let count = item.target_count as usize;
     // Its targets are judged as the spell or ability it is (CR 607.5).
-    let asker = cx.item_asker(&item, item.controller);
+    let asker = crate::resolve::item_targeting_asker(&*cx, &item);
     let new = Target::Object(to);
     let all = cx.s().targets(&item).to_vec();
     let spec_of = cx.s().spec_of(&item).to_vec();
@@ -3710,14 +4094,14 @@ pub fn change_a_target_to(cx: &mut Cx, of: Target, to: ObjectId, chooser: Player
                 })
                 .collect();
             let eligible = (0..modes.len() as u8).collect();
-            let ask = RequestKind::ChooseModes { source: to, modes, eligible, count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false };
+            let ask = RequestKind::ChooseModes { source: to, modes, eligible, count: 1, at_most: 0, affordable: Vec::new(), additional_cost: false, repeat: false, pawprints: Vec::new() };
             match cx.ask_core(chooser, ask, false)? {
                 Answer::Modes(chosen) => changeable[chosen.first().map_or(0, |&m| m as usize).min(changeable.len() - 1)],
                 _ => changeable[0],
             }
         }
         _ => {
-            let ask = RequestKind::ChooseTarget { replacing: None,
+            let ask = RequestKind::ChooseTarget { replacing: None, ability: None,
                 label: "The target to change to this creature",
                 slot_player: None,
                 together: None,
@@ -3737,7 +4121,7 @@ pub fn change_a_target_to(cx: &mut Cx, of: Target, to: ObjectId, chooser: Player
     };
     cx.st().set_item_target(&mut item, slot, new);
     cx.st().stack_set(at, item);
-    became_targets(cx, [new], item.object, item.controller, item.kind != StackKind::Spell);
+    became_targets(cx, [new], &item);
     Ok(())
 }
 
@@ -3761,13 +4145,14 @@ pub fn change_spell_controller(cx: &mut Cx, spell: ObjectId, player: PlayerId) {
 }
 
 /// A spell on the stack is exiled instead of put into its owner's graveyard as it leaves the stack (CR 614.1a): the
-/// replacement of that move is set on its stack item (`StackItem::exile_instead`), as when the effect that had it cast set it.
+/// replacement of that move is added on its stack item (`StackItem::exile_instead`) to any it is already subject to - each
+/// is its own effect, and its controller chooses which applies as it leaves (CR 616.1).
 pub fn set_spell_exile_instead(cx: &mut Cx, spell: ObjectId, instead: ExileInstead) {
     let Some(at) = cx.s().stack.iter().position(|i| i.kind == StackKind::Spell && i.object == spell) else {
         return;
     };
     let mut item = cx.s().stack[at];
-    item.exile_instead = instead;
+    item.exile_instead = item.exile_instead.with(instead);
     cx.st().stack_set(at, item);
 }
 
@@ -3787,7 +4172,9 @@ pub fn resolve_copy_as_token(cx: &mut Cx, item: &StackItem, at: usize) -> R<()> 
         Some(copy) => copy,
         None => Copiable::of(spell.card),
     };
-    let words = if values.has_exceptions() { Words::NONE } else { cantrip_api::words(cx.s(), item.object) };
+    // Its words are its copiable values' (CR 707.2); a text change an effect made to the spell is one of the effects the token
+    // keeps (CR 400.7a, `create_tokens_entering`), applied once, on top.
+    let words = if values.has_exceptions() { Words::NONE } else { values.words };
     let copy = if values.has_exceptions() { Some(values) } else { None };
     // A copy keeps the alternative cost paid for the original (CR 707.10): a copy of a spell cast for sneak becomes a token
     // that enters tapped and attacking what the original's returned creature attacked (CR 702.190b), unless the rules keep
@@ -3795,12 +4182,11 @@ pub fn resolve_copy_as_token(cx: &mut Cx, item: &StackItem, at: usize) -> R<()> 
     let attacking = item.attacking;
     let tokens = create_tokens_worded(cx, &[(values.card, item.controller)], attacking, copy, &[], words, Some(item), attacking.then_some(item.subject))?;
     // The spell became that token (CR 707.10f), as a card's spell becomes its permanent: what the copy was cast for, which a
-    // copy copies, is found through the copy's `Copied` event (`sneak::was_cast_for_sneak`).
+    // copy copies, is found through the copy's `Copied` event (`sneak::was_cast_for_sneak`). What spells and abilities did to
+    // the permanent spell (Spider-Verse's haste for the copy it makes) went on to the token as it was made, to judge it with
+    // as it entered (CR 400.7a, 614.12, `create_tokens_entering`).
     if let Some(&token) = tokens.first() {
         cx.st().update_obj(item.object, |o| o.became = Some(token));
-        // What spells and abilities did to the permanent spell goes on applying to the token it becomes (CR 400.7a): Spider-Verse's
-        // haste for the copy it makes.
-        carry_effects(cx, item.object, token);
     }
     for token in tokens.into_iter().filter(|_| door != 0) {
         unlock_door(cx, token, door, item.controller);
@@ -3824,7 +4210,9 @@ fn draw_with_receipt(cx: &mut Cx, player: PlayerId) -> Option<ObjectId> {
     if replace::draw_replaced(cx, player) {
         return None;
     }
-    let Some(&top) = cx.s().zone(Zone::library(player)).first() else {
+    // The top card: a token put into the library is no card (CR 108.2b), and a library holding only tokens has no cards
+    // in it to draw (CR 121.4).
+    let Some(top) = cx.s().library_top(player) else {
         cx.st().update_player(player, |p| p.drew_from_empty = true);
         return None;
     };
@@ -3844,7 +4232,7 @@ fn draw_with_receipt(cx: &mut Cx, player: PlayerId) -> Option<ObjectId> {
         {
             cx.emit(Event::Revealed { player, card });
             let ability = AbilityRef::miracle(cx.s().obj(card).card);
-            cx.st().trigger_push(PendingTrigger { event_amount: None,
+            cx.st().trigger_push(PendingTrigger { chosen: None, cause: None, event_amount: None,
                 source: card,
                 ability,
                 controller: player,
@@ -3886,6 +4274,7 @@ fn which_miracle(cx: &mut Cx, player: PlayerId, card: ObjectId, miracles: &[cant
         affordable: Vec::new(),
         additional_cost: false,
         repeat: false,
+        pawprints: Vec::new(),
     };
     match cx.ask_core(player, ask, false) {
         Ok(Answer::Modes(chosen)) => chosen.first().and_then(|&i| miracles.get(i as usize)).copied(),
@@ -3905,6 +4294,13 @@ pub fn draw_cards_with_receipt(cx: &mut Cx, player: PlayerId, count: u32) -> Vec
 }
 
 fn draw_cards_receipted<const RECEIPT: bool>(cx: &mut Cx, player: PlayerId, count: u32) -> Vec<ObjectId> {
+    // A run going on past a question it could not stop at is thrown away from that question (`Cx::past_its_question`): it
+    // makes no draws, which are the 2^K K "draw two cards instead" make of one, each asking (#3451). Nor is any made once
+    // the game has ended, which it does at once (CR 104.1): Laboratory Maniac's win instead of the first of Mathemagics's
+    // 2^X draws ends them.
+    if cx.s().is_over() || cx.past_its_question() {
+        return Vec::new();
+    }
     let (count, replaced) = if RECEIPT {
         replace::draw_count_with_receipt(cx, player, count)
     } else {
@@ -3912,11 +4308,15 @@ fn draw_cards_receipted<const RECEIPT: bool>(cx: &mut Cx, player: PlayerId, coun
     };
     let mut cards = Vec::new();
     for n in 0..count {
+        if cx.s().is_over() || cx.past_its_question() {
+            break;
+        }
         // Cards are drawn one at a time (CR 121.2): what a draw changed with no event (a replacement effect used up) is a
         // point of the game the state triggers see before the next.
         if n > 0 {
-            // CR 121.4: with the library empty and the attempt already made, and no effect to replace or forbid a draw,
-            // each draw left only repeats it - an instruction for 2^32 or more cards (Mathemagics) ends here.
+            // CR 121.4: with the library empty and the attempt already made, and no effect to replace or forbid a draw but
+            // ones that only make more draws of it, each draw left only repeats it - an instruction for 2^32 or more cards
+            // (Mathemagics) ends here, and so do the 2^K draws K "draw two cards instead" make of one.
             if replace::draws_only_repeat_an_attempt_from_an_empty_library(cx, player) {
                 break;
             }
@@ -4044,8 +4444,8 @@ pub fn mill_together(cx: &mut Cx, mills: &[(PlayerId, u32)]) -> Vec<ObjectId> {
 fn mill_counted(cx: &mut Cx, counts: &[(PlayerId, u32)]) -> Vec<ObjectId> {
     let mut moves: Vec<Moving> = Vec::new();
     for &(player, count) in counts {
-        let top = cx.s().zone(Zone::library(player)).iter().take(count as usize).copied();
-        moves.extend(top.map(|c| Moving::to(c, Zone::graveyard(player))));
+        // The top cards, a token there being none (CR 108.2b).
+        moves.extend(cx.s().library_cards(player).take(count as usize).map(|c| Moving::to(c, Zone::graveyard(player))));
     }
     move_together(cx, &moves, ZoneReason::Mill)
         .into_iter()
@@ -4614,7 +5014,7 @@ fn apply_damage_with(cx: &mut Cx, event: DamageEvent, view: Option<DamageView>, 
                     None => batch.life.push((p, -i64::from(amount))),
                 }
             }
-            let poison = (if infect { amount } else { 0 } + u32::from(toxic)).min(u32::from(u16::MAX)) as u16;
+            let poison = if infect { amount } else { 0 } + u32::from(toxic);
             if poison > 0 {
                 // "That source's controller" (CR 120.3b) and "that creature's controller" (CR 702.164c) gives them, at once
                 // as results of the one damage, so "if you would put one or more counters" is theirs.
@@ -4690,7 +5090,13 @@ pub(crate) fn protection_prevents(cx: &Cx, source: ObjectId, target: Target, com
                 return None;
             }
             let target_chars = layers::chars(cx.cards(), cx.s(), &cx.g.log, id);
-            let source_chars = layers::source_chars(cx.cards(), cx.s(), &cx.g.log, source);
+            if !target_chars.has_protection() {
+                return None;
+            }
+            // Protection prevents damage from a source with the quality (CR 702.16e): the source as a source of damage,
+            // colorless where a static ability makes it a colorless source of damage (Ghostly Flame), while targeting,
+            // blocking and attaching ask the object's own colors (CR 702.16b-d, f).
+            let source_chars = cx.damage_source_chars(source);
             if !target_chars.protected_from_by(&source_chars, || cantrip_api::mana_value_of(&|card| cx.card(card), cx.s(), source, &source_chars), cx.controller(source)) {
                 return None;
             }
@@ -4739,14 +5145,14 @@ pub fn lose_life_together(cx: &mut Cx, losses: &[(PlayerId, i32)]) -> i32 {
             None => merged.push((player, -i64::from(n))),
         }
     }
-    life_together(cx, &merged)
+    life_together(cx, &merged, false)
 }
 
 /// The changes of life of one simultaneous event, each its own occurrence (CR 101.4, 119.3): replaced and judged allowed
 /// (`prepare_life_changes`, `retain_life_changes`) before any of them applies, then announced together (CR 603.2c). The life
 /// lost.
-fn life_together(cx: &mut Cx, life: &[(PlayerId, i64)]) -> i32 {
-    let mut changes = prepare_life_changes(cx, life);
+fn life_together(cx: &mut Cx, life: &[(PlayerId, i64)], paid: bool) -> i32 {
+    let mut changes = prepare_life_changes(cx, life, paid);
     retain_life_changes(cx, &mut changes);
     let mut events = Vec::with_capacity(changes.len());
     let total = apply_life_changes(cx, changes, &mut events);
@@ -4790,9 +5196,9 @@ pub fn pay_life_with_permanents(cx: &mut Cx, source: ObjectId, permanents: &[Obj
         .map(|id| Moving { reason: Some(ZoneReason::Destroy), ..Moving::to(id, Zone::graveyard(cx.s().obj(id).owner)) })
         .collect();
     if moves.is_empty() {
-        life_together(cx, &life);
+        life_together(cx, &life, true);
     } else {
-        cx.instruction(|cx| move_together_entering_event(cx, &moves, ZoneReason::Other, None, &life, &[]), |_| true);
+        cx.instruction(|cx| move_together_entering_event(cx, &moves, ZoneReason::Other, None, &life, true, &[]), |_| true);
     }
 }
 
@@ -4811,9 +5217,9 @@ pub fn together(cx: &mut Cx, parts: cantrip_api::Together) -> i32 {
     let hits: Vec<(ObjectId, Target, u32)> = parts.damage.iter().copied().filter(|&(_, _, amount)| amount != 0).collect();
     if hits.is_empty() {
         if moves.is_empty() {
-            return life_together(cx, &life);
+            return life_together(cx, &life, false);
         }
-        let (_, seen, lost) = cx.instruction(|cx| move_together_entering_event(cx, &moves, ZoneReason::Other, None, &life, &[]), |_| true);
+        let (_, seen, lost) = cx.instruction(|cx| move_together_entering_event(cx, &moves, ZoneReason::Other, None, &life, false, &[]), |_| true);
         let events = discarded_events(cx, &moves[..discarding], &seen);
         if !events.is_empty() {
             cx.emit_batch(&events, None);
@@ -4831,14 +5237,14 @@ pub fn together(cx: &mut Cx, parts: cantrip_api::Together) -> i32 {
             let (_, mut dealt, mut batch) = damage_formed(cx, &hits, false);
             let results = batch.dealt_events(cx, &mut dealt).map(|gains| batch.prepare_results(cx, gains));
             let lost = if moves.is_empty() {
-                let lost = life_together(cx, &life);
+                let lost = life_together(cx, &life, false);
                 if !dealt.is_empty() {
                     cx.record_batch(&dealt);
                     settle::collect_batch(cx, &dealt, None, start);
                 }
                 lost
             } else {
-                let (_, seen, lost) = move_together_entering_event(cx, &moves, ZoneReason::Other, None, &life, &dealt);
+                let (_, seen, lost) = move_together_entering_event(cx, &moves, ZoneReason::Other, None, &life, false, &dealt);
                 let events = discarded_events(cx, &moves[..discarding], &seen);
                 if !events.is_empty() {
                     cx.emit_batch(&events, None);
@@ -4862,7 +5268,7 @@ pub fn together(cx: &mut Cx, parts: cantrip_api::Together) -> i32 {
 /// results are one loss for each player merges them first (`lose_life_together`); damage's are one loss for each player and
 /// one lifelink gain for each source (CR 119.9-10, 702.15e). Replacements run in APNAP order, each player's results in the
 /// order given, before any original life update, including when a replacement changes a result's sign.
-fn prepare_life_changes(cx: &mut Cx, changes: &[(PlayerId, i64)]) -> Vec<(PlayerId, i32)> {
+fn prepare_life_changes(cx: &mut Cx, changes: &[(PlayerId, i64)], paid: bool) -> Vec<(PlayerId, i32)> {
     let mut prepared = Vec::with_capacity(changes.len());
     if changes.is_empty() {
         return prepared;
@@ -4872,7 +5278,7 @@ fn prepare_life_changes(cx: &mut Cx, changes: &[(PlayerId, i64)]) -> Vec<(Player
             if p != player {
                 continue;
             }
-            let delta = prepare_life_change(cx, player, amount);
+            let delta = prepare_life_change(cx, player, amount, paid);
             if delta != 0 {
                 prepared.push((player, delta));
             }
@@ -4894,7 +5300,7 @@ fn prepare_damage_life(cx: &mut Cx, player: PlayerId, results: &[(i64, bool)], c
     }
     let mut proposals: Vec<Proposal> = results.iter().filter_map(|&(amount, damage)| {
         let amount = amount as i32;
-        allowed(cx, amount).then_some(Proposal::LifeChange(LifeChange { player, amount, damage, alongside: 0 }))
+        allowed(cx, amount).then_some(Proposal::LifeChange(LifeChange { player, amount, damage, alongside: 0, paid: false }))
     }).collect();
     replace::damage_life_results(cx, &mut proposals);
     changes.extend(proposals.into_iter().filter_map(|p| match p {
@@ -4933,7 +5339,18 @@ pub fn life_total_cant_change(s: &GameState, player: PlayerId) -> bool {
 /// number (CR 119.5). Simultaneous losses and damage results use the same preparation through `prepare_life_changes`,
 /// deferring their updates and announcement until every player's change is prepared.
 pub fn change_life(cx: &mut Cx, player: PlayerId, delta: impl Into<i64>) {
-    let delta = prepare_life_change(cx, player, delta);
+    change_life_as(cx, player, delta, false);
+}
+
+/// `player` pays `amount` life (CR 119.4, 118.3): losing it (CR 119.4), as `change_life` does, but a change the effects that
+/// replace "paying life" can see (`LifeChange::paid`), and one an effect that leaves nothing of it pays in full - the cost is paid
+/// (Ashiok, Wicked Manipulator). Whether it can be paid is judged before it is made (`actions::can_pay_life`).
+pub fn pay_life(cx: &mut Cx, player: PlayerId, amount: i32) {
+    change_life_as(cx, player, -i64::from(amount), true);
+}
+
+fn change_life_as(cx: &mut Cx, player: PlayerId, delta: impl Into<i64>, paid: bool) {
+    let delta = prepare_life_change(cx, player, delta, paid);
     if delta == 0 {
         return;
     }
@@ -4945,7 +5362,7 @@ pub fn change_life(cx: &mut Cx, player: PlayerId, delta: impl Into<i64>) {
 
 /// The shared life-change pipeline before its update: single-player changes apply it at once; simultaneous losses and
 /// damage results prepare every player's changes first (CR 101.4, 120.4c, 614.1a, 616.1).
-fn prepare_life_change(cx: &mut Cx, player: PlayerId, delta: impl Into<i64>) -> i32 {
+fn prepare_life_change(cx: &mut Cx, player: PlayerId, delta: impl Into<i64>, paid: bool) -> i32 {
     let delta = delta.into() as i32;
     if delta == 0 || !cx.s().in_game(player) {
         return 0;
@@ -4963,7 +5380,7 @@ fn prepare_life_change(cx: &mut Cx, player: PlayerId, delta: impl Into<i64>) -> 
     // CR 614.1a, 616.1: "you gain that much life plus 1 instead", "they lose twice that much life instead". The event
     // history records the life that actually changed. A gain an effect turned into a loss, or a loss into a gain, the player
     // can't have is nothing (the Platinum Emperion rulings).
-    let delta = crate::replace::life_change(cx, player, delta);
+    let delta = crate::replace::life_change(cx, player, delta, paid);
     if delta == 0 || !cx.s().in_game(player) || blocked(cx, player, delta) {
         return 0;
     }
@@ -5005,7 +5422,9 @@ pub fn regenerate_instead(cx: &mut Cx, ids: &[(ObjectId, bool)]) -> Vec<ObjectId
             o.damage = 0;
             o.deathtouched = false;
         });
-        tap(cx, id);
+        // "Its controller taps it" (CR 701.19a, 701.19b).
+        let by = cx.s().obj(id).controller;
+        tap(cx, id, by);
         // An attacking or blocking creature that regenerates is removed from combat (CR 506.4) - a planeswalker being attacked
         // that is one too with it; one that is neither is not.
         if cx.s().attackers.iter().any(|a| a.id == id) || cx.s().blockers.contains(&id) {
@@ -5310,18 +5729,24 @@ pub fn add_lore_counters(cx: &mut Cx) {
 /// A player gets energy counters, put by `by` (CR 107.14, 122.6), or pays them with a negative `delta` (CR 122.1).
 pub fn change_energy(cx: &mut Cx, player: PlayerId, delta: i32, by: PlayerId) {
     if delta > 0 {
-        counters::put_on_player(cx, player, counters::PlayerCounts { energy: delta.min(u16::MAX as i32) as u16, ..Default::default() }, by);
+        counters::put_on_player(cx, player, counters::PlayerCounts { energy: delta.unsigned_abs(), ..Default::default() }, by);
         return;
     }
-    let pay = (-delta).clamp(0, 255) as u8;
-    cx.st().update_player(player, |p| p.pay_energy(pay));
+    cx.st().update_player(player, |p| p.pay_energy(delta.unsigned_abs()));
 }
 
 /// Proliferate (CR 701.34a): the permanents on the battlefield and the players in the game that have a counter are
 /// offered, battlefield order first; any number are chosen, and each gets one more of every kind it had. What each had is
 /// read before any counter goes on, so one put on by a replacement effect is not "already there" for a later one. The
 /// proliferating player puts them all (CR 122.6a).
+///
+/// The proliferate is an event replacement effects apply to first (CR 614.1a, `replace::would_proliferate`): one that
+/// replaces it ("proliferate twice instead") leaves nothing of it to do here. Once done it is recorded
+/// (`Event::Proliferated`), whatever was chosen - nothing, or nothing there to choose, included.
 pub fn proliferate(cx: &mut Cx, player: PlayerId, source: ObjectId) -> R<()> {
+    if crate::replace::would_proliferate(cx, player, source) {
+        return Ok(());
+    }
     let mut candidates: Vec<Target> = cx
         .s()
         .battlefield()
@@ -5337,9 +5762,10 @@ pub fn proliferate(cx: &mut Cx, player: PlayerId, source: ObjectId) -> R<()> {
         }
     }
     if candidates.is_empty() {
+        cx.emit(Event::Proliferated { player });
         return Ok(());
     }
-    let ask = RequestKind::ChooseTarget { replacing: None, label: "", slot_player: None, together: None,
+    let ask = RequestKind::ChooseTarget { replacing: None, ability: None, label: "", slot_player: None, together: None,
         source,
         purpose: Purpose::Targets,
         count: cantrip_state::count_u32(candidates.len()),
@@ -5348,10 +5774,13 @@ pub fn proliferate(cx: &mut Cx, player: PlayerId, source: ObjectId) -> R<()> {
             least: 0,
         any_number: true,
     };
-    let Answer::Targets(chosen) = cx.ask_core(player, ask, false)? else { return Ok(()) };
+    let Answer::Targets(chosen) = cx.ask_core(player, ask, false)? else {
+        cx.emit(Event::Proliferated { player });
+        return Ok(());
+    };
     // Read every recipient before any replacement runs. All kinds on one recipient are one placement, whether
     // that recipient is a permanent or a player (CR 701.34a); no sequential per-kind player applications.
-    let one = |n: u8| u16::from(n > 0);
+    let one = |n: u32| u32::from(n > 0);
     let mut placements = Vec::new();
     let mut players = Vec::new();
     for target in chosen {
@@ -5372,13 +5801,14 @@ pub fn proliferate(cx: &mut Cx, player: PlayerId, source: ObjectId) -> R<()> {
     // The counter path shares damage's APNAP scheduling and defers every original result until all replacements
     // have been prepared, including those for players (CR 101.4, 616.1).
     counters::put_mixed_together(cx, &placements, &players, counters::How::Effect);
+    cx.emit(Event::Proliferated { player });
     Ok(())
 }
 
-/// Taps an untapped permanent (CR 701.26a): only a live, phased-in permanent on the battlefield can become tapped.
-pub fn tap(cx: &mut Cx, id: ObjectId) {
+/// `by` taps an untapped permanent (CR 701.26a): only a live, phased-in permanent on the battlefield can become tapped.
+pub fn tap(cx: &mut Cx, id: ObjectId, by: PlayerId) {
     if tap_quietly(cx, id) {
-        cx.emit(Event::Tapped { permanent: id });
+        cx.emit(Event::Tapped { permanent: id, player: by });
     }
 }
 
@@ -5386,6 +5816,11 @@ pub fn tap(cx: &mut Cx, id: ObjectId) {
 /// `Event::Tapped`s are announced together (`tap_together`, CR 603.2c).
 pub fn tap_quietly(cx: &mut Cx, id: ObjectId) -> bool {
     if !live(cx.s(), id) || !cx.s().obj(id).zone.is(ZoneKind::Battlefield) || cx.s().obj(id).tapped {
+        return false;
+    }
+    // Becoming tapped is an event a replacement effect may watch for (CR 614.1): only a lasting one a spell or ability made
+    // does (Illusionary Mask's), so none is looked for in a game with no lasting effect.
+    if !cx.s().effects.is_empty() && !crate::replace::tap(cx, id) {
         return false;
     }
     cx.st().update_obj(id, |o| o.tapped = true);
@@ -5396,16 +5831,28 @@ pub fn tap_quietly(cx: &mut Cx, id: ObjectId) -> bool {
 /// teamwork cost taps, any other cost that taps several (CR 601.2h, 602.2b). Each is tapped, then what watches them sees one
 /// batch of events, so a "whenever one or more creatures you control become tapped" ability triggers once. The permanents that
 /// became tapped.
-pub fn tap_together(cx: &mut Cx, ids: &[ObjectId]) -> Vec<ObjectId> {
-    tap_together_with(cx, &mut Vec::new(), ids)
+pub fn tap_together(cx: &mut Cx, ids: &[ObjectId], by: PlayerId) -> Vec<ObjectId> {
+    tap_together_with(cx, &mut Vec::new(), ids, by)
 }
 
 /// `tap_together` for a cost whose `{T}` was paid already (CR 602.2b, 601.2h): the permanents in `pending` were tapped
 /// quietly (`tap_quietly`) and are announced in the same batch as the ones tapped now, since one cost taps them at once. They
 /// are announced even when none of `ids` becomes tapped, and `pending` is left empty.
-pub fn tap_together_with(cx: &mut Cx, pending: &mut Vec<ObjectId>, ids: &[ObjectId]) -> Vec<ObjectId> {
+pub fn tap_together_with(cx: &mut Cx, pending: &mut Vec<ObjectId>, ids: &[ObjectId], by: PlayerId) -> Vec<ObjectId> {
+    tap_together_as(cx, pending, ids, |_, _| by)
+}
+
+/// `tap_together` for an effect that has each player tap permanents they control (CR 701.26a): each permanent's controller taps
+/// it, not the effect's controller, so "whenever you tap an untapped creature an opponent controls" does not see an opponent tap
+/// their own (Hylda of the Icy Crown, ruling 2023-09-01, Tangle Wire). Power Sink, Raiding Party.
+pub fn tap_together_by_controllers(cx: &mut Cx, ids: &[ObjectId]) -> Vec<ObjectId> {
+    tap_together_as(cx, &mut Vec::new(), ids, |cx, id| cx.s().obj(id).controller)
+}
+
+/// `tap_together_with`, with `by` naming the player who taps each permanent.
+fn tap_together_as(cx: &mut Cx, pending: &mut Vec<ObjectId>, ids: &[ObjectId], by: impl Fn(&Cx, ObjectId) -> PlayerId) -> Vec<ObjectId> {
     let tapped: Vec<ObjectId> = ids.iter().copied().filter(|&id| tap_quietly(cx, id)).collect();
-    let events: Vec<Event> = pending.drain(..).chain(tapped.iter().copied()).map(|permanent| Event::Tapped { permanent }).collect();
+    let events: Vec<Event> = pending.drain(..).chain(tapped.iter().copied()).map(|permanent| Event::Tapped { permanent, player: by(cx, permanent) }).collect();
     if !events.is_empty() {
         cx.emit_batch(&events, None);
     }
@@ -5513,13 +5960,15 @@ pub fn monstrosity(cx: &mut Cx, id: ObjectId, n: i32, by: PlayerId) {
     cx.emit(Event::Monstrous { permanent: id });
 }
 
-/// A permanent becomes saddled until end of turn (CR 702.171b).
+/// A permanent becomes saddled until end of turn (CR 702.171b), and what watches for it triggers: each resolution of a saddle
+/// ability does so, a permanent already saddled this turn included.
 pub fn saddle(cx: &mut Cx, id: ObjectId) {
     if !live(cx.s(), id) || !cx.s().obj(id).zone.is(ZoneKind::Battlefield) {
         return;
     }
     let turn = cx.s().turn.number;
     cx.st().update_obj(id, |o| o.marks.saddled_turn = turn);
+    cx.emit(Event::BecameSaddled { permanent: id });
 }
 
 /// A permanent becomes solved (CR 719.3a): it is given the solved designation (CR 719.3b), which it keeps until it leaves
@@ -5535,13 +5984,29 @@ pub fn solve(cx: &mut Cx, id: ObjectId) {
 
 /// Suspect a creature (CR 701.60a): a permanent on the battlefield becomes suspected until it leaves the battlefield, an
 /// effect whose layer-6 grant is menace and "This creature can't block" (CR 701.60c). A suspected permanent can't become
-/// suspected again (CR 701.60d), and nothing triggers then.
+/// suspected again (CR 701.60d), and nothing triggers then; nor does one a static ability says can't become suspected (CR
+/// 101.2, `CardDef::suspect_bans`).
 pub fn suspect(cx: &mut Cx, id: ObjectId) {
     if !live(cx.s(), id) || !cx.s().obj(id).zone.is(ZoneKind::Battlefield) || Query::is_suspected(cx, id) {
         return;
     }
+    if crate::static_rules::cant_become_suspected(cx, cx.cards(), id) {
+        return;
+    }
     Game::add_effect(cx, id, id, EffectKind::Suspected, Duration::Indefinite);
     cx.emit(Event::Suspected { permanent: id });
+}
+
+/// A permanent stops being suspected (CR 701.60a: "until a spell or ability causes it to no longer be suspected"): the
+/// suspected designation is removed, and with it the menace and "This creature can't block" it gave (CR 701.60c). One that is
+/// not suspected is unchanged, and it can be suspected again later (CR 701.60d only bars it while it is).
+pub fn unsuspect(cx: &mut Cx, id: ObjectId) {
+    let effects_before = cx.s().effects.len();
+    cx.st().effects_retain(|e| !(e.affected == id && e.kind == EffectKind::Suspected));
+    // An effect that ends changes the game with no event (CR 603.8).
+    if cx.s().effects.len() < effects_before {
+        cx.state_changed();
+    }
 }
 
 /// Two creatures fight (CR 701.14a): each deals damage equal to its power to the other, at once, as one event (CR 120.2;
@@ -5663,11 +6128,12 @@ pub fn enter_attacking(cx: &mut Cx, entered: &[ObjectId], defender: Target) {
 }
 
 /// `enter_attacking` for tokens created together with an entry each (`create_tokens_attacking_each`, CR 508.4). `places[i]`
-/// is the entry `created[i]` is one of "those tokens" for (`replace::token_batch`), none for a token a replacement added of
-/// its own. The first token made for an entry attacks its defender, as the effect says. A further one a replacement made
-/// for it (Doubling Season) attacks the defender too when the effect names exactly one ("attacking that opponent"), and
-/// otherwise what its controller chooses among what the entry allows ("that player or a planeswalker they control"). One
-/// a replacement added (Quina's Frog) is made for no entry, so the effect specifies nothing it attacks: its controller
+/// is the entry `created[i]` is one of "those tokens" for, or that a replacement added it for (Chatterfang's "that many"
+/// Squirrels, `PlusCount::ForTheGroup`), through `replace::token_batch`; none for a token a replacement added for the
+/// whole event. The first token made for an entry attacks its defender, as the effect says. A further one a replacement made
+/// for it (Doubling Season, Chatterfang) attacks the defender too when the effect names exactly one ("attacking that
+/// opponent"), and otherwise what its controller chooses among what the entry allows ("that player or a planeswalker they
+/// control"). One a replacement added for the event (Quina's Frog) is made for no entry, so the effect specifies nothing it attacks: its controller
 /// chooses among everything it could (`enter_attacking_by_choice`). Each choice is made as the token enters, before its
 /// entry is matched (CR 603.6a).
 fn enter_attacking_each(cx: &mut Cx, created: &[ObjectId], places: &[Option<usize>], entries: &[EntersAttacking]) {
@@ -5713,7 +6179,7 @@ fn choose_entering_defender(cx: &mut Cx, id: ObjectId, controller: PlayerId, can
         [only] => Some(only),
         _ => {
             let first = candidates[0];
-            let ask = RequestKind::ChooseTarget { replacing: None,
+            let ask = RequestKind::ChooseTarget { replacing: None, ability: None,
                 label: "Choose what it attacks as it enters attacking: a player, a planeswalker or a battle.",
                 slot_player: None,
                 together: None,
@@ -5763,7 +6229,7 @@ fn enter_attacking_by_choice(cx: &mut Cx, entered: &[ObjectId]) {
 /// Settles one phased-out permanent from layer 2's order (`layers::control_order`): settled only where the rules ask who
 /// controls it though it is treated as not existing (CR 800.4a, 702.26n: a player leaving).
 fn settle_controller(cx: &mut Cx, id: ObjectId) -> bool {
-    let order = layers::control_order(cx.cards(), cx.s(), &cx.g.log);
+    let (order, _) = control_settled(cx);
     match order.into_iter().find(|&(of, _, _)| of == id) {
         Some((_, controller, by_effect)) => write_controller(cx, id, controller, by_effect),
         None => false,
@@ -5785,6 +6251,9 @@ fn write_controller(cx: &mut Cx, id: ObjectId, controller: PlayerId, by_effect: 
         if o.controller != controller {
             o.controller = controller;
             o.controlled_since = turn;
+            // A Ring-bearer stops being one as another player gains control of it (CR 701.54a), for good: it is not its
+            // new controller's, and does not become its old one's again as control comes back.
+            o.marks.ring_bearer = false;
         }
     });
     if controller != obj.controller {
@@ -5851,7 +6320,7 @@ fn source_interval_begins(cx: &Cx, e: &cantrip_state::ContinuousEffect) -> bool 
     for record in cx.g.log.iter().skip(since as usize) {
         let transition = match record.event {
             Event::Untapped { permanent } if permanent == e.source && tapped && record.serial >= tapped_since => Some(false),
-            Event::Tapped { permanent } if permanent == e.source && tapped && record.serial >= tapped_since => Some(true),
+            Event::Tapped { permanent, .. } if permanent == e.source && tapped && record.serial >= tapped_since => Some(true),
             Event::ControlChanged { permanent, controller, .. } if permanent == e.source && controlled => Some(controller == e.controller),
             Event::PhasedOut { permanent, .. } if permanent == e.source && (controlled || record.serial >= tapped_since) => Some(false),
             Event::PhasedIn { permanent } if permanent == e.source && (controlled || record.serial >= tapped_since) => Some(true),
@@ -6115,7 +6584,34 @@ pub fn end_lapsed_conditions(cx: &mut Cx) -> bool {
     true
 }
 
-/// Settles the controller of every permanent (CR 613.1b, layer 2) as layer 2's order says (`layers::control_order`): the
+/// What layer 2 makes of every permanent's controller (`layers::control_order`), with the changes no player may make held
+/// (CR 101.2): a permanent on the battlefield whose controller layer 2 would change to a player who can't gain control of
+/// it (`static_rules::cant_gain_control`, judged on the game as it is, before any change) keeps the controller it has, and
+/// the order is made again with it kept there, as what reads its controller reads the player who still controls it; again
+/// while that holds another. "Can't gain control" forbids the change, the moment control would pass, and nothing else: a
+/// permanent another player already controls is not "theirs" to protect, and control coming back to the protecting player
+/// is theirs to gain. Whether any change was held. Free while no controller would change.
+pub(crate) fn control_settled(cx: &Cx) -> (Vec<(ObjectId, PlayerId, bool)>, bool) {
+    let mut held: Vec<(ObjectId, PlayerId)> = Vec::new();
+    loop {
+        let order = layers::control_order_holding(cx.cards(), cx.s(), &cx.g.log, &held);
+        let s = cx.s();
+        let refused: Vec<(ObjectId, PlayerId)> = order
+            .iter()
+            .filter(|&&(id, to, _)| {
+                let o = s.obj(id);
+                o.zone.is(ZoneKind::Battlefield) && o.controller != to && crate::static_rules::cant_gain_control(cx, cx.cards(), id, to)
+            })
+            .map(|&(id, _, _)| (id, s.obj(id).controller))
+            .collect();
+        if refused.is_empty() {
+            return (order, !held.is_empty());
+        }
+        held.extend(refused);
+    }
+}
+
+/// Settles the controller of every permanent (CR 613.1b, layer 2) as layer 2's order says (`control_settled`): the
 /// control-changing effects in timestamp order unless one depends on another (CR 613.8) - one permanent's controller can
 /// decide whom another's effect gives control to (an Aura's controller), and that is a dependency, not a repetition. Whether
 /// any controller changed. Free while no control-changing effect applies and no permanent's control was ever changed.
@@ -6123,12 +6619,28 @@ pub fn settle_control(cx: &mut Cx) -> bool {
     if !control_may_change(cx) {
         return false;
     }
-    let order = layers::control_order(cx.cards(), cx.s(), &cx.g.log);
     let start = cx.g.log.len();
+    let mut before = None;
     let mut changed = false;
-    for (id, controller, by_effect) in order {
-        if cx.s().obj(id).zone.is(ZoneKind::Battlefield) {
-            changed |= write_controller(cx, id, controller, by_effect);
+    // A change of control a "can't gain control" held can be let go by the changes made with it - the permanent that
+    // forbade it changing hands - so control is settled again while a held change is among changes made; each round but
+    // the last changes a controller and holds one, and no more can be held than there are permanents.
+    for _ in 0..=cx.s().battlefield().len() {
+        let (order, held) = control_settled(cx);
+        // The board just before the changes, which an ability that triggers on losing control looks back on (CR 603.10d).
+        let moving = order.iter().any(|&(id, controller, _)| cx.s().obj(id).zone.is(ZoneKind::Battlefield) && cx.s().obj(id).controller != controller);
+        if moving && before.is_none() {
+            before = Some((cx.s().battlefield().to_vec(), crate::settle::Then::now(cx)));
+        }
+        let mut round = false;
+        for (id, controller, by_effect) in order {
+            if cx.s().obj(id).zone.is(ZoneKind::Battlefield) {
+                round |= write_controller(cx, id, controller, by_effect);
+            }
+        }
+        changed |= round;
+        if !(round && held) {
+            break;
         }
     }
     if changed {
@@ -6136,7 +6648,18 @@ pub fn settle_control(cx: &mut Cx) -> bool {
         // control of [it]", CR 603.2) is looked for once every permanent's controller is settled.
         let events: Vec<Event> =
             cx.g.log[start..].iter().map(|r| r.event).filter(|e| matches!(e, Event::ControlChanged { .. })).collect();
-        crate::settle::collect_batch(cx, &events, None, start);
+        let before = before.as_ref().map(|(battlefield, then)| crate::settle::Before { battlefield, then, seen_by_all: &[] });
+        // The changes of control are what an effect beginning or ending made, not an instruction of their own: looking for
+        // their triggers leaves standing what the resolution has changed with no event and not yet said the end of
+        // (`StateCheck`) - judged again where the card says its instruction ends - so a second change after them with
+        // nothing said between is still found (`Cx::unsaid`).
+        let said = cx.g.check;
+        crate::settle::collect_batch(cx, &events, before, start);
+        let check = &mut cx.g.check;
+        check.due |= said.due;
+        check.open |= said.open;
+        check.done |= said.done;
+        check.judged = said.judged;
     }
     changed
 }
@@ -6254,7 +6777,7 @@ fn face_down_to_reveal(cx: &Cx, which: impl Fn(&Obj) -> bool) -> Vec<(PlayerId, 
 /// A player gets poison counters (CR 122.1f), put on them by `by` (CR 122.6a); ten lose the game as a state-based action
 /// (CR 704.5c).
 pub fn give_poison(cx: &mut Cx, player: PlayerId, amount: u32, by: PlayerId) {
-    counters::put_on_player(cx, player, counters::PlayerCounts { poison: amount.min(u16::MAX as u32) as u16, ..Default::default() }, by);
+    counters::put_on_player(cx, player, counters::PlayerCounts { poison: amount, ..Default::default() }, by);
 }
 
 /// The way `player` loses the game to the next state-based action check (CR 704.5a-c, 704.6c), if they do: 0 or less life,
@@ -6296,15 +6819,10 @@ pub fn loses_to_state_based_actions_given(cx: &Cx, player: PlayerId, commander_b
 /// ruling). A player who can't win the game (Platinum Angel's "your opponents can't win the game") does not, and nor does
 /// one with an opponent who can't lose it: winning is every opponent losing (CR 104.2b, 104.3e).
 pub fn win_game(cx: &mut Cx, player: PlayerId) {
-    if cx.s().player(player).lost || cx.s().is_over() {
+    if !can_win(cx, player) {
         return;
     }
     let opponents: Vec<PlayerId> = cx.s().opponents(player).collect();
-    if crate::static_rules::cant_win(&*cx, cx.cards(), player)
-        || opponents.iter().any(|&o| crate::static_rules::doesnt_lose(&*cx, cx.cards(), o, LossReason::Effect))
-    {
-        return;
-    }
     for &o in &opponents {
         cx.st().update_player(o, |pl| pl.lost = true);
     }
@@ -6315,6 +6833,15 @@ pub fn win_game(cx: &mut Cx, player: PlayerId) {
         cx.record(Event::GameLost { player: o, reason: LossReason::Effect });
     }
     end_game(cx, Outcome::Won(player));
+}
+
+/// Whether an effect that states that `player` wins the game would have them win it now (`win_game`): they are still in
+/// a game that goes on, they can win it, and no opponent of theirs can't lose it (CR 104.2b, 104.3e).
+pub(crate) fn can_win(cx: &Cx, player: PlayerId) -> bool {
+    !cx.s().player(player).lost
+        && !cx.s().is_over()
+        && !crate::static_rules::cant_win(cx, cx.cards(), player)
+        && !cx.s().opponents(player).any(|o| crate::static_rules::doesnt_lose(cx, cx.cards(), o, LossReason::Effect))
 }
 
 /// Records each player whose controller is no longer the one in `before`, which holds each player's (CR 723.1): what a
@@ -6715,10 +7242,10 @@ mod tests {
     fn tap_only_changes_a_live_untapped_permanent_on_the_battlefield() {
         let (mut game, held) = game_with(&[&ANIMATOR]);
         let permanent = game.state.battlefield()[0];
-        let mut cx = Cx { g: &mut game, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: None, producing: None, reached: None };
+        let mut cx = Cx { g: &mut game, frame: usize::MAX, cursor: 0, mana_source: None, entering: None, lineage: Vec::new(), damage: None, asked_at: None, doer: Some(PlayerId(0)), producing: None, reached: None };
         cantrip_api::Game::tap(&mut cx, permanent);
         assert!(cx.s().obj(permanent).tapped);
-        assert_eq!(cx.g.log.iter().filter(|r| matches!(r.event, Event::Tapped { permanent: id } if id == permanent)).count(), 1);
+        assert_eq!(cx.g.log.iter().filter(|r| matches!(r.event, Event::Tapped { permanent: id, .. } if id == permanent)).count(), 1);
         let mark = cx.s().mark();
         let events = cx.g.log.len();
         cantrip_api::Game::tap(&mut cx, permanent);

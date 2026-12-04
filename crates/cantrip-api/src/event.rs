@@ -57,7 +57,10 @@ impl DamageKind {
         self.0 & (1 << 6) != 0
     }
 
-    pub const fn colors(self) -> ColorSet {
+    /// The source's own colors as it dealt the damage, which the rules keep whatever makes it colorless as a source of
+    /// damage for a while (Ghostly Flame's ruling: "the color was not removed from the damage"). What "a red source" asks
+    /// of past damage is `Query::damage_colors` over these.
+    pub const fn own_colors(self) -> ColorSet {
         ColorSet(self.0 & 0b1_1111)
     }
 }
@@ -171,7 +174,10 @@ pub enum Event {
     SpellCast { spell: ObjectId, player: PlayerId, nth: u32, options: u32 },
     /// An object or player became the target of a spell or ability (CR 115.10). `by` is the spell, or the source of the ability;
     /// `ability` says which it was, since an ability's source can itself be a spell on the stack ("when you cast this spell").
-    BecameTarget { target: Target, by: ObjectId, controller: PlayerId, ability: bool },
+    /// `serial` is that spell's or ability's own stack item (`StackItem::serial`), what `Target::Ability` names an ability by:
+    /// "that spell or ability" (ward, CR 702.21a) is that very item, whatever else of the same source is on the stack and
+    /// wherever it is - one whose target was changed (CR 115.7) is often not the top one.
+    BecameTarget { target: Target, by: ObjectId, controller: PlayerId, ability: bool, serial: u32 },
     /// An object moved between zones. A token's creation comes from no zone (`Zone::GONE`).
     ///
     /// `part`: `new` is one of the merged permanent `old`'s components other than its topmost, put into `to` as `old` left the
@@ -191,10 +197,15 @@ pub enum Event {
         /// Continuous hand visibility on each side of this move. These are actual-time observations, not a later
         /// query of a revealing source that may have left. The old and new sides can differ in a simultaneous batch.
         from_revealed_hand: bool,
-        to_revealed_hand: bool },
-    /// Damage was dealt. `controller` and `kind.colors()` are the source's as it dealt it (CR 120.3, 609.7): "damage red sources
-    /// you controlled dealt this turn" counts a source that has since changed controller or color, or left (Temple of
-    /// Power's ruling), and a spell's or an ability's source by what it was on the stack or the battlefield then.
+        to_revealed_hand: bool,
+        /// The object whose replacement effect last changed where it went (CR 614.1a; `ZoneChange::sent_by`), or
+        /// `ObjectId::NONE`: a card Kalitas, Traitor of Ghet exiles in place of a death was exiled by Kalitas, not by
+        /// whatever destroyed the creature (the record's `cause`).
+        sent_by: ObjectId },
+    /// Damage was dealt. `controller` and `kind.own_colors()` are the source's as it dealt it (CR 120.3, 609.7): "damage red
+    /// sources you controlled dealt this turn" counts a source that has since changed controller or color, or left (Temple of
+    /// Power's ruling), and a spell's or an ability's source by what it was on the stack or the battlefield then - its colors
+    /// as a source of damage read through `Query::damage_colors`.
     Damage {
         source: ObjectId, target: Target, amount: u32, kind: DamageKind, controller: PlayerId,
         /// Total excess damage this recipient was dealt by ALL sources in this simultaneous damage event (CR 120.10).
@@ -260,7 +271,13 @@ pub enum Event {
     /// A library was searched (CR 701.23).
     /// `player` searched the library of `library` (CR 701.23, 701.23f): their own, or another player's.
     Searched { player: PlayerId, library: PlayerId },
-    Tapped { permanent: ObjectId },
+    /// `player` tapped an untapped permanent (CR 701.26a): the player whose instruction, cost or turn-based action did it - the
+    /// controller of the spell or ability whose effect says "tap" (or the player it tells to tap their own), the player paying a
+    /// cost that taps it (CR 601.2h, 602.2b), the active player for the creatures an attack declaration taps (CR 508.1f) or an
+    /// enlist cost. Never recorded for a permanent that was already tapped. "Whenever you tap an untapped creature an opponent
+    /// controls" (Hylda of the Icy Crown) reads it: a spell or ability that tells an opponent to tap their own creature is
+    /// that opponent's doing, not yours.
+    Tapped { permanent: ObjectId, player: PlayerId },
     /// A tapped permanent became untapped (CR 701.26b). Never emitted for a prohibited untap, an already untapped
     /// permanent, or an untap replaced by removing a stun counter (CR 122.1d). Wake Thrasher and Mesmeric Orb listen
     /// for this event; a simultaneous untap announces all its events in one batch (CR 603.2c).
@@ -280,7 +297,7 @@ pub enum Event {
     /// payment is made, so a spell's come before its `Cast`: "using mana produced by [this]", "mana from a Treasure was spent
     /// to cast it" (`History::mana_spent_to_cast`). Only recorded.
     /// `rider` is the "when that mana is spent" delayed ability the mana carried (`ManaFrom::rider`), 0 for none: one event
-    /// for each source and rider.
+    /// for each source and rider, and its snow mana (`snow`, CR 107.4h) apart from its other mana, so `snow` is 0 or all of it.
     ManaSpent { player: PlayerId, source: ObjectId, on: ObjectId, cast: bool, mana: ManaTally, snow: u32, rider: u32 },
     /// Of the mana `player` spent to pay a cost of `on` (as `ManaSpent` says), `n` of the type `mana` paid its X, where only
     /// some mana may be spent on X ("Spend only black and/or red mana on X", CR 107.3, 601.2h): which mana pays which part
@@ -306,8 +323,19 @@ pub enum Event {
     /// (CR 608.2h). "Creatures that crewed it this turn" asks `History::crewed`.
     Crewed { creature: ObjectId, vehicle: ObjectId },
     /// `creature` saddled `mount` (CR 702.171c): it was tapped to pay the cost of the permanent's saddle ability, the saddle
-    /// counterpart of `Crewed`, emitted the same way (Canyon Vaulter).
+    /// counterpart of `Crewed`, emitted the same way (Canyon Vaulter). "Creatures that saddled it this turn" asks `History::saddled` (Giant Beaver).
     Saddled { creature: ObjectId, mount: ObjectId },
+    /// `card`, now in exile, became plotted (CR 702.170a): it was exiled to pay a plot special action, or an effect said it becomes
+    /// plotted (Aven Interrupter). It names the card where it is in exile - a new object (CR 400.7) - and its owner, who may cast it
+    /// for free as a sorcery on a later turn (CR 702.170d). "When this card becomes plotted" (Aloe Alchemist) is the card's own ability,
+    /// functioning in exile.
+    Plotted { card: ObjectId, player: PlayerId },
+    /// A permanent became saddled (CR 702.171a-b): the resolution of a saddle ability, as the permanent is given the designation. A
+    /// permanent that was already saddled this turn becomes saddled again when another saddle ability resolves (it is "saddle N"
+    /// that makes it so, whatever it was), which is why "becomes saddled for the first time each turn" is a limit (Stubborn
+    /// Burrowfiend). Not emitted for a permanent that has left the battlefield by then. The creatures that were tapped to pay for
+    /// it are `Saddled`, at activation.
+    BecameSaddled { permanent: ObjectId },
     /// A player became the monarch (CR 725.1, 725.4): it was not theirs before.
     BecameMonarch { player: PlayerId },
     /// A player took the initiative (CR 726.1), even one who had it (CR 726.5): what makes them venture into Undercity
@@ -316,6 +344,13 @@ pub enum Event {
     /// Creatures were declared as attackers (CR 508.1): "whenever you attack" (CR 508.1m). Not for creatures put onto
     /// the battlefield attacking (CR 508.4).
     AttackersDeclared { player: PlayerId, count: u32 },
+    /// A creature the active player could have declared as an attacker, recorded as attackers are about to be declared (CR
+    /// 508.1), before anything is chosen: one of some legal declaration that pays no cost to attack (CR 508.1c-d, 508.1h;
+    /// `AttackRules::free_attackers`, the owner's ruling of 2026-11-29) - an attack that costs something, whether or not it
+    /// could have been paid, counts for nothing. Recorded whatever is then declared, attackers or none, and not at all for a
+    /// combat with no declaration (a skipped combat, no creature able). The object as it was (CR 400.7): what Season of the
+    /// Witch's "creatures that couldn't attack" reads (`History::could_attack_this_turn`). Recorded only, for the history.
+    CouldAttack { creature: ObjectId },
     /// A creature blocks an attacker (CR 509.1, 509.1g): one event for each blocker and each attacker it blocks, so an
     /// attacker blocked by two sees both, and a creature blocking several attackers (CR 509.1a) has one for each. `declared`
     /// marks one event of each new blocker: the first attacker it was declared or caused to block. The other members of that attacker's
@@ -339,6 +374,15 @@ pub enum Event {
     Solved { permanent: ObjectId },
     /// A permanent became suspected (CR 701.60a): it was not suspected before (CR 701.60d).
     Suspected { permanent: ObjectId },
+    /// A player chose a creature as their Ring-bearer (CR 701.54a) as the Ring tempted them: "whenever you choose a creature
+    /// as your Ring-bearer" (Call of the Ring), the creature that was their Ring-bearer already included.
+    RingBearerChosen { player: PlayerId, creature: ObjectId },
+    /// The Ring tempted a player (CR 701.54d): they completed 701.54a's actions, even with no creature to choose (`bearer`
+    /// `None`), the creature chosen otherwise. "Whenever the Ring tempts you" triggers on it, "if you chose a creature other
+    /// than [this] as your Ring-bearer" reads `bearer`, and the number of times the Ring has tempted a player - how many
+    /// abilities their Ring has (CR 701.54c), "the Ring has tempted you two or more times this game" - is how many of these
+    /// the history holds for them (`History::times_ring_tempted`).
+    RingTempted { player: PlayerId, bearer: Option<ObjectId> },
     /// A permanent entered the battlefield face down (CR 708.3: turned face down before it entered; manifest, CR 701.40a,
     /// and manifest dread, CR 701.62a), under `controller`'s control. Recorded with its `ZoneChange`, so "a permanent
     /// entered the battlefield face down under your control this turn" is asked of the history after it has been turned
@@ -456,6 +500,12 @@ pub enum Event {
     Resolved { source: ObjectId, ability: AbilityRef, serial: u32 },
     /// A triggered ability of this object triggered and was put on the stack: what "triggers only N times each turn" counts.
     Triggered { source: ObjectId, ability: AbilityRef },
+    /// A triggered ability of this object that triggered was put on the stack (CR 603.3b): the stack object it is (`serial`,
+    /// none where it was removed as it was put there, with no legal choice to make for it, CR 603.3c-d: it triggered all the
+    /// same), and the kind of event that triggered it (none for an ability no event triggered, CR 603.8, 603.12). What "whenever
+    /// a creature you control attacking causes a triggered ability of that creature to trigger" (Firebender Ascension) listens
+    /// for, the ability being on the stack as it does (CR 603.2, 707.10).
+    TriggerOnStack { source: ObjectId, ability: AbilityRef, serial: Option<u32>, cause: Option<TriggerCause> },
     /// `player` chose the modes of a modal spell or ability of this object (CR 601.2b, 602.2b, 603.3c, 700.2), as a
     /// `ModalDef` mask, none for a "choose up to" spell or ability that chose none: what "choose one that hasn't been
     /// chosen" asks of the history, and what "whenever you face a dilemma" triggers on
@@ -468,7 +518,15 @@ pub enum Event {
     /// `player`'s turn began (CR 500.1, 502): recorded only, as its untap step starts. A turn skipped (CR 614.10) never
     /// begins and has none. `extra` is whether it is an extra turn (CR 500.7), as "haven't begun an extra turn this game"
     /// asks.
-    TurnBegan { player: PlayerId, extra: bool },
+    ///
+    /// It is taken at the turn's first moment: once what ends as the turn begins has ended (the control of a player for the
+    /// turn before, CR 723.1; "until your next turn"), and before the untap step's first action, its phasing (CR 502.1) and
+    /// then its untapping (CR 502.3), even when the untap step is skipped (CR 500.11). `untapped_lands` is how many untapped
+    /// lands `player` controlled then, judged by their characteristics then (CR 613; a phased-out permanent is treated as
+    /// though it does not exist, CR 702.26b): "the number of untapped lands they controlled at the beginning of this turn"
+    /// (Power Surge; `History::untapped_lands_as_turn_began`). A count, and the active player's alone: every printed
+    /// card that asks about the beginning of the turn asks about the player whose turn it is, and this one only how many.
+    TurnBegan { player: PlayerId, extra: bool, untapped_lands: u32 },
     /// `player` completed a dungeon (CR 309.7): their venture marker left its bottommost room, by the state-based action
     /// (CR 704.5t) or by venturing on from it (CR 701.49c). Recorded only.
     DungeonCompleted { player: PlayerId },
@@ -491,6 +549,32 @@ pub enum Event {
     /// `graveyard` is the cards the process put into their graveyard, as the objects they became there - none, one, or both
     /// when the manifested one could not enter (CR 701.40f).
     ManifestedDread { player: PlayerId, graveyard: [Option<ObjectId>; 2] },
+    /// `permanent` explored (CR 701.44a, 701.44b), recorded once the process is complete, even if some or all of it was
+    /// impossible, by `player`, who controlled it (CR 701.44c: as it last was, if it has left the battlefield). `revealed`
+    /// is what the reveal showed, judged as the card was revealed whatever became of it after (Nicanzil, Current
+    /// Conductor's ruling): a land card, a nonland card, or nothing for an empty library.
+    Explored { permanent: ObjectId, player: PlayerId, revealed: ExploreReveal },
+    /// `player` discovered `n` (CR 701.57a), recorded once the process is complete (CR 701.57a-b): the card cast or put into the hand,
+    /// or none when the library ran out first (CR 701.57b: it has still been discovered). `n` is the discover value (Curator of Sun's
+    /// Creation's "for the same value").
+    Discovered { player: PlayerId, n: u32 },
+    /// `player` proliferated (CR 701.34a), recorded once each proliferate is complete - one in which nothing was chosen, or
+    /// nothing had a counter to choose, included ("whenever you proliferate" triggers then too, the ruling). A proliferate a
+    /// replacement effect replaced did not happen (CR 614.6) and is not recorded; each proliferate it made in its place is.
+    Proliferated { player: PlayerId },
+    /// `player` bent (CR 701.67c, 701.65b, 701.66b, 702.189b): paid a waterbend cost, however it was paid; exiled one or more
+    /// objects as an airbend; earthbent, once the earthbend's actions are done even if some were impossible; or had a
+    /// firebending ability resolve. Recorded as each is done, for "whenever you waterbend, earthbend, firebend, or airbend" and
+    /// for "if you've done all four this turn", which reads the turn's history.
+    Bent { player: PlayerId, bending: Bending },
+    /// `player` foraged (CR 701.61a): paid a cost that is a way to forage (`Cost::forage`), as a cost of a spell or an
+    /// ability or as a resolving one asks (CR 118.12), by `by`, the spell or ability's source. Recorded once the whole
+    /// payment is made, for "whenever you forage".
+    Foraged { player: PlayerId, by: ObjectId },
+    /// `player` collected evidence (CR 701.59a): paid a cost that exiles cards from their graveyard with total mana value N or
+    /// greater (`Cost::collect_evidence`), as a cost of a spell or an ability or as a resolving one asks (CR 118.12), by `by`, the
+    /// spell or ability's source. Recorded once the whole payment is made, for "whenever you collect evidence".
+    CollectedEvidence { player: PlayerId, by: ObjectId },
     /// `player`'s speed became `speed` (CR 702.179): set to 1 by the state-based action (CR 704.5aa), or increased
     /// (CR 702.179c-d). Never for an increase that changed nothing.
     SpeedChanged { player: PlayerId, speed: u8 },
@@ -532,6 +616,24 @@ pub enum Event {
     /// or an effect reselected what it attacks. Recorded only, never an attack trigger. Retains its defender after
     /// removal from combat, without making "whenever this creature attacks" see an undeclared attack.
     AttackAssigned { attacker: ObjectId, defender: Target, defending: PlayerId },
+}
+
+/// The four kinds of bending (CR 701.65-701.67, 702.189), each a way a player may bend: what a `Bent` event records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bending {
+    Water,
+    Earth,
+    Fire,
+    Air,
+}
+
+/// What an explore revealed (CR 701.44a): the top card of the library as it was revealed, a land card or a nonland card, or no
+/// card at all when the library was empty (the exploring permanent still explores, CR 701.44b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExploreReveal {
+    Land,
+    Nonland,
+    Nothing,
 }
 
 /// Why a player loses the game (CR 104.3): what a "can't lose the game" or "don't lose the game for ..." effect is asked
@@ -590,8 +692,10 @@ impl Event {
             | Event::Looked { player, .. }
             | Event::AbilityActivated { player, .. }
             | Event::Cycled { player, .. }
+            | Event::Plotted { player, .. }
             | Event::Searched { player, .. }
             | Event::AttackersDeclared { player, .. }
+            | Event::Tapped { player, .. }
             | Event::Exerted { player, .. }
             | Event::TappedForMana { player, .. }
             | Event::ManaSpent { player, .. }
@@ -611,6 +715,12 @@ impl Event {
             | Event::Scried { player, .. }
             | Event::Surveilled { player, .. }
             | Event::ManifestedDread { player, .. }
+            | Event::Explored { player, .. }
+            | Event::Discovered { player, .. }
+            | Event::Proliferated { player }
+            | Event::Bent { player, .. }
+            | Event::Foraged { player, .. }
+            | Event::CollectedEvidence { player, .. }
             | Event::SpeedChanged { player, .. }
             | Event::CrimeCommitted { player, .. }
             | Event::GameLost { player, .. }
@@ -618,6 +728,8 @@ impl Event {
             | Event::Shuffled { player }
             | Event::Randomized { player, .. }
             | Event::PlayerControlled { player, .. }
+            | Event::RingBearerChosen { player, .. }
+            | Event::RingTempted { player, .. }
             | Event::ModesChosen { player, .. } => Some(player),
             Event::ControlChanged { controller, .. } => Some(controller),
             Event::Cast(c) => Some(c.player),
@@ -638,7 +750,9 @@ impl Event {
             Event::AbilityCostObjectPaid { object: paid, .. } => paid == object,
             Event::ResolutionPaymentBegan { source, .. } => source == object,
             Event::ResolutionCostObjectPaid { source, object: paid, .. } => source == object || paid == object,
-            Event::CombatFirstStrike { creature } => creature == object,
+            Event::CombatFirstStrike { creature } | Event::CouldAttack { creature } => creature == object,
+            Event::RingBearerChosen { creature, .. } => creature == object,
+            Event::RingTempted { bearer, .. } => bearer == Some(object),
             Event::EffectRevealScope { .. } | Event::TokenCreatedByAbility { .. } | Event::AbilityCopied { .. } | Event::ActivatedAs { .. } => false,
             Event::CombatPaymentBegan { .. } => false,
             Event::CombatCostObjectPaid { source, attacker, object: paid, .. } => source == object || attacker == object || paid == object,
@@ -651,16 +765,18 @@ impl Event {
             Event::EntryAttemptFailed { entering } => entering == object,
             Event::Damage { source, target, .. } => source == object || target == Target::Object(object),
             Event::DamagePrevented { source, target, by, .. } => source == object || by == object || target == Target::Object(object),
-            Event::Drew { card, .. } | Event::Discarded { card, .. } | Event::Revealed { card, .. } | Event::Looked { card, .. } | Event::Cycled { card, .. } | Event::Shown { card, .. } | Event::Randomized { card, .. } => {
+            Event::Drew { card, .. } | Event::Discarded { card, .. } | Event::Revealed { card, .. } | Event::Looked { card, .. } | Event::Cycled { card, .. } | Event::Plotted { card, .. } | Event::Shown { card, .. } | Event::Randomized { card, .. } => {
                 card == object
             }
             Event::AbilityActivated { source, .. }
             | Event::Resolved { source, .. }
             | Event::Triggered { source, .. }
+            | Event::TriggerOnStack { source, .. }
             | Event::ModesChosen { source, .. }
             | Event::Done { source, .. } => source == object,
             Event::CrimeCommitted { by, .. } => by == object,
             Event::ManifestedDread { graveyard, .. } => graveyard.contains(&Some(object)),
+            Event::Explored { permanent, .. } => permanent == object,
             Event::Attacks { attacker, .. } | Event::AttackAssigned { attacker, .. }
             | Event::Unblocked { attacker, .. } | Event::BecameBlocked { attacker } => attacker == object,
             Event::PaidToAttack { attacker, tapped, .. } => attacker == object || tapped == object,
@@ -669,7 +785,7 @@ impl Event {
             | Event::CountersPut { object: o, .. }
             | Event::CountersRemoved { object: o, .. }
             | Event::Transformed { object: o } => o == object,
-            Event::Tapped { permanent }
+            Event::Tapped { permanent, .. }
             | Event::Untapped { permanent }
             | Event::Exerted { permanent, .. }
             | Event::TappedForMana { permanent, .. }
@@ -682,7 +798,8 @@ impl Event {
             | Event::PhasedOut { permanent, .. }
             | Event::PhasedIn { permanent }
             | Event::ControlChanged { permanent, .. }
-            | Event::DoorUnlocked { permanent, .. } => permanent == object,
+            | Event::DoorUnlocked { permanent, .. }
+            | Event::BecameSaddled { permanent } => permanent == object,
             Event::Mutated { permanent, spell, .. } => permanent == object || spell == object,
             Event::Melded { permanent, card } => permanent == object || card == object,
             Event::Unattached { attachment, from } => attachment == object || from == object,
@@ -692,7 +809,7 @@ impl Event {
             Event::Convoked { creature, spell } | Event::TappedForTeamwork { creature, spell } => creature == object || spell == object,
             Event::Crewed { creature, vehicle } => creature == object || vehicle == object,
             Event::Saddled { creature, mount } => creature == object || mount == object,
-            Event::LifeChange { .. } | Event::Searched { .. } | Event::AttackersDeclared { .. } | Event::StepBegan { .. } | Event::BecameMonarch { .. } | Event::TookInitiative { .. } | Event::GaveGift { .. } | Event::ChosenAtRandom { .. } | Event::CoinFlipped { .. } | Event::DieRolled { .. } | Event::TurnEnded { .. } | Event::TurnBegan { .. } | Event::DungeonCompleted { .. } | Event::Scried { .. } | Event::Surveilled { .. } | Event::SpeedChanged { .. } | Event::GameLost { .. } | Event::GameDrawn { .. } | Event::Shuffled { .. } | Event::PlayerControlled { .. } => false,
+            Event::LifeChange { .. } | Event::Searched { .. } | Event::AttackersDeclared { .. } | Event::StepBegan { .. } | Event::BecameMonarch { .. } | Event::TookInitiative { .. } | Event::GaveGift { .. } | Event::ChosenAtRandom { .. } | Event::CoinFlipped { .. } | Event::DieRolled { .. } | Event::TurnEnded { .. } | Event::TurnBegan { .. } | Event::DungeonCompleted { .. } | Event::Scried { .. } | Event::Surveilled { .. } | Event::Discovered { .. } | Event::Proliferated { .. } | Event::Bent { .. } | Event::Foraged { .. } | Event::CollectedEvidence { .. } | Event::SpeedChanged { .. } | Event::GameLost { .. } | Event::GameDrawn { .. } | Event::Shuffled { .. } | Event::PlayerControlled { .. } => false,
         }
     }
 }
@@ -783,7 +900,7 @@ impl EventMask {
     /// An optional cost to attack was paid (CR 508.1g, 508.1j).
     pub const PAID_TO_ATTACK: EventMask = EventMask(1 << 57);
     /// A permanent was exerted (CR 701.43a-b), a distinct event from becoming tapped.
-    pub const EXERTED: EventMask = EventMask(1 << 64);
+    pub const EXERTED: EventMask = EventMask(1 << 69);
     /// A creature convoked a spell (CR 702.51c): recorded only, for the history.
     pub const CONVOKED: EventMask = EventMask(1 << 58);
     /// The player controlling a player changed (CR 723.1): recorded only, for what each player saw.
@@ -799,10 +916,34 @@ impl EventMask {
     pub const CREWED: EventMask = EventMask(1 << 63);
     /// A creature saddled a Mount (CR 702.171c).
     pub const SADDLED: EventMask = EventMask(1 << 66);
+    /// A player foraged (CR 701.61a).
+    pub const FORAGED: EventMask = EventMask(1 << 68);
+    /// A permanent became saddled (CR 702.171a).
+    pub const BECAME_SADDLED: EventMask = EventMask(1 << 73);
     /// A spell merged with a permanent (CR 702.140d), a distinct event from transforming.
-    pub const MUTATED: EventMask = EventMask(1 << 65);
+    pub const MUTATED: EventMask = EventMask(1 << 70);
     /// A player manifested dread (CR 701.62b).
     pub const MANIFESTED_DREAD: EventMask = EventMask(1 << 67);
+    /// A permanent explored (CR 701.44b).
+    pub const EXPLORED: EventMask = EventMask(1 << 74);
+    /// A player discovered (CR 701.57a).
+    pub const DISCOVERED: EventMask = EventMask(1 << 75);
+    /// A player waterbent, earthbent, firebent or airbent (CR 701.65b, 701.66b, 701.67c, 702.189b).
+    pub const BENT: EventMask = EventMask(1 << 76);
+    /// A triggered ability was put on the stack (CR 603.3b).
+    pub const TRIGGER_ON_STACK: EventMask = EventMask(1 << 77);
+    /// A player collected evidence (CR 701.59a).
+    pub const COLLECTED_EVIDENCE: EventMask = EventMask(1 << 71);
+    /// A card became plotted (CR 702.170a).
+    pub const PLOTTED: EventMask = EventMask(1 << 72);
+    /// A creature could have been declared as an attacker (CR 508.1, `Event::CouldAttack`): recorded only, for the history.
+    pub const COULD_ATTACK: EventMask = EventMask(1 << 78);
+    /// A player proliferated (CR 701.34a).
+    pub const PROLIFERATED: EventMask = EventMask(1 << 79);
+    /// The Ring tempted a player (CR 701.54d).
+    pub const RING_TEMPTED: EventMask = EventMask(1 << 80);
+    /// A player chose a creature as their Ring-bearer (CR 701.54a).
+    pub const RING_BEARER_CHOSEN: EventMask = EventMask(1 << 81);
     /// A meld card's counterpart melded with it (CR 701.42a): recorded only, sharing transforming's bit.
     pub const MELDED: EventMask = EventMask::TRANSFORMED;
 
@@ -821,6 +962,7 @@ impl EventMask {
             Event::LandPlayed { .. } => EventMask::LAND_PLAYED,
             Event::Resolved { .. } => EventMask::RESOLVED,
             Event::Triggered { .. } => EventMask::TRIGGERED,
+            Event::TriggerOnStack { .. } => EventMask::TRIGGER_ON_STACK,
             Event::ModesChosen { .. } => EventMask::MODES_CHOSEN,
             Event::Done { .. } => EventMask::DONE,
             Event::TurnEnded { .. } => EventMask::TURN_ENDED,
@@ -835,6 +977,7 @@ impl EventMask {
             Event::Randomized { .. } => EventMask::RANDOMIZED,
             Event::PhasedOut { .. } => EventMask::PHASED_OUT,
             Event::PlayerControlled { .. } => EventMask::PLAYER_CONTROLLED,
+            Event::CouldAttack { .. } => EventMask::COULD_ATTACK,
             other => EventMask::of(other),
         }
     }
@@ -843,8 +986,18 @@ impl EventMask {
     /// yes to, so an ability listening for one is among the permanents taken as they were before (`settle::Then`). Phasing
     /// out is filed in the history only (`of_history`); no ability triggers on it yet.
     pub const LOOKS_BACK: EventMask = EventMask(
-        EventMask::ZONE_CHANGE.0 | EventMask::UNATTACHED.0 | EventMask::COUNTERED.0 | EventMask::PHASED_OUT.0 | EventMask::GAME_OVER.0,
+        EventMask::ZONE_CHANGE.0
+            | EventMask::CONTROL_CHANGED.0
+            | EventMask::UNATTACHED.0
+            | EventMask::COUNTERED.0
+            | EventMask::PHASED_OUT.0
+            | EventMask::GAME_OVER.0,
     );
+
+    /// The number of this kind's bit: a kind by itself, in a byte.
+    pub const fn bit(self) -> u8 {
+        self.0.trailing_zeros() as u8
+    }
 
     pub fn of(event: &Event) -> EventMask {
         match event {
@@ -857,6 +1010,7 @@ impl EventMask {
             Event::Discarded { .. } => EventMask::DISCARDED,
             Event::Cycled { .. } => EventMask::CYCLED,
             Event::Attacks { .. } => EventMask::ATTACKS,
+            Event::TriggerOnStack { .. } => EventMask::TRIGGER_ON_STACK,
             Event::PaidToAttack { .. } => EventMask::PAID_TO_ATTACK,
             Event::Exerted { .. } => EventMask::EXERTED,
             Event::ClassLevel { .. } => EventMask::CLASS_LEVEL,
@@ -869,6 +1023,8 @@ impl EventMask {
             Event::Monstrous { .. } => EventMask::MONSTROUS,
             Event::Solved { .. } => EventMask::SOLVED,
             Event::Suspected { .. } => EventMask::SUSPECTED,
+            Event::RingTempted { .. } => EventMask::RING_TEMPTED,
+            Event::RingBearerChosen { .. } => EventMask::RING_BEARER_CHOSEN,
             Event::EnteredFaceDown { .. } => EventMask::ENTERED_FACE_DOWN,
             Event::TurnedFaceUp { .. } => EventMask::TURNED_FACE_UP,
             // Counters put on and taken off share a kind: an ability listening for either tells them apart by the event.
@@ -884,6 +1040,8 @@ impl EventMask {
             Event::TappedForTeamwork { .. } => EventMask::TAPPED_FOR_TEAMWORK,
             Event::Crewed { .. } => EventMask::CREWED,
             Event::Saddled { .. } => EventMask::SADDLED,
+            Event::Plotted { .. } => EventMask::PLOTTED,
+            Event::BecameSaddled { .. } => EventMask::BECAME_SADDLED,
             Event::BecameMonarch { .. } => EventMask::BECAME_MONARCH,
             Event::TookInitiative { .. } => EventMask::TOOK_INITIATIVE,
             Event::CoinFlipped { .. } => EventMask::COIN_FLIPPED,
@@ -909,6 +1067,12 @@ impl EventMask {
             Event::Scried { .. } => EventMask::SCRIED,
             Event::Surveilled { .. } => EventMask::SURVEILLED,
             Event::ManifestedDread { .. } => EventMask::MANIFESTED_DREAD,
+            Event::Explored { .. } => EventMask::EXPLORED,
+            Event::Discovered { .. } => EventMask::DISCOVERED,
+            Event::Proliferated { .. } => EventMask::PROLIFERATED,
+            Event::Bent { .. } => EventMask::BENT,
+            Event::Foraged { .. } => EventMask::FORAGED,
+            Event::CollectedEvidence { .. } => EventMask::COLLECTED_EVIDENCE,
             Event::DamagePrevented { .. } => EventMask::DAMAGE_PREVENTED,
             Event::SpeedChanged { .. } => EventMask::SPEED_CHANGED,
             // "When [a player] loses the game" (CR 603.10f): Shinryu, Transcendent Rival's Burning Chains. A drawn game
@@ -933,17 +1097,39 @@ mod tests {
             for combat in [false, true] {
                 let kind = DamageKind::new(combat, ColorSet(bits));
                 assert_eq!(kind.is_combat(), combat);
-                assert_eq!(kind.colors(), ColorSet(bits));
+                assert_eq!(kind.own_colors(), ColorSet(bits));
             }
         }
         assert_eq!(std::mem::size_of::<DamageKind>(), 1);
     }
 
     /// History retains every event; independently acquired activations retain their grant and donor.
-    /// Damage and snow spending use the published u32 domain.
-    /// The composed 64-bit Record includes the acquisition-aware Cause and measures 72 bytes.
+    /// Damage and snow spending use the published u32 domain. The largest is a token's creator (`TokenCreatedByAbility`),
+    /// whose `Linked` names the lending of an ability another object lent (`Acquired::lent`, CR 607.5).
     #[test]
     fn an_event_stays_small() {
-        assert!(std::mem::size_of::<Event>() <= 28, "Event is {} bytes", std::mem::size_of::<Event>());
+        assert!(std::mem::size_of::<Event>() <= 36, "Event is {} bytes", std::mem::size_of::<Event>());
+    }
+
+    /// Every event kind has its own bit: two kinds sharing one would make a history query for one count the other's
+    /// records and a trigger listening for one be asked about the other. The constants are read from this file, so a kind
+    /// added later is checked too; a constant named after another (`BECAME_BLOCKED`, `MELDED`) is a deliberate alias.
+    #[test]
+    fn every_event_kind_has_its_own_bit() {
+        let source = include_str!("event.rs");
+        let mut seen: Vec<(u32, &str)> = Vec::new();
+        for line in source.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("pub const ") else { continue };
+            let Some((name, value)) = rest.split_once(": EventMask = EventMask(1 << ") else { continue };
+            let bit: u32 = value.trim_end_matches(");").parse().unwrap_or_else(|_| panic!("{name} is not one bit: {line}"));
+            assert!(bit < 128, "{name} is bit {bit}, past the mask");
+            if let Some((_, other)) = seen.iter().find(|(b, _)| *b == bit) {
+                panic!("{name} and {other} share bit {bit}");
+            }
+            seen.push((bit, name));
+        }
+        assert!(seen.len() > 60, "only {} event kinds found", seen.len());
+        assert!(seen.iter().any(|&(b, n)| n == "EXERTED" && EventMask::EXERTED.0 == 1u128 << b));
     }
 }
