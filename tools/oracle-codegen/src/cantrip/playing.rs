@@ -81,14 +81,9 @@ pub(super) fn may_only_play(decider: &PlayerRef, body: &Program) -> bool {
     match body.instructions.as_slice() {
         [Instruction::Group(group)] => may_only_play(decider, group),
         [Instruction::Effect { operation, .. }] => {
-            let plain = lane_i::plain_play(operation);
-            match plain.as_ref().unwrap_or(operation) {
-                Operation::PlayCards {
-                    actor: PlayerSet::One(actor),
-                    ..
-                } => format!("{actor:?}") == format!("{decider:?}"),
-                _ => false,
-            }
+            lane_i::plain_play(operation).is_some()
+                && matches!(operation, Operation::PlayCards { actor: PlayerSet::One(actor), .. }
+                    if format!("{actor:?}") == format!("{decider:?}"))
         }
         _ => false,
     }
@@ -156,15 +151,15 @@ impl Compiler {
         optional: bool,
         out: &mut String,
     ) -> Result<()> {
-        let plain = lane_i::plain_play(operation);
+        let Some(terms) = lane_i::plain_play(operation) else { return Err(gap("play cards on these terms")); };
+        let (cost, into_exile) = (&terms.cost, terms.into_exile);
         let Operation::PlayCards {
             actor,
             action,
             cards,
             count,
-            cost,
-            into_exile,
-        } = plain.as_ref().unwrap_or(operation)
+            ..
+        } = operation
         else {
             return Err(gap("play cards"));
         };
@@ -198,8 +193,8 @@ impl Compiler {
                 action: action.clone(),
                 cards: cards.clone(),
                 count: (**each).clone(),
-                cost: cost.clone(),
-                into_exile: *into_exile,
+                terms: Box::new(terms.clone()),
+                group: None,
             };
             writeln!(out, "for owner_{id} in {players} {{").unwrap();
             self.notes.play_owner = Some(format!("owner_{id}"));
@@ -244,7 +239,7 @@ impl Compiler {
         let test = self.spell_test(&all_of(spell), id, &mut numbers)?;
         let caster = self.fetch(self.certain_player(actor)?);
         let pool = self.acted_on(&set)?;
-        let exile = if *into_exile { "Spell" } else { "Never" };
+        let exile = if into_exile { "Spell" } else { "Never" };
         let purpose = if matches!(cost, PlayCost::Free) {
             "CastFree"
         } else {

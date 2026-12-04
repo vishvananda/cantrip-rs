@@ -1304,7 +1304,8 @@ impl Compiler {
                 code: self.notes.stake.clone().expect("a stake was set"),
                 min: 0, max: i64::MAX.into(), dynamic: true,
             },
-            Expr::Game(GameValue::LifePaid) if self.entering_life_paid => Number {
+            Expr::Game(GameValue::LifePaid) | Expr::EntryLifePaid(ObjectRef::Source)
+                if self.entering_life_paid => Number {
                 code: format!("i64::from(q.state().chosen_number({}).unwrap_or(0))", self.linked()),
                 min: 0, max: u32::MAX.into(), dynamic: true,
             },
@@ -2723,6 +2724,7 @@ impl Compiler {
             let amount = self.fetch(self.number(&token.amount)?.amount(u32::MAX.into(), "u32")?);
             let recipe = match &token.recipe {
                 TokenRecipe::Defined(definition) => self.stated_definition(definition)?,
+                TokenRecipe::DefinedWithMana { .. } => return Err(gap("token with a defined mana cost")),
                 TokenRecipe::Named(name) => format!("TokenRecipe::Named({})", quoted(name)),
                 TokenRecipe::Copy { object, exceptions } => format!(
                     "TokenRecipe::Copy({}, {})",
@@ -3665,6 +3667,9 @@ impl Compiler {
                     origins,
                     action,
                     filter,
+                    terms: None,
+                    cast_effects: None,
+                    counter_payment: None,
                 })] = changes.as_slice()
                 else {
                     return None;
@@ -4241,6 +4246,7 @@ impl Compiler {
                 let options = self.stated_operands(&terms.options);
                 let except = self.stated_operands(&terms.except);
                 let count = match &terms.count {
+                    ChoiceCount::AtLeast(_) => return Err(gap("choosing at least a stated number of values")),
                     ChoiceCount::AnyNumber => "None".to_string(),
                     ChoiceCount::Exactly(n) | ChoiceCount::UpTo(n) => format!(
                         "Some({})",

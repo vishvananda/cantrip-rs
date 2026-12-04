@@ -133,7 +133,6 @@ fn walked(op: &Operation) -> bool {
             | Operation::PayRepeatedly { .. }
             // One spell after another, the next player's on top (101.4c).
             | Operation::PlayCards { .. }
-            | Operation::PlayWith { .. }
             | Operation::Reveal { .. }
             | Operation::RevealFromHand { .. }
             | Operation::RevealUntil { .. }
@@ -542,6 +541,7 @@ pub(super) fn may_retarget(body: &Program) -> Option<(&PlayerRef, &ObjectRef)> {
                     actor: PlayerSet::One(player),
                     object,
                     targets: NewTargets::Must | NewTargets::May,
+                    suppress_triggers: None,
                 },
             ..
         }] => Some((player, object)),
@@ -1060,7 +1060,9 @@ impl Compiler {
                 recipients,
                 amount,
                 preventable: true,
-            } => Part::Gather(Gathered::Damage {
+                rider: None,
+                additional,
+            } if additional.is_empty() => Part::Gather(Gathered::Damage {
                 source: source.clone(),
                 recipients: recipients.clone(),
                 amount: amount.clone(),
@@ -3062,11 +3064,13 @@ impl Compiler {
                     targets @ (NewTargets::Must
                     | NewTargets::May
                     | NewTargets::To(ObjectSet::One(ObjectRef::Source))),
+                suppress_triggers: None,
             } => self.retarget(id, player, object, targets, out)?,
             Operation::Retarget {
                 actor: PlayerSet::One(player),
                 object,
                 targets: NewTargets::To(to),
+                suppress_triggers: None,
             } => self.retarget_to(id, player, object, to, out)?,
             Operation::MoveCounters {
                 actor: PlayerSet::One(player),
@@ -3535,10 +3539,7 @@ impl Compiler {
                     fields.push(format!("types: Some(TypeSet::of(&[{}]))", types.join(", ")));
                 }
                 Change::AddCardType(t) => adds.push(format!("CardType::{}", card_type(t)?)),
-                Change::CreatureTypes {
-                    mode: ChangeMode::Add,
-                    types: CreatureTypeSet::Listed(types),
-                } => {
+                Change::Subtypes(SubtypeEdit::Add(types)) => {
                     for t in types {
                         let word = name(t);
                         if !crate::cantrip_vocab::SUBTYPES.contains(&word.as_str()) {
@@ -3548,10 +3549,7 @@ impl Compiler {
                     }
                 }
                 // "It's a Spirit Detective": the creature types it had are gone.
-                Change::CreatureTypes {
-                    mode: ChangeMode::Set,
-                    types: CreatureTypeSet::Listed(types),
-                } => {
+                Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Creature(types))) => {
                     for t in types {
                         let word = name(t);
                         if !crate::cantrip_vocab::SUBTYPES.contains(&word.as_str()) {
@@ -3562,8 +3560,8 @@ impl Compiler {
                     fields.push("loses_subtypes_of: &[CardType::Creature]".to_string());
                 }
                 Change::SetBasePowerToughness {
-                    power: Expr::Constant(power),
-                    toughness: Expr::Constant(toughness),
+                    power: Some(Expr::Constant(power)),
+                    toughness: Some(Expr::Constant(toughness)),
                 } => fields.push(format!("power_toughness: Some(({power}, {toughness}))")),
                 Change::GrantAbility(ability) => {
                     if let Some(index) = self.entry_ability(ability)? {
@@ -4329,44 +4327,15 @@ pub(super) fn own_slot(count: &Count, test: &str) -> Option<String> {
     .then(|| format!("matches!(t, Target::Object(id) if cantrip_mechanics::targets::permanent(q, id) && q.controller(id) == asker.controller) && ({test})"))
 }
 
-/// `PlayWith` on no terms past what `PlayCards` says, as that.
-pub(super) fn plain_play(op: &Operation) -> Option<Operation> {
-    let Operation::PlayWith {
-        actor,
-        action,
-        cards,
-        count,
-        terms,
-        group: None,
-    } = op
-    else {
+/// Terms supported by the ordinary one-shot play offer.
+pub(super) fn plain_play(op: &Operation) -> Option<&PlayTerms> {
+    let Operation::PlayCards { terms, group: None, .. } = op else {
         return None;
     };
-    let PlayTerms {
-        limit: None,
-        during: None,
-        cost: cost @ (PlayCost::Free | PlayCost::Normal),
-        spend_as: None,
-        into_exile,
-        condition: None,
-        effects,
-        flash: false,
-        may_look: false,
-        then: None,
-        face_down: None,
-        cast_filter: None,
-    } = &**terms
-    else {
+    if !lane_h::is_plain_permission(terms) {
         return None;
-    };
-    effects.is_empty().then(|| Operation::PlayCards {
-        actor: actor.clone(),
-        action: action.clone(),
-        cards: cards.clone(),
-        count: count.clone(),
-        cost: cost.clone(),
-        into_exile: *into_exile,
-    })
+    }
+    Some(terms)
 }
 
 /// Resolve a typed controller override alongside an action's destination.
@@ -4681,6 +4650,8 @@ mod wide_quantity_receipt_tests {
                         recipients: recipients.clone(),
                         amount: amount.clone(),
                         preventable: true,
+                        rider: None,
+                        additional: Vec::new(),
                     },
                 }],
             };

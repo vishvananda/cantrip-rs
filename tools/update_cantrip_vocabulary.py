@@ -61,7 +61,7 @@ def switched_features():
         'fn creation_linked_exiled(&self, source: ObjectId) -> Vec<ObjectId>;',
         'fn create_token_copies_linked_to_exiled(&mut self, values: Copiable, controller: PlayerId, count: u32, tapped: bool, cards: &[ObjectId]) -> Result<Vec<ObjectId>, Suspend>;',
     ))
-    from native_quantity_contract import FEATURE, BOUNDED_32, present, ceiling_present, typed_prevention_present
+    from native_quantity_contract import FEATURE, BOUNDED_32, present, ceiling_present, player_counters_32_present, typed_prevention_present
     quantity_source = (Path(__file__).resolve().parent / "oracle-codegen").joinpath('src/cantrip/quantity.rs').read_text()
     wide = present(checkout, quantity_source)
     bounded_32 = present(checkout, quantity_source, "BOUNDED_32")
@@ -78,11 +78,19 @@ def switched_features():
             if (capture_api if name == 'event-object-capture' else
                 has_fields('PreventionDef', ['then']) if name == 'static-prevention-side-effects' else
                 has_fields('ExileCast', ['from', 'any_color']) if name == 'exile-cast-fields' else
+                has_fields('XMana', ['color_words']) if name == 'x-mana-color-words' else
                 has_fields('SpellAlternative', ['kind']) if name == 'spell-alternative-kinds' else
+                (json.loads(f'"{shown}"') in api or
+                 'Replacement{card:CardId,index:u8,to:Target,into:Target,value:u32}' in api_compact)
+                if name == 'explicit-redirection-destinations' else
+                ('replacement_value(&self) -> u32' in api and json.loads(f'"{shown}"') in api
+                 or 'fn captured_granted_replacement(' in api)
+                if name == 'captured-replacement-values' else
                 bool(re.search(r'pub fn search_zone_and_or_library\s*\([^)]*zones:\s*&\[Zone\]', api, re.S)) if name == 'multi-zone-search' else
                 ('ThisTurnWatching(ObjectId)' in api or 'WatchingThisTurn,' in api) if name == 'delayed-watched-source' else
                 wide if name == FEATURE else
                 bounded_32 if name == BOUNDED_32 else
+                player_counters_32_present(checkout) if name == '32-bit-player-counters' else
                 typed_prevention if name == 'typed-prevention-amount' else
                 creation_links if name == 'creation-exile-links' else
                 ceiling_present(checkout, wide=wide, bounded_32=bounded_32) if name == 'counter-placement-ceiling' else

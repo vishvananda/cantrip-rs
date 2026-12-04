@@ -438,7 +438,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 [[package]]
 name = "mtgish-ast"
 version = "0.1.0"
-source = "git+https://github.com/vishvananda/mtgish.git?rev=4261fd4ccdc38c4cbe1622de4b2def6123346a1b#4261fd4ccdc38c4cbe1622de4b2def6123346a1b"
+source = "git+https://github.com/vishvananda/mtgish.git?rev=4bc60a4f6628b62c266fa503405220c6190f88ca#4bc60a4f6628b62c266fa503405220c6190f88ca"
 dependencies = [
  "bincode",
  "mtgish-ir",
@@ -456,7 +456,7 @@ dependencies = [
 [[package]]
 name = "mtgish-ir"
 version = "0.1.0"
-source = "git+https://github.com/vishvananda/mtgish.git?rev=4261fd4ccdc38c4cbe1622de4b2def6123346a1b#4261fd4ccdc38c4cbe1622de4b2def6123346a1b"
+source = "git+https://github.com/vishvananda/mtgish.git?rev=4bc60a4f6628b62c266fa503405220c6190f88ca#4bc60a4f6628b62c266fa503405220c6190f88ca"
 dependencies = [
  "oracle-ir",
 ]
@@ -478,32 +478,37 @@ dependencies = [
 
 [[package]]
 name = "oracle-ir"
-version = "0.8.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a61c6a7257dba9859b9c808fd6f6885f5c3bd01953776c7794cadbf4bec7ccdd"
+checksum = "022c4a4baf9faddfab0f6370a3404aca974d65e3bef5a9a92cefc0a611916f86"
 dependencies = [
  "bincode",
  "proc-macro2",
  "quote",
  "serde",
+ "serde_json",
+ "sha2",
  "syn 2.0.117",
  "ts-rs",
 ]
 
 [[package]]
 name = "oracle-ir-contract"
-version = "0.8.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0fddb38141cf4b3b9a82393f148915b113c6c8bd12d7b8592280169fdce5bbf"
+checksum = "2c62c32d51ac994e57e208c6e1f388e3dc136bbd0c73b5f523e765735f93f0f3"
 dependencies = [
  "bincode",
+ "itoa",
  "oracle-ir",
  "proc-macro2",
  "quote",
  "ron",
  "serde",
  "serde_json",
+ "smallvec",
  "syn 2.0.117",
+ "zmij",
 ]
 
 [[package]]
@@ -596,7 +601,7 @@ dependencies = [
 [[package]]
 name = "rust_syntax"
 version = "0.0.1"
-source = "git+https://github.com/vishvananda/mtgish.git?rev=4261fd4ccdc38c4cbe1622de4b2def6123346a1b#4261fd4ccdc38c4cbe1622de4b2def6123346a1b"
+source = "git+https://github.com/vishvananda/mtgish.git?rev=4bc60a4f6628b62c266fa503405220c6190f88ca#4bc60a4f6628b62c266fa503405220c6190f88ca"
 dependencies = [
  "bincode",
  "oracle-ir",
@@ -737,6 +742,12 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "smallvec"
+version = "1.16.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "strsim"

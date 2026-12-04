@@ -6,6 +6,22 @@ import re
 FEATURE = 'wide-effect-quantities'
 BOUNDED_32 = '32-bit-effect-quantities'
 
+def player_counters_32_present(checkout):
+    """Validate the player-specific widths that can change independently."""
+    source = (Path(checkout) / 'crates/cantrip-api/src/replace.rs').read_text()
+    proposal = re.search(r'pub struct PlayerCounters\s*\{(.*?)\n\}', source, re.S)
+    if proposal is None:
+        return False
+    fields = dict(re.findall(r'pub (poison|energy|experience):\s*(u32|u16|i64)\s*,', proposal[1]))
+    widened = any(kind == 'u32' for kind in fields.values())
+    if widened and (len(fields) != 3 or any(kind != 'u32' for kind in fields.values())):
+        raise ValueError('incomplete 32-bit player counter proposal')
+    if widened:
+        game = (Path(checkout) / 'crates/cantrip-api/src/game.rs').read_text()
+        if not re.search(r'fn give_experience\([^)]*amount:\s*u32\s*\)', game):
+            raise ValueError('incomplete 32-bit player counter effects')
+    return widened
+
 def witnesses(source, profile='WIDE'):
     table = re.search(r'const ' + profile + r'_CONTRACT:.*?= &\[(.*?)\n\];', source, re.S)
     if table is None:

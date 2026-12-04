@@ -100,6 +100,15 @@ impl Effects {
                     | Operation::RemoveMarkedDamage { .. }
                     | Operation::SearchPlanarDeck { .. }
                     | Operation::ShufflePlanarDeck { .. } => {}
+                    Operation::FirstWillingPayment { cost, .. }
+                    | Operation::BatchOptionalPayments { cost, .. } => { self.cost(cost); }
+                    Operation::AllocateObjectPayments { objects, cost, .. } => {
+                        self.library |= self.objects_library(objects);
+                        self.cost(cost);
+                    }
+                    Operation::NotePlayerFor { object, .. } | Operation::AssignOwner { object, .. } => {
+                        self.library |= self.object_library(object);
+                    }
                     Operation::ActivateMatchingAbilitiesInResolution { .. }
                     | Operation::StartSubgame { .. } => self.library = true,
                     Operation::Seek { .. } | Operation::DrawThenDiscard { .. } => {
@@ -122,17 +131,6 @@ impl Effects {
                     } => {
                         let before = self.objects_library(objects);
                         let after = Self::destination_library(&destination.address());
-                        self.library |= before || after;
-                        self.objects.insert(result.0, (before, after));
-                    }
-                    Operation::DraftChangeZone {
-                        cards: objects,
-                        destination,
-                        ..
-                    }
- => {
-                        let before = self.objects_library(objects);
-                        let after = Self::destination_library(destination);
                         self.library |= before || after;
                         self.objects.insert(result.0, (before, after));
                     }
@@ -187,9 +185,7 @@ impl Effects {
                     | Operation::SetLifeTotal { .. }
                     | Operation::LoseLife { .. }
                     | Operation::DealDamage { .. }
-                    | Operation::DealDamageParts { .. }
                     | Operation::DealDamageFromEach { .. }
-                    | Operation::DealDamageWith { .. }
                     | Operation::Destroy { .. }
                     | Operation::SetTapped { .. }
                     | Operation::Sacrifice { .. }
@@ -205,7 +201,6 @@ impl Effects {
                     | Operation::EachCounterKind { .. }
                     | Operation::DoubleCounters { .. }
                     | Operation::PlayCards { .. }
-                    | Operation::PlayWith { .. }
                     | Operation::Together(_)
                     | Operation::RestartGame { .. }
                     | Operation::EachNumber { .. }
@@ -293,6 +288,9 @@ impl Effects {
     }
     fn object_library(&self, object: &ObjectRef) -> bool {
         match object {
+            ObjectRef::MoveArrivalFrom { result, .. } => self.result_library(result, &ObjectPhase::After),
+            ObjectRef::PermanentFromCast(_) | ObjectRef::LastLinkedExile { .. } => false,
+            ObjectRef::AttachedToCurrentOrLastKnown(object) | ObjectRef::CurrentCard(object) => self.object_library(object),
             ObjectRef::AuraAfterEnchantedLeft { aura, host } => {
                 self.object_library(aura) || self.object_library(host)
             }
@@ -365,9 +363,7 @@ impl Effects {
             ObjectSet::InZone { zone, .. } => matches!(zone, EventZone::Library),
             ObjectSet::One(o) => self.object_library(o),
             ObjectSet::Union(sets) => sets.iter().any(|s| self.objects_library(s)),
-            ObjectSet::Take { objects, .. }
-            | ObjectSet::DraftRandom { objects, .. }
-            | ObjectSet::DraftChosen { objects, .. } => self.objects_library(objects),
+            ObjectSet::Take { objects, .. } => self.objects_library(objects),
             ObjectSet::Targets(slot) => self.targets.get(&slot.0).copied().unwrap_or(false),
             ObjectSet::TargetsFor { slot, .. } => self.targets.get(&slot.0).copied().unwrap_or(false),
             ObjectSet::ChosenModeTargets => self.targets.values().any(|library| *library),
@@ -426,6 +422,7 @@ impl Effects {
                 | CostPart::Unspecialize(_)
                 | CostPart::Behold { .. }
                 | CostPart::BeholdAndExile(_)
+                | CostPart::EnergyEqualToOwnManaValue
                 | CostPart::LifeEqualToOwnManaValue
                 | CostPart::ManaAnyNumberOfTimes(_)
                 | CostPart::ManaCostReduced { .. }

@@ -2538,9 +2538,10 @@ impl Compiler {
                 if planned::switched_on("x-mana-types") =>
             {
                 let mask = color_mask(colors)?;
+                let words = if planned::switched_on("x-mana-color-words") { ", color_words: true" } else { "" };
                 let value = match parts.fields.get("x_mana") {
-                    Some(previous) => format!("XMana {{ types: ({previous}).types & {mask}, one_each: ({previous}).one_each }}"),
-                    None => format!("XMana {{ types: {mask}, one_each: false }}"),
+                    Some(previous) => format!("XMana {{ types: ({previous}).types & {mask}, one_each: ({previous}).one_each{words} }}"),
+                    None => format!("XMana {{ types: {mask}, one_each: false{words} }}"),
                 };
                 parts.field("x_mana", value);
             }
@@ -2841,6 +2842,7 @@ impl Compiler {
         const FEATURE: &str = "engine: no protection from this quality";
         let text = |what: &str| quoted(&format!("Protection from {what}"));
         match protection {
+            Protection::EachWinningColor => return Err(gap("protection from each winning color")),
             Protection::EachNotedCreatureType => return Err(gap("protection from each noted creature type")),
             Protection::Objects {
                 kind: ObjectKind::Any,

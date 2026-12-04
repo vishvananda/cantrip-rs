@@ -1051,34 +1051,20 @@ impl Compiler {
         let [Change::PlayerRule(rule)] = changes.as_slice() else {
             return Ok(false);
         };
-        let (permission, plain) = match rule {
-            PlayerRule::PlayPermissionWith { permission, terms } => {
-                let plain = terms.limit.is_none()
-                    && terms.during.is_none()
-                    && matches!(terms.cost, PlayCost::Normal)
-                    && terms.spend_as.is_none()
-                    && !terms.into_exile
-                    && terms.condition.is_none()
-                    && terms.effects.is_empty()
-                    && !terms.flash
-                    && !terms.may_look
-                    && terms.then.is_none()
-                    && terms.face_down.is_none()
-                    && terms.cast_filter.is_none();
-                (&**permission, plain)
-            }
-            other => (other, true),
-        };
         let PlayerRule::PlayPermission {
             cards: ObjectSet::One(ObjectRef::Source),
             origins,
             action,
             filter: ObjectFilter::Any,
-        } = permission
+            terms,
+            cast_effects: None,
+            counter_payment: None,
+        } = rule
         else {
             return Ok(false);
         };
-        if !plain || zones.as_slice() != [EventZone::Graveyard]
+        if terms.as_deref().is_some_and(|terms| !lane_h::is_plain_permission(terms) || !matches!(terms.cost, PlayCost::Normal) || terms.into_exile)
+            || zones.as_slice() != [EventZone::Graveyard]
             || origins.0.as_slice() != [EventZone::Graveyard]
         {
             return Ok(false);
@@ -1753,23 +1739,30 @@ pub(super) fn turn_window(window: &TurnWindow, step: &str) -> Result<String> {
 pub(super) fn continuous_more(change: &Change) -> Result<Vec<String>> {
     Ok(match change {
         Change::SetName(word) => vec![format!("EffectKind::SetName({})", quoted(word))],
-        Change::AddArtifactType(t) => vec![format!("EffectKind::AddSubtype(Subtype::{})", name(t))],
+        Change::Subtypes(SubtypeEdit::Add(types)) => types.iter().map(|t| {
+            let word = name(t);
+            if !crate::cantrip_vocab::SUBTYPES.contains(&word.as_str()) {
+                return Err(gap(format!("subtype {word}")));
+            }
+            Ok(format!("EffectKind::AddSubtype({})", lane_k::word_subtype(&word)))
+        }).collect::<Result<Vec<_>>>()?,
         // It keeps no other artifact type (CR 205.1a).
-        Change::SetArtifactType(t) => vec![
-            "EffectKind::LoseSubtypesOf(CardType::Artifact)".into(),
-            format!("EffectKind::AddSubtype(Subtype::{})", name(t)),
-        ],
-        Change::SetEnchantmentTypes(types) => {
+        Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Artifact(types))) => {
+            std::iter::once("EffectKind::LoseSubtypesOf(CardType::Artifact)".into())
+                .chain(types.iter().map(|t| format!("EffectKind::AddSubtype(Subtype::{})", name(t))))
+                .collect()
+        }
+        Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Enchantment(types))) => {
             let mut changes = vec!["EffectKind::LoseSubtypesOf(CardType::Enchantment)".into()];
             changes.extend(enchantment_subtypes(types)?.into_iter().map(|subtype| {
                 format!("EffectKind::AddSubtype({subtype})")
             }));
             changes
         }
-        Change::RemoveSubtype(t) => vec![lane_g::planned_kind(
+        Change::Subtypes(SubtypeEdit::Remove(types)) => types.iter().map(|t| lane_g::planned_kind(
             "continuous change RemoveSubtype",
             format!("EffectKind::LoseSubtype(Subtype::{})", name(t)),
-        )],
+        )).collect(),
         other => return Err(gap(format!("continuous change {}", form(other)))),
     })
 }

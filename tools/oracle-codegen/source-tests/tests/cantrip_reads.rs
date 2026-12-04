@@ -11,7 +11,7 @@ const CARDS: &[(&str, &str)] = &[
     ("Cloudhoof Kirin", "ask_may(g, decider_"),
     // "Unless any player pays": the first who does ends the asking, and what no
     // one paid for goes at once, after every payment.
-    ("Cleansing", "unpaid_0.push(bound_0)"),
+    ("Cleansing", "g.pay_life_with_permanents"),
     // All a player was dealt at once, whatever dealt it.
     ("Quartzwood Crasher", ".sums_per_subject()"),
     // Fixed as it triggers, not read back from the spell.
@@ -48,7 +48,8 @@ const CARDS: &[(&str, &str)] = &[
     ("Minds Aglow", "done_total_"),
     // The caster chooses the end of the countered spell owner's library.
     ("Hinder", "CounterTo::LibraryTop } else { CounterTo::LibraryBottom }"),
-    ("Ilharg, the Raze-Boar", "may_put_onto_battlefield_attacking"),
+    ("Ilharg, the Raze-Boar", "select::Count::UpTo("),
+    ("Ilharg, the Raze-Boar", "g.put_onto_battlefield_attacking("),
     // The spell that reads a name counts what says it counts as that name.
     ("Muscle Burst", "\"Diligent Farmhand\""),
     ("Diligent Farmhand", "statics: &[]"),

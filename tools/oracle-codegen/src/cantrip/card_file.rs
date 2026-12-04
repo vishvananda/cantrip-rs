@@ -137,8 +137,10 @@ fn recipe(body: &Program, targets: &[TargetSpec]) -> Result<Recipe> {
             source: ObjectRef::Source,
             recipients,
             amount,
+            rider: None,
+            additional,
             preventable: true,
-        }] if in_slot(recipients) => Ok(Recipe {
+        }] if additional.is_empty() && in_slot(recipients) => Ok(Recipe {
             code: Code::Statements(vec![format!(
                 "damage_target(g, item, 0, {});",
                 constant(amount)?
@@ -150,11 +152,13 @@ fn recipe(body: &Program, targets: &[TargetSpec]) -> Result<Recipe> {
             source: ObjectRef::Source,
             recipients,
             amount,
+            rider: None,
+            additional,
             preventable: true,
         }, Operation::GainLife {
             players,
             amount: life,
-        }] if in_slot(recipients) && controller(players) => Ok(Recipe {
+        }] if additional.is_empty() && in_slot(recipients) && controller(players) => Ok(Recipe {
             code: Code::Closure(format!(
                 "effects::damage_target_and_gain_life(g, item, {}, {})",
                 constant(amount)?,

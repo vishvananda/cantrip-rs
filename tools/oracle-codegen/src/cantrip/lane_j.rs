@@ -4946,13 +4946,10 @@ impl Compiler {
         for change in crate::change_lists::entering_changes(changes) {
             match change {
                 Change::SetBasePowerToughness {
-                    power: Expr::Constant(p),
-                    toughness: Expr::Constant(t),
+                    power: Some(Expr::Constant(p)),
+                    toughness: Some(Expr::Constant(t)),
                 } => fields.push(format!("power_toughness: Some(({p}, {t}))")),
-                Change::CreatureTypes {
-                    mode: ChangeMode::Add,
-                    types: CreatureTypeSet::Listed(types),
-                } => {
+                Change::Subtypes(SubtypeEdit::Add(types)) => {
                     for t in types {
                         let word = name(t);
                         if !crate::cantrip_vocab::SUBTYPES.contains(&word.as_str()) {
@@ -4961,9 +4958,9 @@ impl Compiler {
                         subtypes.push(format!("Subtype::{word}"));
                     }
                 }
-                Change::SetArtifactType(t) => {
+                Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Artifact(types))) => {
                     fields.push("loses_subtypes_of: &[CardType::Artifact]".to_string());
-                    subtypes.push(format!("Subtype::{}", name(t)));
+                    subtypes.extend(types.iter().map(|t| format!("Subtype::{}", name(t))));
                 }
                 Change::AddCardType(t) => adds.push(format!("CardType::{}", card_type(t)?)),
                 Change::SetCardTypes(types) => {

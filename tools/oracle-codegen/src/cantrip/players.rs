@@ -432,6 +432,9 @@ impl Compiler {
                 origins,
                 action,
                 filter,
+                terms: None,
+                cast_effects: None,
+                counter_payment: None,
             } if yours => {
                 let from = play_origin(origins)?;
                 let top = |cards: &ObjectSet| {
@@ -525,7 +528,7 @@ impl Compiler {
             || !matches!(damage.kind, DamageKind::Any)
             || !matches!(damage.grouping, DamageGrouping::SourceRecipient)
             || !matches!(body.instructions.as_slice(), [Instruction::Effect {
-                operation: Operation::ModifyEvent { change: EventChange::PreventDamage }, .. }]) { return Ok(false); }
+                operation: Operation::ModifyEvent { change: EventChange::PreventDamage(DamagePrevention::All) }, .. }]) { return Ok(false); }
         let DamageRecipients::Target { slot, index: 0 } = &damage.recipients else { return Ok(false) };
         let n = u32::try_from(*n).map_err(|_|gap("special-action shield outside native range"))?;
         let Operand::List(symbols) = &**cost else { return Ok(false) };

@@ -3,15 +3,19 @@ name = "cantrip-codegen-source-tests"
 version = "0.1.0"
 edition = "2021"
 publish = false
+autotests = false
 [workspace]
 [lib]
 name = "mtgish_ast"
+[[test]]
+name = "source_contract"
+path = "tests/source_contract.rs"
 [features]
 default = ["cantrip"]
 cantrip = []
 [dependencies]
 cantrip-oracle-codegen = { path = ".." }
-mtgish-source = { package = "mtgish-ast", git = "https://github.com/vishvananda/mtgish.git", rev = "4261fd4ccdc38c4cbe1622de4b2def6123346a1b" }
+mtgish-source = { package = "mtgish-ast", git = "https://github.com/vishvananda/mtgish.git", rev = "4bc60a4f6628b62c266fa503405220c6190f88ca" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
 ron = "0.8.1"

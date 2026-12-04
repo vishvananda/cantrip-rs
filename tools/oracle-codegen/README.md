@@ -1,9 +1,9 @@
 # Oracle IR to Cantrip
 
-Standalone tooling over published `oracle-ir` 0.8.0 and `oracle-ir-contract` 0.8.0,
-schema 230. The matching reference is the [Oracle Grammar 0.9.0 face release](https://github.com/vishvananda/oracle-grammar/releases/tag/faces-oracle-20261126100203-s230-g0.9.0-r1).
+Standalone tooling over published `oracle-ir` 0.16.0 and `oracle-ir-contract` 0.16.1,
+schema 239. The matching reference is the [Oracle Grammar 0.18.0 face release](https://github.com/vishvananda/oracle-grammar/releases/tag/faces-oracle-20261126100203-s239-g0.18.0-r4).
 Its manifest SHA-256 is
-`21bdde31da4394ce45e5f02a56ce597c8c8dfddb7ae69d2d8ee9b9162605299d`.
+`dafac422162e0a8c53f951bc0e6762fdb8b0050b169a1408737ddc50505cd5fc`.
 This crate is excluded from the engine workspace. Normal builds do
 not depend on MTGish, its grammar, or the block editor.
 
@@ -32,7 +32,7 @@ JSONL records use this envelope (every field required):
 ```json
 {
   "format_version": 1,
-  "card": {"schema_version": 230, "layout": "Card", "data": [], "faces": []},
+  "card": {"schema_version": 239, "layout": "Card", "data": [], "faces": []},
   "context": {"primary_face": "Card name", "hand_modifier": 0, "life_modifier": 0},
   "identity": {"layout": "Card", "names": ["Card name"], "source_sha256": "producer hash"},
   "diagnostics": []
@@ -91,7 +91,7 @@ For an actual native API check, after building the CLI:
 python3 tools/oracle-codegen/check_native.py --cantrip .
 ```
 
-This type-checks producer-neutral schema-230 examples against the native API
+This type-checks producer-neutral schema-239 examples against the native API
 and mechanics in a temporary crate, with a reusable dependency cache. It
 does not build the engine, card registry or clients. CI runs this check alongside
 the standalone generator tests and the separate pinned Source integration.
@@ -102,3 +102,8 @@ Linked token references use the creating ability and its acquisition; historical
 deaths project only their first surviving destinations. Entry-sacrifice counts
 read historical rows. Explicit acting-player scopes preserve the original
 ability controller instead of rebinding every occurrence of “you.”
+
+Schema 239 uses one damage operation, typed subtype edits, optional base stats,
+and shared play and replacement terms. The backend keeps simultaneous damage
+in one event batch. Unsupported layout extensions, including the MTGish Avenger
+layout, produce a gap for that record and allow the rest of the corpus to run.

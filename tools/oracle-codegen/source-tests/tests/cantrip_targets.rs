@@ -14,7 +14,8 @@ const CARDS: &[(&str, &str)] = &[
     ("Mistform Dreamer", "EffectKind::SetCreatureType(chosen_"),
     ("Mistform Sliver", "EffectKind::AddSubtype(chosen_"),
     // Setting land types also removes their old printed abilities (CR 305.7).
-    ("Tundra Kavu", "EffectKind::SetLandType(chosen_"),
+    ("Tundra Kavu", "EffectKind::SetLandType(q.words(asker.source).subtype(Subtype::Plains))"),
+    ("Tundra Kavu", "EffectKind::SetLandType(q.words(asker.source).subtype(Subtype::Island))"),
     // Repeats of a color are no color more: any set of them, or all.
     ("Dream Coat", "RequestKind::ChooseModes"),
     ("Dream Coat", "EffectKind::SetColors(colors_"),

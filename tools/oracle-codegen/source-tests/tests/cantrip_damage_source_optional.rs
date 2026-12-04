@@ -81,22 +81,16 @@ fn optional_once_only_replacements_remain_held() {
 
 #[test]
 fn enchanted_damage_sources_outside_the_battlefield_view_remain_held() {
-    fn change(value: &mut serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Object(map) => {
-                if map.get("source_kind").and_then(|v| v.as_str()) == Some("Permanent") {
-                    map.insert("source_kind".into(), "Card".into());
-                    true
-                } else { map.values_mut().any(change) }
-            }
-            serde_json::Value::Array(items) => items.iter_mut().any(change),
-            _ => false,
-        }
-    }
-    let wall = card(include_str!("fixtures/battlefield_damage_source_wall.ronl").trim());
-    let mut value = serde_json::to_value(wall).unwrap();
-    assert!(change(&mut value));
-    let altered = serde_json::from_value(value).unwrap();
-    let error = cantrip::planned::with_additional_features(&[ENCHANTED], || cantrip::module(&altered)).unwrap_err();
+    use mtgish_ast::ir::{Ability, ObjectKind, ReplacementEvent};
+    let mut wall = card(include_str!("fixtures/battlefield_damage_source_wall.ronl").trim());
+    let damage = wall.abilities.iter_mut().find_map(|ability| match ability {
+        Ability::Replacement { event, .. } => match event {
+            ReplacementEvent::Damage(damage) => Some(damage),
+            _ => None,
+        },
+        _ => None,
+    }).expect("the Wall's damage replacement");
+    damage.source_kind = ObjectKind::Card;
+    let error = cantrip::planned::with_additional_features(&[ENCHANTED], || cantrip::module(&wall)).unwrap_err();
     assert!(error.feature.contains("outside battlefield"), "{error:?}");
 }

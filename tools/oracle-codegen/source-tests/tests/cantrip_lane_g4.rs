@@ -43,7 +43,7 @@ const CARDS: &[(&str, &str, bool)] = &[
     ("Redemptor Dreadnought", "a card exiled to pay a permanent spell's cost, read as exiled with the permanent", false),
     // The data says something other than the Oracle text.
     ("Grave Sifter", "every graveyard where the card says their graveyard, in the data", false),
-    ("Expedited Inheritance", "a-may-the-card-prints-read-as-a-must-in-the-data", false),
+    ("Expedited Inheritance", "effects::ask_may(g, decider_", false),
 ];
 
 #[test]

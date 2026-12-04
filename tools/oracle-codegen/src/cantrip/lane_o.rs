@@ -1381,19 +1381,19 @@ impl Compiler {
         duration: &crate::ir::Duration,
     ) -> Result<Option<String>> {
         let plain = lane_h::plain_terms();
-        let (permission, terms) = match rule {
-            PlayerRule::PlayPermissionWith { permission, terms } => (&**permission, terms),
-            other => (other, &plain),
-        };
         let PlayerRule::PlayPermission {
             cards,
             origins,
             action,
             filter,
-        } = permission
+            terms,
+            cast_effects: None,
+            counter_payment: None,
+        } = rule
         else {
             return Ok(None);
         };
+        let terms = terms.as_deref().unwrap_or(&plain);
         let from = play_origin(origins)?;
         let open = |set: &ObjectSet| {
             set.battlefield_filter().is_none() && matches!(set, ObjectSet::Zone { .. })
@@ -1498,19 +1498,19 @@ impl Compiler {
     /// as they are played, so they can be ones that come there later.
     fn play_code(&mut self, rule: &PlayerRule) -> Result<String> {
         let plain = lane_h::plain_terms();
-        let (permission, terms) = match rule {
-            PlayerRule::PlayPermissionWith { permission, terms } => (&**permission, terms),
-            other => (other, &plain),
-        };
         let PlayerRule::PlayPermission {
             cards,
             origins,
             action,
             filter,
-        } = permission
+            terms,
+            cast_effects: None,
+            counter_payment: None,
+        } = rule
         else {
             return Err(gap(format!("player rule {}", form(rule))));
         };
+        let terms = terms.as_deref().unwrap_or(&plain);
         let from = play_origin(origins)?;
         let chosen = match filter {
             ObjectFilter::Any => cards.clone(),
@@ -1726,7 +1726,7 @@ impl Compiler {
         };
         Ok(match rule {
             R::Primitive { name, .. } => return Err(gap(format!("primitive player rule {name}"))),
-            R::PlayPermission { .. } | R::PlayPermissionWith { .. } => self.play_code(rule)?,
+            R::PlayPermission { .. } => self.play_code(rule)?,
             R::Prohibit(action) => format!("PlayerRule::Cant({})", self.prohibition(action)?),
             R::GrantKeyword(keyword) => match keyword {
                 PlayerKeyword::Protection(quality) => {
@@ -2011,8 +2011,8 @@ impl Compiler {
                 self.asked(life)?,
                 self.stated(symbol)?
             ),
-            R::LifeForManaAbility { life, mana } => format!(
-                "PlayerRule::LifeForManaAbility {{ life: {}, mana: {} }}",
+            R::LifeForManaAction { life, mana } => format!(
+                "PlayerRule::LifeForManaAction {{ life: {}, mana: {} }}",
                 self.asked(life)?,
                 self.stated(mana)?
             ),
@@ -2108,7 +2108,7 @@ impl Compiler {
         use crate::ir::Duration as D;
         let until = match (rule, duration) {
             (
-                PlayerRule::PlayPermission { .. } | PlayerRule::PlayPermissionWith { .. },
+                PlayerRule::PlayPermission { .. },
                 D::WhileExiled(_) | D::WhileAnyExiled(_),
             ) => "Duration::Indefinite".to_string(),
             _ => self.stated_until(duration)?,
@@ -2736,7 +2736,7 @@ impl Compiler {
                     "EffectKind::ChangeText {{ from: {from}, to: {to} }}"
                 )]
             }
-            Change::RemoveAllLandTypes => vec!["EffectKind::LoseSubtypesOf(CardType::Land)".into()],
+            Change::Subtypes(SubtypeEdit::Clear(crate::mtg_types::SubtypeDomain::Land)) => vec!["EffectKind::LoseSubtypesOf(CardType::Land)".into()],
             Change::LandTypes {
                 scope: LandTypeScope::Basic,
                 mode: ChangeMode::Add,
@@ -2807,7 +2807,7 @@ impl Compiler {
         let feature = format!("static change {}", form(change));
         let planned = |code: String| format!("{};", planned::planned_value(&feature, "()", &code));
         Ok(match change {
-            Change::RemoveAllLandTypes => L::of(
+            Change::Subtypes(SubtypeEdit::Clear(crate::mtg_types::SubtypeDomain::Land)) => L::of(
                 "Type",
                 "chars.subtypes = chars.subtypes.minus(SubtypeSet::LAND_TYPES);".into(),
             ),
@@ -2832,14 +2832,6 @@ impl Compiler {
             } => L::of(
                 "Type",
                 "chars.subtypes = chars.subtypes.union(SubtypeSet::LAND_TYPES.minus(SubtypeSet::of(&[Subtype::Plains, Subtype::Island, Subtype::Swamp, Subtype::Mountain, Subtype::Forest])));".into(),
-            ),
-            // Being all of them leaves nothing for "in addition" to add.
-            Change::CreatureTypes {
-                mode: ChangeMode::Add,
-                types: CreatureTypeSet::All,
-            } => L::of(
-                "Type",
-                "if chars.is(CardType::Creature) || chars.is(CardType::Kindred) { chars.subtypes = chars.subtypes.union(SubtypeSet::CREATURE_TYPES); }".into(),
             ),
             Change::CreatureTypesOf { object, mode } => {
                 let object = self.object(object)?;
@@ -4004,15 +3996,15 @@ impl Compiler {
         failed: Diagnostic,
         out: &mut String,
     ) -> Result<()> {
-        let plain = lane_i::plain_play(operation);
+        let Some(terms) = lane_i::plain_play(operation) else { return Err(failed); };
+        let (cost, into_exile) = (&terms.cost, terms.into_exile);
         let Operation::PlayCards {
             actor,
             action,
             cards,
             count,
-            cost,
-            into_exile,
-        } = plain.as_ref().unwrap_or(operation)
+            ..
+        } = operation
         else {
             return Err(failed);
         };
@@ -4518,6 +4510,7 @@ impl Compiler {
             }
         }
         let code = match quality {
+            Protection::EachWinningColor => return Err(gap("protection from each winning color")),
             Protection::EachNotedCreatureType => return Err(gap("hexproof from each noted creature type")),
             // "Has hexproof from each of its colors" (Tam, Mindful First-Year): the
             // colors the creature has once layer 5 is done (CR 613.1), read as the
@@ -4568,6 +4561,7 @@ impl Compiler {
     /// What a player's protection is from.
     fn quality_code(&mut self, quality: &Protection) -> Result<String> {
         Ok(match quality {
+            Protection::EachWinningColor => return Err(gap("protection from each winning color")),
             Protection::EachNotedCreatureType => return Err(gap("protection from each noted creature type")),
             Protection::Objects { filter, .. } => {
                 let over = self.over(filter, "id")?;

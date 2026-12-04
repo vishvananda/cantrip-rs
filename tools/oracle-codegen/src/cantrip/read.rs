@@ -549,7 +549,7 @@ impl Compiler {
             // Some source records use HostPermanent for the anaphoric "it"
             // and "that land". Those words refer to the triggering land,
             // even after this Aura has become attached to another one.
-            ObjectRef::AttachedTo(host)
+            ObjectRef::AttachedTo(host) | ObjectRef::AttachedToCurrentOrLastKnown(host)
                 if matches!(**host, ObjectRef::Source)
                     && self.event_at == EventAt::Item
                     && self.frame.subject_is_attachment
@@ -563,7 +563,7 @@ impl Compiler {
             // A resolving ability may outlive its Aura or Equipment. The old
             // source row retains its last attachment, but the attached object
             // must still be the same live battlefield permanent (CR 113.7a).
-            ObjectRef::AttachedTo(host)
+            ObjectRef::AttachedTo(host) | ObjectRef::AttachedToCurrentOrLastKnown(host)
                 if matches!(**host, ObjectRef::Source)
                     && self.reader == Reader::Resolution && self.stack_item =>
             {
@@ -580,6 +580,16 @@ impl Compiler {
                     "q.attached_to(o)"
                 }
             ),
+            ObjectRef::AttachedToCurrentOrLastKnown(attachment) => {
+                // The prior incarnation's object row retains its last host.
+                // Keep that host ID even if it has also changed zones.
+                let attachment = self.object(attachment)?;
+                if self.reader == Reader::Layer {
+                    format!("{attachment}.and_then(|o: ObjectId| q.state().obj(o).attached_to)")
+                } else {
+                    format!("{attachment}.and_then(|o: ObjectId| {{ let attachment = q.obj(o); if attachment.became.is_none() && attachment.zone.is(ZoneKind::Battlefield) {{ q.attached_to(o) }} else {{ attachment.attached_to }} }})")
+                }
+            }
             ObjectRef::Target { slot, index } if self.stack_slot(slot) => {
                 return self.stack_object(slot, *index)
             }
@@ -697,7 +707,8 @@ impl Compiler {
                     && self
                         .line_text()
                         .is_some_and(|line| line.contains("that player"))
-                    && matches!(&**object, ObjectRef::AttachedTo(host) if matches!(**host, ObjectRef::Source)) =>
+                    && matches!(&**object, ObjectRef::AttachedTo(host) | ObjectRef::AttachedToCurrentOrLastKnown(host)
+                        if matches!(**host, ObjectRef::Source)) =>
             {
                 self.carried_player(self.frame.subject_controller)?
             }
@@ -1282,6 +1293,9 @@ impl Compiler {
                     ),
                 ))
             }
+            EventZone::Battlefield => {
+                return Ok(format!("{{ let players = {players}; q.state().battlefield().iter().copied().filter(|&id| players.contains(&q.controller(id))).collect::<Vec<ObjectId>>() }}"))
+            }
             _ => return Err(gap("zone that belongs to no player")),
         };
         // Who may cast the card asks with it still in that zone: it is not one of those counted.
@@ -1511,7 +1525,11 @@ impl Compiler {
             }
             Expr::Constant(n) => Number::integer(*n),
             Expr::AnnouncedX if self.capture_made_x => Number {
-                code: "i64::from(created_x)".into(),
+                code: if planned::switched_on("replacement-rule-payload") {
+                    "i64::from(q.replacement_value())".into()
+                } else {
+                    "i64::from(created_x)".into()
+                },
                 min: 0,
                 max: quantity::x_max(),
                 dynamic: true,
@@ -2412,6 +2430,26 @@ impl Compiler {
                 return Err(gap(format!("primitive object filter {name}")))
             }
             ObjectFilter::Any => "true".into(),
+            ObjectFilter::AllOf(items)
+                if items.len() == 2 && items.iter().any(|part| matches!(part,
+                    ObjectFilter::InSet(objects) if matches!(objects.as_ref(), ObjectSet::Zone {
+                        scope: ZoneScope::Shared(EventZone::Exile),
+                        filter: ObjectFilter::ExiledWith(ObjectRef::Source),
+                        ..
+                    })
+                )) && items.iter().any(|part| matches!(part,
+                    ObjectFilter::ExiledBy { player: PlayerRef::Affected, with: None, .. }
+                )) =>
+            {
+                let this_turn = items.iter().any(|part| matches!(part,
+                    ObjectFilter::ExiledBy { this_turn: true, .. }
+                ));
+                self.filter(&ObjectFilter::ExiledBy {
+                    player: PlayerRef::Affected,
+                    with: Some(ObjectRef::Source),
+                    this_turn,
+                }, c)?
+            }
             ObjectFilter::AllOf(items) => combine(items, " && ", "true")?,
             ObjectFilter::AnyOf(items) => combine(items, " || ", "false")?,
             // "The other piles" (Bend or Break): in a pile of a row that was not
@@ -2817,37 +2855,25 @@ impl Compiler {
                     ..Candidate::of("candidate")
                 })?
             ),
-            // "Activate only if defending player controls ...", with no creature to
-            // say which: the one of them the controller would choose (CR 508.5a).
-            Condition::Not(inner)
-                if matches!(**inner, Condition::Controls { player: PlayerRef::DefendingPlayer, .. }) =>
-            {
-                let Condition::Controls { filter, minimum, .. } = &**inner else {
-                    unreachable!("a condition just matched");
-                };
-                format!(
-                    "q.state().opponents(q.state().turn.active).into_iter().any(|defending: PlayerId| q.state().battlefield().iter().copied().filter(|&id| q.controller(id) == defending && {}).count() < {minimum})",
-                    self.filter(filter, &Candidate::of("id"))?
-                )
+            Condition::Not(inner) if defending_control_count(inner).is_some() => {
+                let (filter, test) = defending_control_count(inner).unwrap();
+                let count = format!("q.state().battlefield().iter().copied().filter(|&id| q.controller(id) == defending && {}).count() as i64",
+                    self.filter(filter, &Candidate::of("id"))?);
+                let matches = self.number_test(&format!("({count})"), test)?;
+                format!("q.state().opponents(q.state().turn.active).into_iter().any(|defending: PlayerId| !({matches}))")
             }
-            Condition::Controls {
-                player: PlayerRef::DefendingPlayer,
-                filter,
-                minimum,
-            } => format!(
-                "q.state().opponents(q.state().turn.active).into_iter().any(|defending: PlayerId| q.state().battlefield().iter().copied().filter(|&id| q.controller(id) == defending && {}).count() >= {minimum})",
-                self.filter(filter, &Candidate::of("id"))?
-            ),
-            Condition::Controls {
-                player,
-                filter,
-                minimum,
-            } => format!(
-                "q.state().battlefield().iter().copied().filter(|&id| q.controller(id) == {} && {}).count() >= {minimum}",
-                format_args!("{}.unwrap_or(PlayerId(u8::MAX))", self.player(player)?),
-                self.filter(filter, &Candidate::of("id"))?
-            ),
+            Condition::Compare { left, test } if controlled_count(left).is_some_and(|(player, _)| matches!(player, PlayerRef::DefendingPlayer)) => {
+                let (_, filter) = controlled_count(left).unwrap();
+                let count = format!("q.state().battlefield().iter().copied().filter(|&id| q.controller(id) == defending && {}).count() as i64",
+                    self.filter(filter, &Candidate::of("id"))?);
+                let matches = self.number_test(&format!("({count})"), test)?;
+                format!("q.state().opponents(q.state().turn.active).into_iter().any(|defending: PlayerId| {matches})")
+            }
             Condition::Compare { left, test } => self.number_test(&self.number(left)?.code, test)?,
+            Condition::EventWasSacrifice if self.event_at == EventAt::Matcher => {
+                "matches!(event, Event::ZoneChange { reason: ZoneReason::Sacrifice, .. })".into()
+            }
+            Condition::EventWasSacrifice => return Err(gap("an event: whether the object was sacrificed")),
             Condition::PaymentChosen(result) => match self.performed.get(&result.0) {
                 Some(local) => format!("(({local} as i64) != 0)"),
                 None if self.failed.contains(&result.0) => planned::unreported("false", result),
@@ -3384,4 +3410,20 @@ fn arrival_incarnations(objects: &ObjectSet) -> bool {
         ObjectSet::Matching { objects, .. } => arrival_incarnations(objects),
         _ => false,
     }
+}
+
+pub(super) fn controlled_count(amount: &Expr) -> Option<(&PlayerRef, &ObjectFilter)> {
+    let Expr::CountObjects(objects) = amount else { return None };
+    let ObjectSet::Zone {
+        scope: ZoneScope::Players { zone: EventZone::Battlefield, players: PlayerSet::One(player) },
+        kind: ObjectKind::Permanent,
+        filter,
+    } = objects.as_ref() else { return None };
+    Some((player, filter))
+}
+
+fn defending_control_count(condition: &Condition) -> Option<(&ObjectFilter, &NumberTest)> {
+    let Condition::Compare { left, test } = condition else { return None };
+    let (PlayerRef::DefendingPlayer, filter) = controlled_count(left)? else { return None };
+    Some((filter, test))
 }

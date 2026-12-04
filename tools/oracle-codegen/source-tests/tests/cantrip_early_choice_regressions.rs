@@ -13,8 +13,8 @@ fn early_set_choices_keep_ties_subjects_and_optional_replacement() {
     let trigger=call.split("fn ability_2_state").nth(1).expect("state-trigger matcher");
     assert!(trigger.contains("-> bool { !({ let those:"),"{trigger}");
     let cleansing=rows["Cleansing"]["faces"][0]["rust"].as_str().unwrap();
-    assert!(cleansing.contains("g.may_pay(payer_2, asker.source, bound_0,"),"{cleansing}");
-    assert!(cleansing.contains("pay {cost} for {subject}?"),"{cleansing}");
+    assert!(cleansing.contains("g.state().apnap()") && cleansing.contains("g.payable_resolution_life(player)"),"{cleansing}");
+    assert!(cleansing.contains("g.pay_life_with_permanents(asker.source, &objects, &payments)"),"{cleansing}");
     let gaps=rows["Blood of the Martyr"]["faces"][0]["gaps"].as_array().unwrap();
     assert!(gaps.iter().any(|g| g.to_string().contains("optional granted replacement needs a choice")),"{:?}",rows["Blood of the Martyr"]);
 }

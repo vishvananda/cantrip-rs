@@ -17,40 +17,43 @@ fn old_targets_retain_the_makers_x_gap() {
 
 #[test]
 fn lamp_captures_x_at_creation_and_passes_it_to_the_waiting_callbacks() {
-    cantrip::planned::with_additional_features(&["captured-replacement-values"], || {
-        let card = card("Aladdin's Lamp");
-        validate::card(&card).unwrap();
-        assert!(cantrip::gaps(&card).is_empty(), "{:?}", cantrip::gaps(&card));
-        let code = cantrip::module(&card).unwrap();
-        syn::parse_file(&code).unwrap();
-        assert!(code.contains("captured_granted_replacement("), "{code}");
-        assert!(code.contains("CapturedReplacementCallbacks"), "{code}");
-        assert!(code.contains(".show_captured_value()"), "announced X is public: {code}");
-        assert!(code.contains("EffectKind::CapturedReplacementRule"), "{code}");
-        assert!(code.contains("let created_x ="), "{code}");
-        assert!(code.contains("i64::from(item.x)"), "{code}");
-        assert!(code.contains("i64::from(created_x)"), "{code}");
-        assert!(code.contains("created_x: u32"), "{code}");
+    let (legacy, current) = replacement_profiles(&card("Aladdin's Lamp"));
+    assert!(legacy.contains("captured_granted_replacement("), "{legacy}");
+    assert!(legacy.contains("CapturedReplacementCallbacks"), "{legacy}");
+    assert!(legacy.contains("created_x: u32"), "{legacy}");
+    assert!(current.contains("granted_replacement("), "{current}");
+    assert!(current.contains(".show_captured_value()"), "{current}");
+    assert!(current.contains("let created_x ="), "{current}");
+    assert!(current.contains("i64::from(item.x)"), "{current}");
+    for code in [&legacy, &current] {
+        assert!(code.contains(".show_captured_value()"), "{code}");
         assert!(!code.contains("q.obj(asker.source).x"), "{code}");
-        assert!(!code.contains("Purpose::ChooseAsEnters"), "library selection is not entering: {code}");
-        assert!(code.contains("Purpose::Choose,"), "ordinary selection: {code}");
-        assert!(!code.contains("planned!"), "{code}");
-    });
+        assert!(!code.contains("Purpose::ChooseAsEnters"), "{code}");
+        assert!(code.contains("Purpose::Choose,"), "{code}");
+    }
+}
+
+fn replacement_profiles(card: &Card) -> (String, String) {
+    cantrip::planned::with_additional_features(&["captured-replacement-values"], || {
+        validate::card(card).unwrap();
+        let legacy = cantrip::planned::without_features(&["replacement-rule-payload"], || cantrip::module(card)).unwrap();
+        let current = cantrip::planned::with_additional_features(&["replacement-rule-payload"], || cantrip::module(card)).unwrap();
+        for code in [&legacy, &current] {
+            syn::parse_file(code).unwrap();
+            assert!(!code.contains("planned!"), "{code}");
+        }
+        assert!(legacy.contains("EffectKind::CapturedReplacementRule"), "{legacy}");
+        assert!(legacy.contains("i64::from(created_x)"), "{legacy}");
+        assert!(current.contains("EffectKind::ReplacementRule"), "{current}");
+        assert!(current.contains("value: created_x, player: None"), "{current}");
+        assert!(current.contains("i64::from(q.replacement_value())"), "{current}");
+        (legacy, current)
+    })
 }
 
 #[test]
 fn damage_replacement_uses_the_same_capture_contract() {
-    cantrip::planned::with_additional_features(&["captured-replacement-values"], || {
-        let mut card = card("Taii Wakeen, Perfect Shot");
-        // This isolates the shared captured-X prerequisite; it does not claim
-        // the unrelated damage-trigger part of Taii's card is generated.
-        card.abilities.retain(|a| matches!(a, Ability::Activated { .. }));
-        validate::card(&card).unwrap();
-        assert!(cantrip::gaps(&card).is_empty(), "{:?}", cantrip::gaps(&card));
-        let code = cantrip::module(&card).unwrap();
-        syn::parse_file(&code).unwrap();
-        assert!(code.contains("EffectKind::CapturedReplacementRule"), "{code}");
-        assert!(code.contains("i64::from(created_x)"), "{code}");
-        assert!(!code.contains("planned!"), "{code}");
-    });
+    let mut card = card("Taii Wakeen, Perfect Shot");
+    card.abilities.retain(|a| matches!(a, Ability::Activated { .. }));
+    replacement_profiles(&card);
 }

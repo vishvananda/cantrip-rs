@@ -109,9 +109,9 @@ pub(super) fn shape_of(kind: &'static str, variant: &'static str) -> &'static st
 pub(super) fn prevents(changes: &[EventChange]) -> bool {
     matches!(
         changes,
-        [EventChange::PreventDamage
-            | EventChange::PreventSomeDamage(_)
-            | EventChange::PreventAllButDamage(_)]
+        [EventChange::PreventDamage(DamagePrevention::All)
+            | EventChange::PreventDamage(DamagePrevention::UpTo(_))
+            | EventChange::PreventDamage(DamagePrevention::AllBut(_))]
     )
 }
 
@@ -121,7 +121,8 @@ pub(super) fn object_replacement(index: usize) -> String {
     let destinations = if planned::switched_on("explicit-redirection-destinations") {
         ", to: Target::None, into: Target::None"
     } else { "" };
-    format!("EffectKind::Replacement {{ card: item.ability.card, index: {index}{destinations} }}")
+    let value = if planned::switched_on("replacement-rule-payload") { ", value: 0" } else { "" };
+    format!("EffectKind::Replacement {{ card: item.ability.card, index: {index}{destinations}{value} }}")
 }
 
 /// A pending-damage portion is separate from the shield's total allowance.
@@ -164,11 +165,11 @@ pub(super) fn granted_prevention(
 
 pub(super) fn prevention_portion_words(changes: &[EventChange]) -> String {
     match changes {
-        [EventChange::PreventSomeDamage(Expr::Divide { numerator, denominator, rounding })]
+        [EventChange::PreventDamage(DamagePrevention::UpTo(Expr::Divide { numerator, denominator, rounding }))]
             if matches!(**numerator, Expr::EventAmount) && matches!(**denominator, Expr::Constant(2)) =>
                 format!("half, rounded {}, of", if matches!(rounding, Rounding::Down) { "down" } else { "up" }),
-        [EventChange::PreventAllButDamage(Expr::Constant(n))] => format!("all but {n} of"),
-        [EventChange::PreventSomeDamage(Expr::Constant(n))] => format!("{n} of"),
+        [EventChange::PreventDamage(DamagePrevention::AllBut(Expr::Constant(n)))] => format!("all but {n} of"),
+        [EventChange::PreventDamage(DamagePrevention::UpTo(Expr::Constant(n)))] => format!("{n} of"),
         _ => "part of".into(),
     }
 }
@@ -402,7 +403,7 @@ fn prevents_only(program: &Program) -> bool {
         steps.as_slice(),
         [Instruction::Effect {
             operation: Operation::ModifyEvent {
-                change: EventChange::PreventDamage
+                change: EventChange::PreventDamage(DamagePrevention::All)
             },
             ..
         }]
@@ -725,14 +726,14 @@ impl Compiler {
                 // pays at ability resolution, before creating its shield, and
                 // therefore does not require this interface.
                 let feature = match (variant, change) {
-                    ("Damage", EventChange::PreventDamage | EventChange::PreventSomeDamage(_)) => {
+                    ("Damage", EventChange::PreventDamage(DamagePrevention::All) | EventChange::PreventDamage(DamagePrevention::UpTo(_))) => {
                         "damage prevented by what the effect asks as it would be dealt"
                     }
                     _ => "event change in the program of another event",
                 };
                 let edit = match change {
-                    EventChange::PreventDamage => format!("{binding}.prevent(None);"),
-                    EventChange::PreventSomeDamage(n) => {
+                    EventChange::PreventDamage(DamagePrevention::All) => format!("{binding}.prevent(None);"),
+                    EventChange::PreventDamage(DamagePrevention::UpTo(n)) => {
                         let n = self
                             .matching(frame, |c| c.number(n))?
                             .quantity(Quantity::Prevention)?;
@@ -856,14 +857,14 @@ impl Compiler {
         changes: &[EventChange],
     ) -> Result<Option<String>> {
         if planned::switched_on("granted-prevention-portions") && matches!(changes,
-            [EventChange::PreventSomeDamage(n)] if !quantity::relative_to_event(n)) {
+            [EventChange::PreventDamage(DamagePrevention::UpTo(n))] if !quantity::relative_to_event(n)) {
             return Err(gap("a fixed per-event allowance on a granted prevention"));
         }
         let code = match changes {
-            [EventChange::PreventSomeDamage(n)] => self
+            [EventChange::PreventDamage(DamagePrevention::UpTo(n))] => self
                 .matching(frame, |c| c.number(n))?
                 .quantity(Quantity::Prevention)?,
-            [EventChange::PreventAllButDamage(n)] => {
+            [EventChange::PreventDamage(DamagePrevention::AllBut(n))] => {
                 let kept = self
                     .matching(frame, |c| c.number(n))?
                     .quantity(Quantity::Prevention)?;
@@ -896,7 +897,7 @@ impl Compiler {
                     Instruction::Effect {
                         operation:
                             Operation::ModifyEvent {
-                                change: EventChange::RedirectSomeDamage(n, _),
+                                change: EventChange::RedirectDamage { recipients: _, amount: DamageRedirectAmount::UpTo(n) },
                             },
                         ..
                     } => Some(n.clone()),
@@ -991,7 +992,7 @@ impl Compiler {
                 let player = self.matching(frame, |c| c.certain_player(player))?;
                 format!("z.controller = {player};")
             }
-            ("Damage", C::RedirectSomeDamage(amount, _)) => {
+            ("Damage", C::RedirectDamage { recipients: _, amount: DamageRedirectAmount::UpTo(amount) }) => {
                 if !self.replacing.partial_redirect || !planned::switched_on("simultaneous-replacement-damage")
                     || !planned::switched_on("explicit-redirection-destinations") {
                     return Err(gap("simultaneous partial redirection"));
@@ -1049,7 +1050,8 @@ impl Compiler {
                 // "Twice as much of that mana": of each type its own amount.
                 format!("for kind in m.mana.0.iter_mut() {{ if *kind > 0 {{ let data = [*kind, u32::MAX]; *kind = {n}; }} }}")
             }
-            ("ManaProduction", C::ReplaceColoredMana(ManaProduction::Amount { color, .. })) => {
+            ("ManaProduction", C::ReplaceMana { units: ManaUnitFilter::Colored, replacement:
+                ManaUnitReplacement::Color(color) | ManaUnitReplacement::Production(ManaProduction::Amount { color, amount: Expr::Constant(1) }) }) => {
                 let colored =
                     "let colored: u32 = m.mana.0[..5].iter().sum(); m.mana.0[..5].fill(0);";
                 match (color, &self.each_color) {
@@ -1060,11 +1062,12 @@ impl Compiler {
                     _ => format!("{colored} {}", mana_gained(color, "colored")),
                 }
             }
-            ("ManaProduction", C::ReplaceMana(ManaProduction::Amount { color, .. })) => {
+            ("ManaProduction", C::ReplaceMana { units: ManaUnitFilter::All, replacement:
+                ManaUnitReplacement::Color(color) | ManaUnitReplacement::Production(ManaProduction::Amount { color, amount: Expr::Constant(1) }) }) => {
                 let all = "let all = m.total(); m.mana.0.fill(0);";
                 format!("{all} {}", mana_gained(color, "all"))
             }
-            ("ManaProduction", C::ReplaceMana(production) | C::AddMana(production)) => {
+            ("ManaProduction", C::ReplaceMana { units: ManaUnitFilter::All, replacement: ManaUnitReplacement::Production(production) } | C::AddMana(production)) => {
                 let choices = mana_choices(production)?;
                 let feature = format!("event change {}", form(change));
                 format!(
@@ -1141,16 +1144,13 @@ impl Compiler {
                 for each in changes {
                     match each {
                         Change::SetBasePowerToughness {
-                            power: Expr::Constant(power),
-                            toughness: Expr::Constant(toughness),
+                            power: Some(Expr::Constant(power)),
+                            toughness: Some(Expr::Constant(toughness)),
                         } => write!(change, ".sized({power}, {toughness})").unwrap(),
                         Change::AddCardType(kind) => {
                             write!(change, ".with_type(CardType::{})", name(kind)).unwrap()
                         }
-                        Change::CreatureTypes {
-                            mode: ChangeMode::Add,
-                            types: CreatureTypeSet::Listed(types),
-                        } => {
+                        Change::Subtypes(SubtypeEdit::Add(types)) => {
                             for kind in types {
                                 write!(change, ".with_subtype(Subtype::{})", name(kind)).unwrap();
                             }
@@ -2213,17 +2213,23 @@ impl Compiler {
                 },
                 ReplacementLimit::UntilExpired,
                 [Instruction::Effect {
-                    operation:
-                        Operation::ModifyEvent {
-                            change:
-                                EventChange::ReplaceMana(ManaProduction::Amount {
-                                    color: instead,
-                                    amount: Expr::Constant(1),
-                                }),
-                        },
+                    operation: Operation::ModifyEvent { change: EventChange::ReplaceMana {
+                        units, replacement,
+                    } },
                     ..
                 }],
             ) => {
+                let instead = match (units, replacement) {
+                    (ManaUnitFilter::All, ManaUnitReplacement::Production(ManaProduction::Amount {
+                        color: instead, amount: Expr::Constant(1),
+                    })) => instead,
+                    (ManaUnitFilter::Color(replaced), ManaUnitReplacement::Color(instead))
+                        if color == replaced => instead,
+                    _ => return Err(gap("replacement of the selected mana units")),
+                };
+                if matches!(color, ManaColor::Chosen) || matches!(instead, ManaColor::Chosen) {
+                    return Err(gap("replacement of a chosen mana color"));
+                }
                 let lasting = match duration {
                     crate::ir::Duration::Indefinite => true,
                     crate::ir::Duration::WhileOnBattlefield(on) => {
@@ -2232,14 +2238,19 @@ impl Compiler {
                     _ => false,
                 };
                 let object = self.fetch(self.object(object)?);
+                let mana = |color: &ManaColor| match color {
+                    ManaColor::Colorless => "Mana::C".to_owned(),
+                    literal => format!("q.words(asker.source).color(Color::{}).mana()", name(literal)),
+                };
+                let (from_word, to_word) = (mana(color), mana(instead));
                 let (color, instead) = (lane_j::mana_letter(color), lane_j::mana_letter(instead));
                 // "(This effect lasts indefinitely.)": a replacement effect on that
                 // land (CR 614.1a, 106.12b), each mana of the type it would produce
                 // that type instead, for as long as the land is the object it was.
                 if self.stack_item && lasting {
                     let id = self.fresh();
-                    writeln!(self.functions, "#[allow(unused_variables)] fn produces_{id}_applies(q: &dyn Query, asker: &Asker, affected: ObjectId, proposal: &Proposal) -> bool {{ matches!(proposal, Proposal::ManaProduction(m) if m.permanent == affected && m.mana.get(Mana::{color}) > 0) }}").unwrap();
-                    writeln!(self.functions, "#[allow(unused_variables)] fn produces_{id}_apply(q: &dyn Query, asker: &Asker, affected: ObjectId, proposal: &mut Proposal) {{ if let Proposal::ManaProduction(m) = proposal {{ let n = std::mem::take(&mut m.mana.0[Mana::{color} as usize]); m.mana.0[Mana::{instead} as usize] += n; }} }}").unwrap();
+                    writeln!(self.functions, "#[allow(unused_variables)] fn produces_{id}_applies(q: &dyn Query, asker: &Asker, affected: ObjectId, proposal: &Proposal) -> bool {{ matches!(proposal, Proposal::ManaProduction(m) if m.permanent == affected && m.mana.get({from_word}) > 0) }}").unwrap();
+                    writeln!(self.functions, "#[allow(unused_variables)] fn produces_{id}_apply(q: &dyn Query, asker: &Asker, affected: ObjectId, proposal: &mut Proposal) {{ if let Proposal::ManaProduction(m) = proposal {{ let n = std::mem::take(&mut m.mana.0[{from_word} as usize]); m.mana.0[{to_word} as usize] += n; }} }}").unwrap();
                     self.add_made_replacement(format!("granted_replacement(ReplacementKind::ManaProduction, produces_{id}_applies, produces_{id}_apply, \"produces another type of mana instead\")"));
                     let index = self.made_replacements.len() - 1;
                     let kind = object_replacement(index);
@@ -2489,10 +2500,7 @@ pub(super) fn every_creature_type(ability: &Ability) -> bool {
     };
     matches!(
         changes.as_slice(),
-        [Change::CreatureTypes {
-            mode: ChangeMode::Set,
-            types: CreatureTypeSet::All,
-        }]
+        [Change::AllCreatureTypes]
     )
 }
 /// "A card exiled with this creature", of a card played: the object it was with.
@@ -2622,18 +2630,18 @@ pub(super) fn keyword_until_end_of_turn(states: &[EntryState]) -> Option<&Keywor
 pub(super) fn power_with_toughness(changes: &[Change]) -> Option<Vec<Change>> {
     let power = changes
         .iter()
-        .position(|c| matches!(c, Change::SetPower(_)))?;
+        .position(|c| matches!(c, Change::SetBasePowerToughness { power: Some(_), toughness: None }))?;
     let toughness = changes
         .iter()
-        .position(|c| matches!(c, Change::SetToughness(_)))?;
-    let (Change::SetPower(p), Change::SetToughness(t)) = (&changes[power], &changes[toughness])
+        .position(|c| matches!(c, Change::SetBasePowerToughness { power: None, toughness: Some(_) }))?;
+    let (Change::SetBasePowerToughness { power: Some(p), .. }, Change::SetBasePowerToughness { toughness: Some(t), .. }) = (&changes[power], &changes[toughness])
     else {
         return None;
     };
     let mut joined = changes.to_vec();
     joined[power] = Change::SetBasePowerToughness {
-        power: p.clone(),
-        toughness: t.clone(),
+        power: Some(p.clone()),
+        toughness: Some(t.clone()),
     };
     joined.remove(toughness);
     Some(joined)

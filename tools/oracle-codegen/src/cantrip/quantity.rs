@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) const FEATURE: &str = "wide-effect-quantities";
 pub(super) const BOUNDED_32: &str = "32-bit-effect-quantities";
+const PLAYER_COUNTERS_32: &str = "32-bit-player-counters";
 
 pub(super) fn count_kind() -> &'static str { if planned::switched_on(BOUNDED_32) { "u32" } else { "u16" } }
 
@@ -36,6 +37,11 @@ pub(super) enum Domain {
 }
 impl Domain {
     pub(super) fn kind(self) -> &'static str {
+        if matches!(self, Self::PoisonProposal | Self::SmallPlayerCounter)
+            && planned::switched_on(PLAYER_COUNTERS_32)
+        {
+            return "u32";
+        }
         if planned::switched_on(FEATURE) {
             match self {
                 Self::LifeTotal => "i32",
@@ -201,9 +207,6 @@ const BOUNDED_32_CONTRACT: &[(&str, &str)] = &[
     ("cantrip-api/src/game.rs", "fn remove_counters(&mut self, object: ObjectId, kind: CounterKind, amount: i32) -> i32;"),
     ("cantrip-api/src/card.rs", "pub counters: [i32; CounterKind::COUNT],"),
     ("cantrip-api/src/replace.rs", "pub counts: [i32; CounterKind::COUNT],"),
-    ("cantrip-api/src/replace.rs", "pub poison: u16,"),
-    ("cantrip-api/src/replace.rs", "pub energy: u16,"),
-    ("cantrip-api/src/replace.rs", "pub experience: u16,"),
     ("cantrip-api/src/event.rs", "recipient_excess: u32,"),
     ("cantrip-state/src/object.rs", "pub fn counters(&self, kind: CounterKind) -> i32"),
     ("cantrip-state/src/object.rs", "pub damage: u32,"),
@@ -271,6 +274,8 @@ mod tests {
             recipients: Recipients::Players(PlayerSet::One(PlayerRef::AbilityController)),
             amount: Expr::Constant(n),
             preventable: true,
+            rider: None,
+            additional: vec![],
         }
     }
     fn counters(n: i64) -> Operation {
@@ -504,17 +509,17 @@ mod tests {
         for wide in [false, true] {
             planned::with_features(if wide { &[FEATURE] } else { &[] }, || {
                 for (change, variant) in [
-                    (EventChange::PreventDamage, "All"),
+                    (EventChange::PreventDamage(DamagePrevention::All), "All"),
                     (
-                        EventChange::PreventSomeDamage(Expr::Constant(3)),
+                        EventChange::PreventDamage(DamagePrevention::UpTo(Expr::Constant(3))),
                         "Specific",
                     ),
                     (
-                        EventChange::PreventSomeDamage(Expr::EventAmount),
+                        EventChange::PreventDamage(DamagePrevention::UpTo(Expr::EventAmount)),
                         "Relative",
                     ),
                     (
-                        EventChange::PreventAllButDamage(Expr::Constant(3)),
+                        EventChange::PreventDamage(DamagePrevention::AllBut(Expr::Constant(3))),
                         "Relative",
                     ),
                 ] {

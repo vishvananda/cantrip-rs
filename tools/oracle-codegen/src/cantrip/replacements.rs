@@ -19,7 +19,7 @@ fn mana_clause_hint(event: &ReplacementEvent, changes: &[EventChange], printed: 
         }
     }
     let ReplacementEvent::ProduceMana { sources, .. } = event else { return None };
-    let [EventChange::ReplaceMana(ManaProduction::Amount { color, amount: Expr::Constant(1) })] = changes else { return None };
+    let [EventChange::ReplaceMana { units: ManaUnitFilter::All, replacement: ManaUnitReplacement::Production(ManaProduction::Amount { color, amount: Expr::Constant(1) }) }] = changes else { return None };
     let plural = match name(land(sources)?).as_str() {
         "Plains" => "Plains", "Island" => "Islands", "Swamp" => "Swamps", "Mountain" => "Mountains", "Forest" => "Forests",
         _ => return None,
@@ -393,7 +393,7 @@ impl Compiler {
                     &format!("{{ e.leave_loyalty({minimum}); }}")) + ";"
             }
             ("Damage", EventChange::Cancel) => "e.amount = 0;".into(),
-            ("Damage", EventChange::RedirectDamage(recipients)) => {
+            ("Damage", EventChange::RedirectDamage { recipients, amount: DamageRedirectAmount::All }) => {
                 if self.redirect_into.as_ref().is_some_and(|held| format!("{held:?}") == format!("{recipients:?}")) {
                     return Ok("e.target = q.redirected_to();".into());
                 }
@@ -621,7 +621,7 @@ impl Compiler {
         else { return Ok(false) };
         if !otherwise.instructions.is_empty() { return Ok(false); }
         let [Instruction::Effect { operation: Operation::RemoveCounters { removals }, .. },
-            Instruction::Effect { operation: Operation::ModifyEvent { change: EventChange::PreventDamage }, .. }] = then.instructions.as_slice()
+            Instruction::Effect { operation: Operation::ModifyEvent { change: EventChange::PreventDamage(DamagePrevention::All) }, .. }] = then.instructions.as_slice()
         else { return Ok(false) };
         let [CounterRemoval { player: PlayerRef::AbilityController, recipients: Recipients::Objects(ObjectSet::One(ObjectRef::Source)),
             kind: Some(removed), amount: CounterAmount::Count(Count::Exactly(Expr::Constant(1))), selection: None }] = removals.as_slice()
@@ -775,13 +775,13 @@ impl Compiler {
         if arms[0].kind == "Damage" {
             if let [change] = changes.as_slice() {
                 let amount = match change {
-                    EventChange::PreventDamage => Some(None),
-                    EventChange::PreventSomeDamage(n) => {
+                    EventChange::PreventDamage(DamagePrevention::All) => Some(None),
+                    EventChange::PreventDamage(DamagePrevention::UpTo(n)) => {
                         Some(Some(self.matching(frame, |c| {
                             Ok(c.number(n)?.quantity(Quantity::Prevention)?)
                         })?))
                     }
-                    EventChange::PreventAllButDamage(n) => {
+                    EventChange::PreventDamage(DamagePrevention::AllBut(n)) => {
                         Some(Some(self.matching(frame, |c| {
                             let kept = c.number(n)?.quantity(Quantity::Prevention)?;
                             Ok(format!("amount.saturating_sub({kept})"))
@@ -793,8 +793,8 @@ impl Compiler {
                     let then =
                         self.prevention_then(label, &arms, frame, &rest, "", (true, true))?;
                     let relative = match change {
-                        EventChange::PreventSomeDamage(n) => quantity::relative_to_event(n),
-                        EventChange::PreventAllButDamage(_) => true,
+                        EventChange::PreventDamage(DamagePrevention::UpTo(n)) => quantity::relative_to_event(n),
+                        EventChange::PreventDamage(DamagePrevention::AllBut(_)) => true,
                         _ => false,
                     };
                     return self
@@ -956,6 +956,8 @@ impl Compiler {
                         recipients,
                         amount,
                         preventable: true,
+                        rider: None,
+                        additional,
                     },
                 ..
             } = step
@@ -964,6 +966,9 @@ impl Compiler {
                     "additional replacement damage mixed with other instructions",
                 ));
             };
+            if !additional.is_empty() {
+                return Err(gap("multiple parts in additional replacement damage"));
+            }
             let (source, recipients, amount) = self.matching(frame, |c| {
                 Ok((
                     c.object(source)?,
@@ -975,7 +980,7 @@ impl Compiler {
         }
         out.push_str("components");
         let function = format!("{label}_damage");
-        let about = if made && self.capture_made_x {
+        let about = if made && self.capture_made_x && !planned::switched_on("replacement-rule-payload") {
             "affected: ObjectId, created_x: u32, "
         } else if made { "affected: ObjectId, " } else { "" };
         writeln!(self.callbacks(), "#[allow(unused_variables)] fn {function}(q: &dyn Query, asker: &Asker, {about}before: &DamageEvent, _: &DamageEvent) -> Vec<DamageComponent> {{ let {} = before; {} {out} }}", arms[0].binding, arms[0].locals).unwrap();
@@ -986,7 +991,7 @@ impl Compiler {
     fn redirected_damage(&mut self, label: &str, arms: &[Watched], frame: Frame,
         changes: &[EventChange]) -> Result<Option<String>>
     {
-        let [EventChange::RedirectSomeDamage(_, recipients)] = changes else { return Ok(None) };
+        let [EventChange::RedirectDamage { recipients, amount: DamageRedirectAmount::UpTo(_) }] = changes else { return Ok(None) };
         if !planned::switched_on("simultaneous-replacement-damage")
             || !planned::switched_on("explicit-redirection-destinations") {
             return Err(gap("simultaneous partial redirection"));
@@ -1014,7 +1019,8 @@ impl Compiler {
         rest: &[Instruction],
         made: bool,
     ) -> Result<(&'static str, String, String, Option<String>)> {
-        let about = if made && self.capture_made_x {
+        let explicit_x_argument = made && self.capture_made_x && !planned::switched_on("replacement-rule-payload");
+        let about = if explicit_x_argument {
             "affected: ObjectId, created_x: u32, "
         } else if made { "affected: ObjectId, " } else { "" };
         let applies = format!("{label}_applies");
@@ -1055,7 +1061,7 @@ impl Compiler {
         }
         let then = format!("{label}_then");
         let out = self.then_steps(frame, rest, None)?;
-        let pass = if made && self.capture_made_x {
+        let pass = if explicit_x_argument {
             "affected, created_x, "
         } else if made { "affected, " } else { "" };
         let (quantity_param, quantity_arg) = if frame.quantity.is_some() {
@@ -1174,11 +1180,10 @@ impl Compiler {
             && matches!(limit, ReplacementLimit::TotalDamage(Expr::Constant(1)))
         {
             if let [Instruction::Effect { result, operation: Operation::ModifyEvent {
-                change: EventChange::RedirectDamage(recipients),
+                change: EventChange::RedirectDamage { recipients, amount: DamageRedirectAmount::All },
             } }] = body.instructions.as_slice() {
                 let body = Program { instructions: vec![Instruction::Effect { result: result.clone(),
-                    operation: Operation::ModifyEvent { change: EventChange::RedirectSomeDamage(
-                        Expr::Constant(1), recipients.clone()) } }] };
+                    operation: Operation::ModifyEvent { change: EventChange::RedirectDamage { recipients: recipients.clone(), amount: DamageRedirectAmount::UpTo(Expr::Constant(1)) } } }] };
                 return self.create_replacement(event, &ReplacementLimit::NextOccurrence, duration, &body, out);
             }
         }
@@ -1211,6 +1216,9 @@ impl Compiler {
         }
         if self.stated_replacement(event, limit, duration, body, out)? {
             return Ok(());
+        }
+        if matches!(event, ReplacementEvent::ProduceColor { .. }) {
+            return Err(gap("replacement of a produced mana color"));
         }
         if !self.stack_item || self.pending != Pending::Nothing {
             return Err(gap("replacement made outside a resolving ability"));
@@ -1254,7 +1262,7 @@ impl Compiler {
         let partial_redirect = planned::switched_on("simultaneous-replacement-damage")
             && planned::switched_on("explicit-redirection-destinations")
             && matches!(body.instructions.as_slice(), [Instruction::Effect {
-                operation: Operation::ModifyEvent { change: EventChange::RedirectSomeDamage(..) }, .. }]);
+                operation: Operation::ModifyEvent { change: EventChange::RedirectDamage { amount: DamageRedirectAmount::UpTo(_), .. } }, .. }]);
         let shield = if partial_redirect && matches!(limit, ReplacementLimit::NextOccurrence | ReplacementLimit::UntilExpired) {
             None
         } else { self.made_shield(limit, body)? };
@@ -1265,7 +1273,7 @@ impl Compiler {
         let named_into = if planned::switched_on("explicit-redirection-destinations") {
             match body.instructions.as_slice() {
                 [Instruction::Effect { operation: Operation::ModifyEvent {
-                    change: EventChange::RedirectDamage(recipients) | EventChange::RedirectSomeDamage(_, recipients),
+                    change: EventChange::RedirectDamage { recipients, amount: DamageRedirectAmount::All } | EventChange::RedirectDamage { recipients, amount: DamageRedirectAmount::UpTo(_) },
                 }, .. }] if matches!(recipients, Recipients::Objects(ObjectSet::One(ObjectRef::Target { .. })) | Recipients::Target { .. }) => Some(recipients.clone()),
                 _ => None,
             }
@@ -1294,7 +1302,15 @@ impl Compiler {
         let by_color = results.chosen.iter().find(|(k, _)| *k == ValueKind::Color);
         // "Lands tapped for mana produce mana of the chosen color instead" (Hall
         // of Gemstone) is one for each color too.
-        let of_mana = format!("{body:?}").contains("ReplaceColoredMana(Amount { color: Chosen");
+        let of_mana = matches!(body.instructions.as_slice(), [Instruction::Effect {
+            operation: Operation::ModifyEvent { change: EventChange::ReplaceMana {
+                units: ManaUnitFilter::Colored,
+                replacement: ManaUnitReplacement::Color(ManaColor::Chosen)
+                    | ManaUnitReplacement::Production(ManaProduction::Amount {
+                        color: ManaColor::Chosen, amount: Expr::Constant(1),
+                    }),
+            } }, ..
+        }]);
         let by_color = by_color.map(|(_, local)| local.clone()).filter(|local| {
             !local.starts_with("colors_")
                 && (of_mana
@@ -1525,7 +1541,7 @@ impl Compiler {
         };
         // `once` ends with the first assignment, and the next time is all of the
         // event (CR 120.2): only damage to one recipient by one source is that.
-        let partial = arms[0].kind == "Damage" && matches!(changes.as_slice(), [EventChange::RedirectSomeDamage(..)]);
+        let partial = arms[0].kind == "Damage" && matches!(changes.as_slice(), [EventChange::RedirectDamage { amount: DamageRedirectAmount::UpTo(_), .. }]);
         let partial_assignment = partial && matches!(event, ReplacementEvent::Damage(damage) if matches!(damage.grouping, DamageGrouping::SourceRecipient));
         if once && arms[0].kind == "Damage" && !partial_assignment && lane_n::parts_alone(event, to) != (true, true) {
             return Err(gap(
@@ -1541,7 +1557,9 @@ impl Compiler {
         let (kind, applies, apply, then) =
             self.reshaping(label, &arms, frame, &extra, &changes, remaining, true)?;
         let option = |f: Option<&String>| f.map_or("None".to_string(), |f| format!("Some({f})"));
-        let mut def = if self.capture_made_x {
+        let payload = planned::switched_on("replacement-rule-payload");
+        let explicit_x_argument = self.capture_made_x && !payload;
+        let mut def = if explicit_x_argument {
             format!("captured_granted_replacement(ReplacementKind::{kind}, &CapturedReplacementCallbacks {{ applies: {applies}, apply: {apply}, then: {}, damage: {} }}, {hint}).show_captured_value()", option(then.as_ref()), option(damage.as_ref()))
         } else {
             format!("granted_replacement(ReplacementKind::{kind}, {applies}, {apply}, {hint})")
@@ -1549,30 +1567,38 @@ impl Compiler {
         if let Some(question) = self.replacing.may.take() {
             def.push_str(&format!(".optional(&{question})"));
         }
-        if let Some(damage) = damage.filter(|_| !self.capture_made_x) {
+        if let Some(damage) = damage.filter(|_| !explicit_x_argument) {
             def.push_str(&format!(".with_damage({damage})"));
         }
         if once {
             def.push_str(".once()");
         }
-        if let Some(then) = then.filter(|_| !self.capture_made_x) {
+        if let Some(then) = then.filter(|_| !explicit_x_argument) {
             def.push_str(&format!(".then({then})"));
+        }
+        if self.capture_made_x && payload {
+            def.push_str(".show_captured_value()");
         }
         self.add_made_replacement(def);
         let index = self.made_replacements.len() - 1;
+        let value = if self.capture_made_x { "created_x" } else { "0" };
         let made = if shield.is_some() {
             lane_n::shielded_redirect(index)
         } else if kind == "Damage" && planned::switched_on("explicit-redirection-destinations") && (to || self.redirect_into.is_some()) {
             let into = if self.redirect_into.is_some() { "into" } else { "Target::None" };
-            format!("g.add_effect(item.object, about, EffectKind::Replacement {{ card: item.ability.card, index: {index}, to, into: {into} }}, DURATION);")
+            let value = if payload { format!(", value: {value}") } else { String::new() };
+            format!("g.add_effect(item.object, about, EffectKind::Replacement {{ card: item.ability.card, index: {index}, to, into: {into}{value} }}, DURATION);")
         } else if about {
-            let kind = if self.capture_made_x {
+            let kind = if payload && self.capture_made_x {
+                format!("EffectKind::Replacement {{ card: item.ability.card, index: {index}, to: Target::None, into: Target::None, value: {value} }}")
+            } else if self.capture_made_x {
                 format!("EffectKind::CapturedReplacement {{ card: item.ability.card, index: {index}, value: created_x }}")
             } else { lane_n::object_replacement(index) };
             format!("let _ = to; g.add_effect(item.object, about, {kind}, DURATION);")
         } else {
-            let kind = if self.capture_made_x { "CapturedReplacementRule" } else { "ReplacementRule" };
-            let value = if self.capture_made_x { ", value: created_x" } else { "" };
+            let kind = if explicit_x_argument { "CapturedReplacementRule" } else { "ReplacementRule" };
+            let value = if payload { format!(", value: {value}, player: None") }
+                else if explicit_x_argument { ", value: created_x".into() } else { String::new() };
             format!("let _ = (to, about); g.add_player_effect(item.controller, item.object, EffectKind::{kind} {{ card: item.ability.card, index: {index}{value} }}, DURATION);")
         };
         // The engine finds these through the source's own card, which a granted

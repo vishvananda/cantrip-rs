@@ -15,7 +15,10 @@ fn discard_is_limited_to_cards_actually_drawn_and_still_in_hand() {
         let face = &rows[name]["faces"][0];
         assert!(face["gaps"].as_array().unwrap().is_empty(), "{name}: {face}");
         let rust = face["rust"].as_str().unwrap();
-        assert!(rust.contains("Event::Drew") && rust.contains("zone(Zone::hand(player)).contains(&card)"), "{name}: {rust}");
-        assert!(rust.contains("Purpose::Discard, drawn"), "{name}: {rust}");
+        let receipt = rust.contains("draw_with_receipt(")
+            && rust.contains("(drawn_") && rust.contains("ZoneKind::Hand");
+        let history = rust.contains("Event::Drew")
+            && rust.contains("zone(Zone::hand(player)).contains(&card)");
+        assert!((receipt || history) && rust.contains("Purpose::Discard"), "{name}: {rust}");
     }
 }

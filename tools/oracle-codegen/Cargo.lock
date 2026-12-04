@@ -98,6 +98,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -105,6 +111,22 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
+]
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
+name = "indexmap"
+version = "2.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+dependencies = [
+ "equivalent",
+ "hashbrown",
 ]
 
 [[package]]
@@ -127,31 +149,36 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "oracle-ir"
-version = "0.8.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a61c6a7257dba9859b9c808fd6f6885f5c3bd01953776c7794cadbf4bec7ccdd"
+checksum = "022c4a4baf9faddfab0f6370a3404aca974d65e3bef5a9a92cefc0a611916f86"
 dependencies = [
  "bincode",
  "proc-macro2",
  "quote",
  "serde",
+ "serde_json",
+ "sha2",
  "syn",
 ]
 
 [[package]]
 name = "oracle-ir-contract"
-version = "0.8.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0fddb38141cf4b3b9a82393f148915b113c6c8bd12d7b8592280169fdce5bbf"
+checksum = "2c62c32d51ac994e57e208c6e1f388e3dc136bbd0c73b5f523e765735f93f0f3"
 dependencies = [
  "bincode",
+ "itoa",
  "oracle-ir",
  "proc-macro2",
  "quote",
  "ron",
  "serde",
  "serde_json",
+ "smallvec",
  "syn",
+ "zmij",
 ]
 
 [[package]]
@@ -230,6 +257,7 @@ version = "1.0.149"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
 dependencies = [
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -247,6 +275,12 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
+
+[[package]]
+name = "smallvec"
+version = "1.16.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "syn"

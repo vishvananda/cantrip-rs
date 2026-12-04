@@ -321,7 +321,7 @@ impl Compiler {
                     self.pump_amount(toughness, i16_of(self, toughness)?)
                 ),
             ),
-            Change::SetBasePowerToughness { power, toughness } => LayerChange::of(
+            Change::SetBasePowerToughness { power: Some(power), toughness: Some(toughness) } => LayerChange::of(
                 "PtSet",
                 format!(
                     "let (p, t) = ({}, {}); chars.power = Some(p); chars.toughness = Some(t);",
@@ -329,11 +329,11 @@ impl Compiler {
                     i16_of(self, toughness)?
                 ),
             ),
-            Change::SetPower(n) => LayerChange::of(
+            Change::SetBasePowerToughness { power: Some(n), toughness: None } => LayerChange::of(
                 "PtSet",
                 format!("chars.power = Some({});", i16_of(self, n)?),
             ),
-            Change::SetToughness(n) => LayerChange::of(
+            Change::SetBasePowerToughness { power: None, toughness: Some(n) } => LayerChange::of(
                 "PtSet",
                 format!("chars.toughness = Some({});", i16_of(self, n)?),
             ),
@@ -431,32 +431,29 @@ impl Compiler {
                 "Type",
                 format!("chars.supertypes.{} = false;", supertype_field(t)?),
             ),
-            Change::AddLandType(t) => {
-                let word = name(t);
-                LayerChange::of(
-                    "Type",
-                    format!("chars.subtypes = chars.subtypes.with(q.words(asker.source).subtype(Subtype::{word}));"),
-                )
+            Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Artifact(types))) => {
+                let words = types.iter().map(|t| format!("Subtype::{}", name(t))).collect::<Vec<_>>().join(", ");
+                LayerChange::of("Type", format!(
+                    "chars.subtypes = chars.subtypes.iter().filter(|s| !s.card_types().has(CardType::Artifact)).fold(SubtypeSet::of(&[{words}]), SubtypeSet::with);"
+                ))
             }
-            Change::AddArtifactType(t) => {
-                let word = name(t);
-                LayerChange::of(
-                    "Type",
-                    format!("chars.subtypes = chars.subtypes.with(Subtype::{word});"),
-                )
-            }
-            Change::SetArtifactType(t) => {
-                let word = name(t);
-                LayerChange::of(
-                    "Type",
-                    format!("chars.subtypes = chars.subtypes.iter().filter(|s| !s.card_types().has(CardType::Artifact)).fold(SubtypeSet::NONE, SubtypeSet::with).with(Subtype::{word});"),
-                )
-            }
-            Change::SetEnchantmentTypes(types) => {
+            Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Enchantment(types))) => {
                 let subtypes = enchantment_subtypes(types)?.join(", ");
                 LayerChange::of("Type", format!(
                     "chars.subtypes = chars.subtypes.iter().filter(|s| !s.card_types().has(CardType::Enchantment)).fold(SubtypeSet::of(&[{subtypes}]), SubtypeSet::with);"
                 ))
+            }
+            Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Land(types))) => {
+                let set = types.iter().fold("SubtypeSet::NONE".to_owned(), |set, ty| {
+                    format!("{set}.with(q.words(asker.source).subtype(Subtype::{}))", name(ty))
+                });
+                LayerChange {
+                    layer: "Type",
+                    body: format!("chars.set_land_subtypes({set});"),
+                    whole: None,
+                    each: false,
+                    land: true,
+                }
             }
             Change::SetLandType(land) => {
                 let words = match &**land {
@@ -503,10 +500,7 @@ impl Compiler {
                 ),
                 Err(failed) => return self.lost_layer(lost, failed),
             },
-            Change::CreatureTypes {
-                mode: ChangeMode::Add,
-                types: CreatureTypeSet::Listed(types),
-            } => {
+            Change::Subtypes(SubtypeEdit::Add(types)) => {
                 let mut body = String::new();
                 for t in types {
                     let word = name(t);
@@ -522,17 +516,14 @@ impl Compiler {
                 LayerChange::of("Type", body)
             }
             // Only a creature or a Kindred has creature types (205.3d).
-            Change::CreatureTypes {
-                mode: ChangeMode::Set,
-                types: CreatureTypeSet::All,
-            } => LayerChange::of(
+            Change::Subtypes(SubtypeEdit::Clear(crate::mtg_types::SubtypeDomain::Creature)) => {
+                LayerChange::of("Type", "chars.subtypes = chars.subtypes.minus(SubtypeSet::CREATURE_TYPES);".into())
+            }
+            Change::AllCreatureTypes => LayerChange::of(
                 "Type",
                 format!("if {HAS_CREATURE_TYPES} {{ chars.subtypes = chars.subtypes.union(SubtypeSet::CREATURE_TYPES); }}"),
             ),
-            Change::CreatureTypes {
-                mode: ChangeMode::Set,
-                types: CreatureTypeSet::Listed(types),
-            } => {
+            Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Creature(types))) => {
                 let mut body = String::new();
                 for t in types {
                     let word = name(t);
@@ -796,7 +787,7 @@ impl Compiler {
         // layer read the same subjects anyway.
         // A creature type is set on what the same effect has made a creature (205.3d).
         layered.sort_by_key(|(_, change, part)| {
-            (layer_rank(part.layer), matches!(change, Change::CreatureTypes { .. }))
+            (layer_rank(part.layer), creature_type_change(change))
         });
         // One effect in one layer is one application: its reach is judged once (613.6, 613.8).
         let mut parts_of_effect: Vec<(usize, &Change, LayerChange)> = Vec::new();
@@ -953,5 +944,17 @@ impl Compiler {
             format!("GrantedWay {{ text: {}, cost: {function}, from: ZoneKind::Hand, kind: WayKind::{kind}, ..GrantedWay::CAST }}", quoted(text)),
         );
         Ok(true)
+    }
+}
+
+pub(super) fn creature_type_change(change: &Change) -> bool {
+    match change {
+        Change::AllCreatureTypes
+        | Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Creature(_)))
+        | Change::Subtypes(SubtypeEdit::Clear(crate::mtg_types::SubtypeDomain::Creature)) => true,
+        Change::Subtypes(SubtypeEdit::Add(types)) => types.iter().any(|ty| {
+            oracle_ir_contract::value::to_value(ty).is_ok_and(|value| crate::subtype::creature_subtype(&value))
+        }),
+        _ => false,
     }
 }

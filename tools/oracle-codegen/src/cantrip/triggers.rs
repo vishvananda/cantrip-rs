@@ -403,7 +403,7 @@ impl Compiler {
             ),
             ObjectEvent::BecomesTapped => (
                 "TAPPED",
-                "Event::Tapped { permanent }",
+                "Event::Tapped { permanent, .. }",
                 "*permanent",
                 "u32::MAX",
                 plain,
@@ -448,7 +448,7 @@ impl Compiler {
             ),
             ObjectEvent::BecomesUntapped => (
                 "UNTAPPED",
-                "Event::Untapped { permanent }",
+                "Event::Untapped { permanent, .. }",
                 "*permanent",
                 "u32::MAX",
                 plain,
@@ -1522,8 +1522,15 @@ impl Compiler {
             ObjectKind::Card => "!q.state().obj(source).token".to_string(),
             other => return Err(gap(format!("damage source kind {}", form(other)))),
         });
+        // "Enchanted creatures" names permanents. The canonical filter may
+        // encode that as an enchanted Creature without repeating Permanent.
+        let uses_battlefield_enchantment = matches!(source_kind, ObjectKind::Permanent)
+            || (matches!(source_kind, ObjectKind::Any)
+                && matches!(sources, ObjectFilter::AllOf(filters) if
+                    filters.iter().any(|filter| matches!(filter, ObjectFilter::State(ObjectState::Enchanted)))
+                    && filters.iter().any(|filter| matches!(filter, ObjectFilter::CardType(crate::mtg_types::CardType::Creature)))));
         tests.push(self.matching(frame, |c| c.filter(sources, &Candidate {
-            damage_source: Some(matches!(source_kind, ObjectKind::Permanent)),
+            damage_source: Some(uses_battlefield_enchantment),
             ..Candidate::of("source")
         }))?);
         tests.push(self.matching(frame, |c| match recipients {
@@ -1747,7 +1754,9 @@ impl Compiler {
                 let (frame, locals, referenced) = match players {
                     PlayerSet::One(PlayerRef::ControllerOf(object)) => {
                         let object_read = self.object(object)?;
-                        let attached = matches!(&**object, ObjectRef::AttachedTo(host) if matches!(**host, ObjectRef::Source));
+                        let attached = matches!(&**object,
+                            ObjectRef::AttachedTo(host) | ObjectRef::AttachedToCurrentOrLastKnown(host)
+                                if matches!(**host, ObjectRef::Source));
                         (Frame {
                             object: Some(Carried::Subject),
                             player: Some(Carried::Data(0)),
@@ -2310,7 +2319,9 @@ impl Compiler {
                     }
                     Err(gap) if gap.feature.contains("event") => {
                         extra.push(self.matching(matched.frame, |c| c.condition(intervening))?);
-                        if !lane_k::cast_history_is_fixed(intervening) {
+                        let fixed_sacrifice = matches!(intervening, Condition::EventWasSacrifice)
+                            || matches!(intervening, Condition::Not(test) if matches!(test.as_ref(), Condition::EventWasSacrifice));
+                        if !fixed_sacrifice && !lane_k::cast_history_is_fixed(intervening) {
                             guard = Some(intervening);
                         }
                     }

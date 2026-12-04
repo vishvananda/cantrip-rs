@@ -41,6 +41,30 @@ fn cli_rejects_versions_and_trailing_or_missing_records() {
 }
 
 #[test]
+fn an_unknown_layout_is_a_lane_gap_without_stopping_the_next_card() {
+    use cantrip_oracle_codegen::ir::Layout;
+
+    let files = Files::new();
+    let input = files.path("input.jsonl");
+    let oracle = files.path("oracle.json");
+    let output = files.path("rows.jsonl");
+    let cards = corpus::read_cards(&fixture()).unwrap();
+    let ordinary = cards.iter().find(|r| r.identity.names == ["Lightning Bolt"]).unwrap();
+    let mut extension = ordinary.clone();
+    extension.card.layout = Layout::Extension { namespace: "test.layout".into(), name: "Example".into() };
+    std::fs::write(&input, format!("{}\n{}\n", serde_json::to_string(&extension).unwrap(), serde_json::to_string(ordinary).unwrap())).unwrap();
+    std::fs::write(&oracle, r#"[{"cards":[{"name":"Lightning Bolt","text":"Lightning Bolt deals 3 damage to any target."}]}]"#).unwrap();
+    assert_eq!(cantrip::planned::lane_rows(&input, &oracle, &output, None).unwrap(), 2);
+
+    let lines = std::fs::read_to_string(output).unwrap();
+    let rows: Vec<serde_json::Value> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(rows[0]["rust"].is_null());
+    assert_eq!(rows[0]["gap"], "unsupported layout extension test.layout:Example");
+    assert!(rows[1]["rust"].is_string());
+    assert!(rows[1]["gap"].is_null());
+}
+
+#[test]
 fn printed_basic_land_mana_does_not_add_a_second_intrinsic_activation() {
     use cantrip_oracle_codegen::{ir::*, mtg_types::{CardType, SubType}};
     let mut face=corpus::read_cards(&fixture()).unwrap().remove(0).card.faces.remove(0);
@@ -232,7 +256,7 @@ fn portions_do_not_imply_optional_prevention_or_a_fixed_event_allowance() {
     let mut face=native_face("Dark Sphere");
     let body=prevention_body(&mut face);
     let Instruction::Effect{operation:Operation::ModifyEvent{change},..}=&mut body.instructions[0] else {panic!()};
-    *change=EventChange::PreventSomeDamage(Expr::Constant(2));
+    *change=EventChange::PreventDamage(DamagePrevention::UpTo(Expr::Constant(2)));
     assert!(cantrip::gaps(&face).iter().any(|gap|gap.feature=="a fixed per-event allowance on a granted prevention"));
 }
 
@@ -372,7 +396,9 @@ fn x_payment_reads_only_the_actual_mana_spent_on_this_spell_s_x() {
     use cantrip_oracle_codegen::ir::*;
     let mut face = native_face("Soul Burn");
     let generated = cantrip::module(&face).unwrap();
-    assert!(generated.contains("x_mana: XMana { types: 12, one_each: false }"));
+    assert!(generated.contains("x_mana: XMana { types: 12, one_each: false"));
+    let with_color_words = cantrip::planned::with_additional_features(&["x-mana-color-words"], || cantrip::module(&face)).unwrap();
+    assert!(with_color_words.contains("x_mana: XMana { types: 12, one_each: false, color_words: true }"));
     assert!(generated.contains("Event::SpentOnX { on, cast: true, mana, n, .. }"));
     assert!(generated.contains("on == item.object"));
     assert!(generated.contains("4u8 & (1u8 << mana as u8)"));
@@ -453,7 +479,7 @@ fn paid_damage_prevention_is_a_native_shield_and_keeps_the_original_damage_amoun
     }
     let mut face = native_face("Errant Minion");
     let Ability::Triggered { body, .. } = &mut face.abilities[1] else { panic!() };
-    let Instruction::Effect { operation: Operation::DealDamageWith { recipients, .. }, .. } = &mut body.instructions[1] else { panic!() };
+    let Instruction::Effect { operation: Operation::DealDamage { recipients, rider: Some(_), .. }, .. } = &mut body.instructions[1] else { panic!() };
     *recipients = Recipients::Players(PlayerSet::All);
     assert!(cantrip::gaps(&face).iter().any(|gap|gap.feature=="partly prevented damage to multiple recipients"));
 }
@@ -552,7 +578,8 @@ fn battlefield_put_replacements_keep_the_actor_and_wait_until_after_the_arrival(
 fn object_specific_entry_replacements_end_with_their_object_instead_of_becoming_global_rules() {
     let face = native_face("Semester's End");
     let generated = cantrip::module(&face).unwrap();
-    assert!(generated.contains("EffectKind::Replacement { card: item.ability.card, index: 1, to: Target::None, into: Target::None }"));
+    assert!(generated.contains("EffectKind::Replacement { card: item.ability.card, index: 1, to: Target::None, into: Target::None"));
+    assert!(!generated.contains("EffectKind::ReplacementRule"));
 }
 
 #[test]

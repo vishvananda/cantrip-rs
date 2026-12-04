@@ -1381,6 +1381,7 @@ impl Compiler {
                 let players_as = |code: String| format!("({code}).into_iter().map(Target::Player).collect::<Vec<Target>>()");
                 let objects_as = |code: String| format!("({code}).into_iter().map(Target::Object).collect::<Vec<Target>>()");
                 let (ballot, candidates) = match ballot {
+                    Ballot::Colors(_) => return Err(gap("voting for colors")),
                     Ballot::Words(words) => {
                         let words: Vec<String> = words.iter().map(|w| format!("{w:?}")).collect();
                         (format!("{M}::vote::Ballot::Words(&[{}])", words.join(", ")), none)
@@ -1609,6 +1610,7 @@ impl Compiler {
             }
             Operation::Retarget {
                 actor, object, targets: NewTargets::ToPlayers(PlayerSet::All),
+                suppress_triggers: None,
             } if planned::switched_on("restricted-retargeting") => {
                 let player = self.one_actor(actor, &feature)?;
                 let object = self.fetch(self.object(object)?);
@@ -1620,6 +1622,7 @@ impl Compiler {
                 actor,
                 object,
                 targets,
+                suppress_triggers: None,
             } => {
                 let feature = match targets {
                     NewTargets::ToPlayers(_) => "a spell's target changed to a player".to_string(),
@@ -1765,19 +1768,23 @@ impl Compiler {
                 source,
                 recipients,
                 amount,
+                rider: None,
+                additional,
                 preventable: false,
-            } => {
+            } if additional.is_empty() => {
                 let source = self.fetch(self.object(source)?);
                 let targets = self.fetch(self.recipients(recipients)?);
                 let amount = self.fetch(self.number(amount)?.quantity(Quantity::Damage)?);
                 self.plan_code(&feature, &format!("if let Some(source) = {source} {{ {M}::damage::unpreventable(g, source, &{targets}, {amount}); }}"), out);
             }
-            Operation::DealDamageWith {
+            Operation::DealDamage {
                 source,
                 recipients,
                 amount,
-                rider,
-            } => {
+                rider: Some(rider),
+                additional,
+                preventable: true,
+            } if additional.is_empty() => {
                 let source = self.fetch(self.object(source)?);
                 let targets = self.fetch(self.recipients(recipients)?);
                 let amount = self.fetch(self.number(amount)?.quantity(Quantity::Damage)?);
@@ -2132,9 +2139,9 @@ impl Compiler {
                 let event = ReplacementEvent::ProduceMana { sources: filter.clone(), by: None };
                 let body = Program { instructions: vec![Instruction::Effect {
                     result: ResultId(0),
-                    operation: Operation::ModifyEvent { change: EventChange::ReplaceMana(ManaProduction::Amount {
+                    operation: Operation::ModifyEvent { change: EventChange::ReplaceMana { units: ManaUnitFilter::All, replacement: ManaUnitReplacement::Production(ManaProduction::Amount {
                         color: ManaColor::Colorless, amount: Expr::Constant(1),
-                    }) },
+                    }) } },
                 }] };
                 self.create_replacement(&event, &ReplacementLimit::UntilExpired, until, &body, out)?;
             }
@@ -2373,7 +2380,7 @@ impl Compiler {
                     otherwise.iter().map(|o| self.operand_code(o)).collect();
                 self.plan_code(&feature, &format!("{M}::players::do_this(g, asker, {players}, PlayersDo {{ any_one: {any_one}, optional: {optional}, once_each_turn: {once_each_turn} }}, &[{}], &[{}])?", body.join(", "), otherwise.join(", ")), out);
             }
-            Operation::PlayWith {
+            Operation::PlayCards {
                 actor,
                 action,
                 cards,
@@ -4038,6 +4045,13 @@ impl Compiler {
                 return Ok(());
             }
         }
+        if kind == ValueKind::Color
+            && matches!(terms.count, ChoiceCount::AtLeast(Expr::Constant(1)))
+            && terms.options.is_empty() && terms.except.is_empty()
+            && !terms.secret && !terms.unchosen && !terms.random && !terms.ordered
+        {
+            return self.choose_color_set(id, actor, out);
+        }
         if let Some(count) = terms.ordinary_count().or_else(|| chosen::ordered_word_pair(kind, terms).then_some(2)) {
             if count == 1 {
                 // Restricted card types are not the unrestricted card-type menu.
@@ -4111,6 +4125,7 @@ impl Compiler {
         let count = match &terms.count {
             // The planned helper uses None only for unbounded cardinality.
             // A source default of one is already Exactly(1) in the IR.
+            ChoiceCount::AtLeast(_) => return Err(gap("choosing at least a stated number of values")),
             ChoiceCount::AnyNumber => "None".to_string(),
             ChoiceCount::Exactly(count) | ChoiceCount::UpTo(count) => format!(
                 "Some({})",

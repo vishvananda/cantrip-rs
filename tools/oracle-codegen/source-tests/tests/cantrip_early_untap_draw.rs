@@ -25,5 +25,6 @@ fn untap_deadlines_and_current_drawn_objects() {
     assert!(row["faces"][0]["gaps"].as_array().unwrap().is_empty(),"{row}");
     let rust=row["faces"][0]["rust"].as_str().unwrap();
     assert!(rust.contains("Duration::UntilNextStepOf { step: Step::Untap"),"{rust}");
-    let sorcerer=rows["Krovikan Sorcerer"]["faces"][0]["rust"].as_str().unwrap();assert!(sorcerer.contains("zone(Zone::hand(player)).contains(&card)"),"{sorcerer}");
+    let sorcerer=rows["Krovikan Sorcerer"]["faces"][0]["rust"].as_str().unwrap();
+    assert!(sorcerer.contains("draw_with_receipt(") && sorcerer.contains(".zone.kind() == ZoneKind::Hand"),"{sorcerer}");
 }

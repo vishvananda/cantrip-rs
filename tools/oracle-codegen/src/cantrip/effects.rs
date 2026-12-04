@@ -1210,17 +1210,18 @@ impl Compiler {
             Instruction::Effect {
                 operation: operation @ Operation::PlayCards { .. },
                 result,
-            } => {
+            } if lane_i::plain_play(operation).is_some() => {
                 if let Operation::PlayCards {
                     actor: PlayerSet::One(player),
                     action: CardPlayAction::CastSpell,
                     cards,
                     count: Count::AnyNumber,
-                    cost: PlayCost::Free,
-                    into_exile: false,
+                    terms,
+                    ..
                 } = operation
                 {
-                    if !self.read_later(result) && !referred_to(result, &body.instructions[i + 1..])
+                    if matches!(terms.cost, PlayCost::Free) && !terms.into_exile
+                        && !self.read_later(result) && !referred_to(result, &body.instructions[i + 1..])
                     {
                         let player = self.fetch(self.certain_player(player)?);
                         let cards = self.fetch(self.objects(cards)?);
@@ -1228,13 +1229,6 @@ impl Compiler {
                         return Ok(());
                     }
                 }
-                self.play_cards(operation, false, out)?;
-                self.report_played(result);
-                Ok(())
-            }
-            Instruction::Effect { operation, result }
-                if lane_i::plain_play(operation).is_some() =>
-            {
                 self.play_cards(operation, false, out)?;
                 self.report_played(result);
                 Ok(())
@@ -2488,12 +2482,12 @@ impl Compiler {
                     // what actually tapped only when a later instruction uses
                     // the result; PR form removes unused history reads.
                     writeln!(out,
-                        "let objects_{id} = {}; let before_{id} = g.history().head() as usize; g.tap_together(&objects_{id}); let turned_{id}: Vec<ObjectId> = g.history().all()[before_{id}..].iter().filter_map(|r| match r.event {{ Event::Tapped {{ permanent }} if objects_{id}.contains(&permanent) => Some(permanent), _ => None }}).collect();",
+                        "let objects_{id} = {}; let before_{id} = g.history().head() as usize; g.tap_together(&objects_{id}); let turned_{id}: Vec<ObjectId> = g.history().all()[before_{id}..].iter().filter_map(|r| match r.event {{ Event::Tapped {{ permanent, .. }} if objects_{id}.contains(&permanent) => Some(permanent), _ => None }}).collect();",
                         self.fetch(self.objects(objects)?),
                     ).unwrap();
                 } else {
                     writeln!(out,
-                        "let objects_{id} = {}; let before_{id} = g.history().head() as usize; g.untap_together(&objects_{id}); let turned_{id}: Vec<ObjectId> = g.history().all()[before_{id}..].iter().filter_map(|r| match r.event {{ Event::Untapped {{ permanent }} if objects_{id}.contains(&permanent) => Some(permanent), _ => None }}).collect();",
+                        "let objects_{id} = {}; let before_{id} = g.history().head() as usize; g.untap_together(&objects_{id}); let turned_{id}: Vec<ObjectId> = g.history().all()[before_{id}..].iter().filter_map(|r| match r.event {{ Event::Untapped {{ permanent, .. }} if objects_{id}.contains(&permanent) => Some(permanent), _ => None }}).collect();",
                         self.acted_on(objects)?,
                     ).unwrap();
                 }
@@ -2514,16 +2508,20 @@ impl Compiler {
                 recipients:
                     Recipients::Objects(ObjectSet::Targets(slot)) | Recipients::Targets(slot),
                 amount: Expr::DistributedShare(share),
+                rider: None,
+                additional,
                 preventable: true,
-            } if slot.0 == share.0 && self.stack_item => {
+            } if additional.is_empty() && slot.0 == share.0 && self.stack_item => {
                 writeln!(out, "cantrip_mechanics::damage_divided(g, item);").unwrap();
             }
             Operation::DealDamage {
                 source,
                 recipients,
                 amount,
+                rider: None,
+                additional,
                 preventable: true,
-            } => {
+            } if additional.is_empty() => {
                 let amount = self.number(amount)?.quantity(Quantity::Damage)?;
                 let (declare, deal) = if lane_n::read_as_damaged(&self.after, result) {
                     self.report_quantity(result.0, format!("done_{id}"), Quantity::Damage);
@@ -2584,15 +2582,20 @@ impl Compiler {
                 };
                 writeln!(out, "{declare}let source_{id} = {}; let amount_{id} = {}; let recipients_{id} = {}; if let Some(source) = source_{id} {{ let batch: Vec<(ObjectId, Target, {damage_ty})> = recipients_{id}.iter().map(|t| (source, *t, amount_{id})).collect(); {deal} }}", self.fetch(self.damage_source(source)?), self.fetch(amount), self.fetch(self.recipients(recipients)?), damage_ty = Quantity::Damage.kind()).unwrap();
             }
-            Operation::DealDamageParts {
+            Operation::DealDamage {
                 source,
-                parts,
+                recipients,
+                amount,
+                rider: None,
+                additional,
                 preventable: true,
-            } => {
+            } if additional.iter().all(|part| part.rider.is_none()) => {
                 writeln!(out, "let source_{id} = {}; let mut batch_{id}: Vec<(ObjectId, Target, {damage_ty})> = Vec::new();", self.fetch(self.object(source)?), damage_ty = Quantity::Damage.kind()).unwrap();
-                for (i, part) in parts.iter().enumerate() {
-                    let amount = self.number(&part.amount)?.quantity(Quantity::Damage)?;
-                    writeln!(out, "let amount_{id}_{i} = {}; if let Some(source) = source_{id} {{ for t in {} {{ batch_{id}.push((source, t, amount_{id}_{i})); }} }}", self.fetch(amount), self.fetch(self.recipients(&part.recipients)?)).unwrap();
+                let parts = std::iter::once((recipients, amount))
+                    .chain(additional.iter().map(|part| (&part.recipients, &part.amount)));
+                for (i, (recipients, amount)) in parts.enumerate() {
+                    let amount = self.number(amount)?.quantity(Quantity::Damage)?;
+                    writeln!(out, "let amount_{id}_{i} = {}; if let Some(source) = source_{id} {{ for t in {} {{ batch_{id}.push((source, t, amount_{id}_{i})); }} }}", self.fetch(amount), self.fetch(self.recipients(recipients)?)).unwrap();
                 }
                 if lane_n::read_as_damaged(&self.after, result) {
                     self.moved.insert(result.0, format!("dealt_{id}"));
@@ -4407,7 +4410,8 @@ impl Compiler {
                     && !self.granting =>
             {
                 let index = self.arrival_counters(filter, &then.counters)?;
-                format!("g.add_effect(item.object, o, EffectKind::Replacement {{ card: item.ability.card, index: {index} }}, Duration::EndOfTurn); moved.extend(g.put_all_onto_battlefield_as(&[(o, controller, false)])?.into_iter().filter(|&o| g.state().obj(o).zone.is(ZoneKind::Battlefield)));")
+                let kind = lane_n::object_replacement(index);
+                format!("g.add_effect(item.object, o, {kind}, Duration::EndOfTurn); moved.extend(g.put_all_onto_battlefield_as(&[(o, controller, false)])?.into_iter().filter(|&o| g.state().obj(o).zone.is(ZoneKind::Battlefield)));")
             }
             // "If that card is an enchantment card, it enters tapped and attacking."
             [EntryState::When { filter, entry: then }]
@@ -4657,75 +4661,6 @@ impl Compiler {
         };
         self.open_rule_stated(source, affected, changes, duration, out)
     }
-    /// "Becomes a Kithkin Scout" replaces its creature types (205.1a), whatever
-    /// the source says, unless the card says it keeps them: the types added, as
-    /// one set of them where the first was.
-    fn becoming_replaces(&self, changes: &[Change]) -> Option<Vec<Change>> {
-        if self.line_text().is_some_and(|line| line.contains("still"))
-            && changes
-                .iter()
-                .any(|c| matches!(c, Change::AddCardType(_) | Change::SetCardTypes(_)))
-            && changes.iter().any(|c| {
-                matches!(
-                    c,
-                    Change::CreatureTypes {
-                        mode: ChangeMode::Set,
-                        ..
-                    }
-                )
-            })
-        {
-            return Some(
-                changes
-                    .iter()
-                    .map(|change| match change {
-                        Change::CreatureTypes {
-                            mode: ChangeMode::Set,
-                            types,
-                        } => Change::CreatureTypes {
-                            mode: ChangeMode::Add,
-                            types: types.clone(),
-                        },
-                        other => other.clone(),
-                    })
-                    .collect(),
-            );
-        }
-        let says = |line: &String| {
-            line.contains(" becomes a")
-                && !line.contains("in addition to")
-                && !line.contains("still")
-        };
-        if !self.lines_said().iter().any(says) {
-            return None;
-        }
-        let mut merged: Vec<Change> = Vec::new();
-        let mut at = None;
-        for change in changes {
-            let Change::CreatureTypes {
-                mode: ChangeMode::Add,
-                types: CreatureTypeSet::Listed(types),
-            } = change
-            else {
-                merged.push(change.clone());
-                continue;
-            };
-            let first = *at.get_or_insert(merged.len());
-            if first == merged.len() {
-                merged.push(Change::CreatureTypes {
-                    mode: ChangeMode::Set,
-                    types: CreatureTypeSet::Listed(types.clone()),
-                });
-            } else if let Change::CreatureTypes {
-                types: CreatureTypeSet::Listed(all),
-                ..
-            } = &mut merged[first]
-            {
-                all.extend(types.iter().cloned());
-            }
-        }
-        at.map(|_| merged)
-    }
     fn continuous(
         &mut self,
         id: usize,
@@ -4760,15 +4695,13 @@ impl Compiler {
         {
             return Ok(());
         }
-        let becoming = self.becoming_replaces(changes);
-        let changes = becoming.as_deref().unwrap_or(changes);
         // Establish the creature card type before setting its creature types.
         // The latter depends on the former in layer 4 (CR 613.8); adding the
         // remaining subtypes first would let SetCreatureType erase them.
         let mut ordered = changes.to_vec();
         if changes
             .iter()
-            .any(|c| matches!(c, Change::CreatureTypes { .. }))
+            .any(statics::creature_type_change)
         {
             ordered.sort_by_key(|c| !matches!(c, Change::AddCardType(_) | Change::SetCardTypes(_)));
         }
@@ -4907,7 +4840,7 @@ impl Compiler {
                 self.pump_amount(power, i16_of(power)?),
                 self.pump_amount(toughness, i16_of(toughness)?)
             )],
-            Change::SetBasePowerToughness { power, toughness } => vec![format!(
+            Change::SetBasePowerToughness { power: Some(power), toughness: Some(toughness) } => vec![format!(
                 "EffectKind::SetPt({}, {})",
                 i16_of(power)?,
                 i16_of(toughness)?
@@ -4986,12 +4919,18 @@ impl Compiler {
                 )],
                 Err(failed) => return self.lost_kinds(lost, failed),
             },
-            Change::AddLandType(t) => vec![format!(
-                "EffectKind::AddSubtype({})",
-                lane_k::word_subtype(&name(t))
-            )],
             // SetLandType, unlike AddSubtype, also applies CR 305.7 to the
             // land's printed abilities. Older native profiles keep the hole.
+            Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Land(types))) if types.len() == 1 => {
+                let word = name(&types[0]);
+                if !crate::cantrip_vocab::SUBTYPES.contains(&word.as_str()) {
+                    return Err(gap(format!("subtype {word}")));
+                }
+                vec![lane_g::planned_kind(
+                    "engine: no resolving effect sets land types",
+                    format!("EffectKind::SetLandType({})", lane_k::word_subtype(&word)),
+                )]
+            }
             Change::SetLandType(land) => {
                 let word = match &**land {
                     Operand::Vocabulary { form: word, .. } => format!("Subtype::{word}"),
@@ -5011,11 +4950,11 @@ impl Compiler {
                     format!("EffectKind::SetLandType({word})"),
                 )]
             }
-            Change::SetPower(n) => vec![lane_g::planned_kind(
+            Change::SetBasePowerToughness { power: Some(n), toughness: None } => vec![lane_g::planned_kind(
                 "engine: no effect sets power or toughness alone",
                 format!("EffectKind::SetPower({})", i16_of(n)?),
             )],
-            Change::SetToughness(n) => vec![lane_g::planned_kind(
+            Change::SetBasePowerToughness { power: None, toughness: Some(n) } => vec![lane_g::planned_kind(
                 "engine: no effect sets power or toughness alone",
                 format!("EffectKind::SetToughness({})", i16_of(n)?),
             )],
@@ -5077,36 +5016,22 @@ impl Compiler {
                 vec![format!("EffectKind::SetColors({set})")]
             }
             // Set to none: "loses all creature types".
-            Change::CreatureTypes {
-                mode: ChangeMode::Set,
-                types: CreatureTypeSet::Listed(types),
-            } if types.is_empty() => vec!["EffectKind::LoseAllCreatureTypes".into()],
-            Change::CreatureTypes {
-                mode,
-                types: CreatureTypeSet::Listed(types),
-            } => {
-                let mut kinds = Vec::new();
-                for (i, t) in types.iter().enumerate() {
-                    let word = name(t);
+            Change::Subtypes(SubtypeEdit::Clear(crate::mtg_types::SubtypeDomain::Creature)) => {
+                vec!["EffectKind::LoseAllCreatureTypes".into()]
+            }
+            Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Creature(types))) if types.is_empty() => vec!["EffectKind::LoseAllCreatureTypes".into()],
+            Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Creature(types))) => {
+                types.iter().enumerate().map(|(i, ty)| {
+                    let word = name(ty);
                     if !crate::cantrip_vocab::SUBTYPES.contains(&word.as_str()) {
                         return Err(gap(format!("subtype {word}")));
                     }
-                    kinds.push(if i == 0 && matches!(mode, ChangeMode::Set) {
-                        format!(
-                            "EffectKind::SetCreatureType({})",
-                            lane_k::word_subtype(&word)
-                        )
-                    } else {
-                        format!("EffectKind::AddSubtype({})", lane_k::word_subtype(&word))
-                    });
-                }
-                kinds
+                    let action = if i == 0 { "SetCreatureType" } else { "AddSubtype" };
+                    Ok(format!("EffectKind::{action}({})", lane_k::word_subtype(&word)))
+                }).collect::<Result<Vec<_>>>()?
             }
             // Being all of them leaves nothing for "set" to take away.
-            Change::CreatureTypes {
-                types: CreatureTypeSet::All,
-                ..
-            } => vec!["EffectKind::AddAllCreatureTypes".into()],
+            Change::AllCreatureTypes => vec!["EffectKind::AddAllCreatureTypes".into()],
             Change::Rule(RuleChange::Prohibit(ObjectAction::Attack(AttackDefenders::Any))) => {
                 vec!["EffectKind::CantAttack".into()]
             }

@@ -1,6 +1,6 @@
 // Cantrip vocabulary snapshot; regenerate with tools/update_cantrip_vocabulary.py.
 // These names are inert metadata, never behavior.
-pub const API_FINGERPRINT: &str = "235fbb1780747dbaa038447d8463320b09a1ba299857305ab5d5ca9e03af3952";
+pub const API_FINGERPRINT: &str = "051138484bf15d31c5efd71c93a4d123541482a92d97a42aed0c38bb4b6d8265";
 pub const SUBTYPES: &[&str] = &[
     "Adventure",
     "Advisor",
@@ -601,6 +601,7 @@ pub const KEYWORDS: &[&str] = &[
     "Townwalk",
     "Urzaswalk",
     "CantAttack",
+    "Rebound",
 ];
 pub const COUNTERS: &[&str] = &[
     "PlusOne",
@@ -707,6 +708,19 @@ pub const COUNTERS: &[&str] = &[
     "Possession",
     "Pin",
     "Nest",
+    "Bloodstain",
+    "Bore",
+    "Coin",
+    "Dread",
+    "Impostor",
+    "Landmark",
+    "Loot",
+    "Point",
+    "Skewer",
+    "Supply",
+    "Unlock",
+    "Bait",
+    "Gold",
 ];
 pub const LASTING_RULE_KINDS: &[&str] = &[
     "CantAttack",
@@ -716,6 +730,7 @@ pub const LASTING_RULE_KINDS: &[&str] = &[
     "MustBeBlocked",
     "DoesntUntap",
     "CantAttackYou",
+    "CantAttackYouOrPlaneswalkers",
     "CantBePlayed",
     "RevealedInHand",
     "AttackingDoesntCauseTap",
@@ -723,4 +738,4 @@ pub const LASTING_RULE_KINDS: &[&str] = &[
     "DamageCantBePrevented",
     "DamageCantBeRedirected",
 ];
-pub const FEATURES: &[&str] = &["returned-hand-rules", "symbol-sized-cost-additions", "state-trigger-object-groups", "lasting-attack-no-tap", "combat-block-chooser", "copied-mana-activation-costs", "last-block-controller", "targeted-player-special-actions", "opponent-target-choices", "static-prevention-side-effects", "instructing-damage-context", "spell-damage-recipient-rules", "post-move-replacements", "putting-player-replacements", "draw-step-begin-replacements", "cancelable-delayed-triggers", "repeated-mana-payments", "explicit-redirection-destinations", "damage-with-prevention", "untap-replacement-proposals", "mana-block-costs", "restricted-retargeting", "x-mana-types", "spent-on-x-events", "single-graveyard-exile-costs", "replacement-block-declarations", "counter-ceilings", "colored-spell-cost-increases", "prevention-life-results", "granted-prevention-portions", "supertype-changes", "landwalk-all-types", "snow-landwalk-all-types", "damage-life-results-floor", "entry-sacrifice-history", "game-draw-effect", "linked-token-creations", "history-destination-objects", "battlefield-source-enchantment", "optional-lasting-replacements", "source-control-intervals", "producible-mana-types", "opponents-land-colors", "variable-sacrifice-activations", "lasting-rules", "rampage", "combat-removal", "blocked-status", "pt-counters", "regeneration-bans", "mana-counter-costs", "next-turn-delayed", "blocking-status", "damage-poison", "combat-lki", "entry-actor", "resolving-counter-costs", "aura-graveyard-identity", "delayed-subject-members", "group-departure-delays", "counter-placement-ceiling", "divide-reads-context", "typed-prevention-amount", "32-bit-effect-quantities", "snow-mana", "non-target-attachment-hosts", "simultaneous-replacement-damage", "target-original-context", "delayed-watched-source", "multiple-blocks", "cost-object-receipts", "game-draw-legality", "draw-result-receipts", "left-battlefield-receipts", "delayed-watched-subject", "core-riot", "exile-cast-fields", "permanent-cost-exclusions", "spell-alternative-kinds", "multi-zone-search", "job-select-token", "resolved-land-types", "untap-events", "counter-removal-events", "control-change-events", "event-delayed-object-lists", "exile-on-leave", "life-exchange", "compound-cumulative-upkeep", "cumulative-upkeep-mana", "mana-bundle-choices", "effect-cause-controller", "no-other-auras", "resolution-x-payment", "landwalk-blocking-exceptions", "independent-pt-settings", "no-combat-damage-assignment", "world-rule", "other-activators", "step-deadlines", "counted-untap-steps", "explicit-mana-loss", "random-discard-costs", "attack-as-though-haste", "nonmana-mana-tap-triggers", "keyword-family-metadata", "combat-event-delays", "blocking-reassignment", "nonmana-combat-costs", "combat-group-constraints", "revealed-hands", "computed-x", "bands-with-other", "rechosen-values", "skip-steps", "untap-limits"];
+pub const FEATURES: &[&str] = &["returned-hand-rules", "symbol-sized-cost-additions", "state-trigger-object-groups", "lasting-attack-no-tap", "combat-block-chooser", "copied-mana-activation-costs", "last-block-controller", "targeted-player-special-actions", "opponent-target-choices", "static-prevention-side-effects", "instructing-damage-context", "spell-damage-recipient-rules", "post-move-replacements", "putting-player-replacements", "draw-step-begin-replacements", "cancelable-delayed-triggers", "repeated-mana-payments", "explicit-redirection-destinations", "replacement-rule-payload", "damage-with-prevention", "untap-replacement-proposals", "mana-block-costs", "restricted-retargeting", "x-mana-types", "spent-on-x-events", "single-graveyard-exile-costs", "replacement-block-declarations", "counter-ceilings", "colored-spell-cost-increases", "prevention-life-results", "granted-prevention-portions", "supertype-changes", "landwalk-all-types", "snow-landwalk-all-types", "damage-life-results-floor", "entry-sacrifice-history", "game-draw-effect", "linked-token-creations", "history-destination-objects", "battlefield-source-enchantment", "optional-lasting-replacements", "source-control-intervals", "producible-mana-types", "opponents-land-colors", "variable-sacrifice-activations", "lasting-rules", "rampage", "combat-removal", "blocked-status", "pt-counters", "regeneration-bans", "mana-counter-costs", "next-turn-delayed", "blocking-status", "damage-poison", "combat-lki", "entry-actor", "resolving-counter-costs", "aura-graveyard-identity", "delayed-subject-members", "group-departure-delays", "counter-placement-ceiling", "divide-reads-context", "typed-prevention-amount", "32-bit-effect-quantities", "32-bit-player-counters", "x-mana-color-words", "mode-request-pawprints", "snow-mana", "non-target-attachment-hosts", "simultaneous-replacement-damage", "target-original-context", "delayed-watched-source", "multiple-blocks", "cost-object-receipts", "game-draw-legality", "draw-result-receipts", "left-battlefield-receipts", "delayed-watched-subject", "core-riot", "exile-cast-fields", "permanent-cost-exclusions", "spell-alternative-kinds", "multi-zone-search", "job-select-token", "resolved-land-types", "untap-events", "counter-removal-events", "control-change-events", "event-delayed-object-lists", "exile-on-leave", "life-exchange", "compound-cumulative-upkeep", "cumulative-upkeep-mana", "mana-bundle-choices", "captured-replacement-values", "effect-cause-controller", "no-other-auras", "resolution-x-payment", "landwalk-blocking-exceptions", "independent-pt-settings", "no-combat-damage-assignment", "world-rule", "other-activators", "step-deadlines", "counted-untap-steps", "explicit-mana-loss", "random-discard-costs", "attack-as-though-haste", "nonmana-mana-tap-triggers", "keyword-family-metadata", "combat-event-delays", "blocking-reassignment", "nonmana-combat-costs", "combat-group-constraints", "revealed-hands", "computed-x", "bands-with-other", "rechosen-values", "skip-steps", "untap-limits"];

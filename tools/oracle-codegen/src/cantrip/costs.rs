@@ -63,6 +63,9 @@ fn land_until_cast<'a>(cost: &Cost, body: &'a Program) -> Option<&'a Ability> {
             origins,
             action: CardPlayAction::CastSpell,
             filter: ObjectFilter::Any,
+            terms: None,
+            cast_effects: None,
+            counter_payment: None,
         })],
     ) = (gains.as_slice(), permission.as_slice())
     else {
@@ -1216,8 +1219,8 @@ impl Compiler {
             }
             if let Some((power, toughness)) = stage.power_toughness {
                 changes.push(Change::SetBasePowerToughness {
-                    power: Expr::Constant(power.into()),
-                    toughness: Expr::Constant(toughness.into()),
+                    power: Some(Expr::Constant(power.into())),
+                    toughness: Some(Expr::Constant(toughness.into())),
                 });
             }
             let mut then: Vec<Ability> = (!changes.is_empty())

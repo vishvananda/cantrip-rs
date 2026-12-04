@@ -184,6 +184,45 @@ pub(super) fn enters_choosing(card: &Card) -> Vec<ValueKind> {
 }
 
 impl Compiler {
+    /// Ask for a nonempty subset of the five colors in one interaction.
+    pub(super) fn choose_color_set(
+        &mut self,
+        id: usize,
+        actor: &PlayerSet,
+        out: &mut String,
+    ) -> Result<()> {
+        let PlayerSet::One(player) = actor else {
+            return Err(gap("a choice of colors by several players"));
+        };
+        if self.chosen.iter().any(|(k, _)| *k == ValueKind::Color)
+            || (self.entering_labels.is_some() && self.choice_labels.is_empty())
+        {
+            return Err(gap("a color-set choice beside other color choices or labels"));
+        }
+        let player = self.fetch(self.certain_player(player)?);
+        let local = format!("colors_{id}");
+        let labels: Vec<String> = ["White", "Blue", "Black", "Red", "Green"]
+            .into_iter().map(str::to_string).collect();
+        let base = (0..=self.choice_labels.len().saturating_sub(labels.len()))
+            .find(|&at| self.choice_labels[at..].starts_with(&labels))
+            .unwrap_or_else(|| {
+                let at = self.choice_labels.len();
+                self.choice_labels.extend(labels);
+                at
+            });
+        if base + 5 > 256 {
+            return Err(gap("too many labels for a color-set choice"));
+        }
+        self.option_labels = true;
+        self.entering_labels = Some(format!("&[{}]", self.choice_labels.iter()
+            .map(|label| quoted(label)).collect::<Vec<_>>().join(", ")));
+        let card = if self.stack_item { "item.ability.card" } else { "g.card_id(&CARD)" };
+        let pawprints = if planned::switched_on("mode-request-pawprints") { ", pawprints: Vec::new()" } else { "" };
+        writeln!(out, "let player_{id} = {player}; let card_{id} = {card}; let Answer::Modes(picked_{id}) = g.ask(player_{id}, RequestKind::ChooseModes {{ source: asker.source, modes: (0..5u8).map(|n| Label::Card(card_{id}, n + {base})).collect(), eligible: (0..5u8).collect(), count: 1, at_most: 5, affordable: Vec::new(), additional_cost: false, repeat: false{pawprints} }})? else {{ return Ok(()) }}; let {local} = picked_{id}.into_iter().fold(ColorSet::NONE, |set, index| set.with(Color::ALL[usize::from(index)]));").unwrap();
+        self.chosen.push((ValueKind::Color, local));
+        Ok(())
+    }
+
     /// `Operation::ChooseValue`.
     pub(super) fn choose_value(
         &mut self,
@@ -204,22 +243,7 @@ impl Compiler {
                 if !self.line_text().is_some_and(|text| text.to_ascii_lowercase().contains("color or colors")) {
                     return Err(gap("choice of an unspecified number of colors"));
                 }
-                let player = self.fetch(self.certain_player(player)?);
-                let local = format!("colors_{id}");
-                if self.entering_labels.is_some() && self.choice_labels.is_empty() {
-                    return Err(gap("a color-set choice beside other labels"));
-                }
-                let labels: Vec<String> = ["White", "Blue", "Black", "Red", "Green"].into_iter().map(str::to_string).collect();
-                let base = (0..=self.choice_labels.len().saturating_sub(labels.len()))
-                    .find(|&at| self.choice_labels[at..].starts_with(&labels))
-                    .unwrap_or_else(|| { let at = self.choice_labels.len(); self.choice_labels.extend(labels); at });
-                if base + 5 > 256 { return Err(gap("too many labels for a color-set choice")); }
-                self.option_labels = true;
-                self.entering_labels = Some(format!("&[{}]", self.choice_labels.iter().map(|label| quoted(label)).collect::<Vec<_>>().join(", ")));
-                let card = if self.stack_item { "item.ability.card" } else { "g.card_id(&CARD)" };
-                writeln!(out, "let player_{id} = {player}; let card_{id} = {card}; let Answer::Modes(picked_{id}) = g.ask(player_{id}, RequestKind::ChooseModes {{ source: asker.source, modes: (0..5u8).map(|n| Label::Card(card_{id}, n + {base})).collect(), eligible: (0..5u8).collect(), count: 1, at_most: 5, affordable: Vec::new(), additional_cost: false, repeat: false }})? else {{ return Ok(()) }}; let {local} = picked_{id}.into_iter().fold(ColorSet::NONE, |set, index| set.with(Color::ALL[usize::from(index)]));").unwrap();
-                self.chosen.push((kind, local));
-                return Ok(());
+                return self.choose_color_set(id, actor, out);
             }
         }
         if count == 2 && self.pending == Pending::Entering && self.enters_two == Some(kind) {

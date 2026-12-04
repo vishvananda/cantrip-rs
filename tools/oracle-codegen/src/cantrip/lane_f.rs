@@ -469,7 +469,13 @@ pub fn whole_printed(
     oracle: Option<&BTreeMap<String, String>>,
 ) -> Result<Whole> {
     if let Layout::Extension { .. } = &card.layout {
-        return Err(gap(format!("unsupported layout extension {}", card.layout)));
+        let diagnostic = gap(format!("unsupported layout extension {}", card.layout)).at("layout");
+        let faces = card.faces.iter().map(|face| WholeFace {
+            name: face.name.clone(),
+            rust: String::new(),
+            gaps: vec![diagnostic.clone()],
+        }).collect();
+        return Ok(Whole { faces, rust: None });
     }
     if card.layout == Layout::StickerSheet {
         return Ok(sticker_sheet(card));

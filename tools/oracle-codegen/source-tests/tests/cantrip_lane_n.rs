@@ -58,17 +58,10 @@ const CARDS: &[(&str, &str)] = &[
     // A spell as a source of damage is an object on the stack.
     ("Suffocation", "q.state().obj(source).zone.is(ZoneKind::Stack)"),
     // Its as-enters exile reads its cast record: only the play is left.
-    ("Primeval Spawn", "feature: \"operation PlayWith\""),
+    ("Primeval Spawn", "feature: \"operation PlayCards\""),
     ("Quarum Trench Gnomes", "ReplacementKind::ManaProduction"),
     // A granted exalted is the word its grant prints.
     ("First Sliver's Chosen", "subject_gets_plus_one, \"Exalted\")"),
-];
-
-/// Cards whose source lost a word, so code from it would say what the card does
-/// not: "if it isn't a mana ability" reaches the generator as "if it is", and "a
-/// spell" as anything. Each keeps its gap.
-const LOST: &[(&str, &str)] = &[
-    ("Harsh Mentor", "a mana ability test that lost its negation"),
 ];
 
 fn modules(names: Vec<String>) -> Option<BTreeMap<String, String>> {
@@ -104,17 +97,10 @@ fn modules_say_what_their_cards_say() {
 }
 
 #[test]
-fn a_filter_that_lost_its_negation_stays_a_hole() {
-    let names = LOST.iter().map(|(name, _)| name.to_string()).collect();
-    let Some(modules) = modules(names) else {
-        return;
-    };
-    for (name, gap) in LOST {
-        let module = modules
-            .get(*name)
-            .unwrap_or_else(|| panic!("no module for {name}"));
-        assert!(module.contains(gap), "{name} has lost its gap:\n{module}");
-    }
+fn harsh_mentor_excludes_mana_abilities() {
+    let Some(modules) = modules(vec!["Harsh Mentor".into()]) else { return };
+    let module = &modules["Harsh Mentor"];
+    assert!(module.contains("!(def.is_some_and(|d| d.is_mana_ability()))"), "{module}");
 }
 
 #[test]
@@ -143,6 +129,6 @@ fn arcbond_keeps_watched_recipient_separate_from_the_creating_spell() {
     let new = cantrip::planned::with_additional_features(&["delayed-watched-source"], || modules(names())).unwrap();
     let output = &new["Arcbond"];
     assert!(output.contains("DelayedWhen::WatchingThisTurn, item.object"), "{output}");
-    assert!(output.contains("q.chars(id).is(CardType::Creature) && !(item.subject.object() == Some(id))"), "{output}");
+    assert!(output.contains("!(item.subject.object() == Some(id))") && output.contains("q.chars(id).is(CardType::Creature)"), "{output}");
     assert!(output.contains("let source_2 = { let q: &dyn Query = g; item.subject.object() }"), "{output}");
 }

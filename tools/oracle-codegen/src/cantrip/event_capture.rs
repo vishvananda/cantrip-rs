@@ -12,6 +12,13 @@ impl Compiler {
         if matched.capture_other.is_some() || matched.frame.other.is_some() {
             return Err(gap("overlapping secondary event object bindings"));
         }
+        if let EventSpec::Turn { players: PlayerSet::One(PlayerRef::ControllerOf(referenced)), .. } = event {
+            // The turn matcher already freezes this object alongside its controller.
+            if format!("{referenced:?}") == format!("{object:?}") && matched.frame.object.is_some() {
+                matched.frame.other = matched.frame.object;
+                return Ok(matched);
+            }
+        }
         let capture = self.matching(matched.frame, |c| c.object(object))?;
         matched.capture_other = Some(capture);
         matched.frame.other = Some(Carried::CapturedObject);

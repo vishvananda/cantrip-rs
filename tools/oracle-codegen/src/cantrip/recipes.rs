@@ -436,6 +436,40 @@ fn basic_plains(filter: &ObjectFilter) -> bool {
 
 impl Compiler {
     pub(super) fn sequence_recipe(&mut self, body: &Program, out: &mut String) -> Result<bool> {
+        // Collect all of the APNAP choices before applying payments and destruction together.
+        if let [
+            Instruction::Effect {
+                result: payment,
+                operation: Operation::AllocateObjectPayments {
+                    players: PlayerSet::All, objects, cost, controllers_only: false,
+                },
+            },
+            Instruction::Effect {
+                operation: Operation::Destroy {
+                    objects: ObjectSet::Unpaid(unpaid), regeneration: true,
+                }, ..
+            },
+        ] = ungroup(body).instructions.as_slice()
+        {
+            if let [CostPart::Life(Expr::Constant(life))] = cost.parts.as_slice() {
+                if payment.0 == unpaid.0 && *life > 0 && u32::try_from(*life).is_ok() {
+                    let objects = self.fetch(self.objects(objects)?);
+                    let life = format!("{life}u32");
+                    writeln!(out, "let objects = {objects}; let mut unpaid = objects.clone(); let mut payments = Vec::new();
+let players: Vec<_> = g.state().apnap().collect();
+for player in players {{
+    let most = g.payable_resolution_life(player) / {life};
+    if most == 0 || unpaid.is_empty() {{ continue; }}
+    let rule = cantrip_mechanics::select::cards(cantrip_mechanics::select::up_to(most)).called(\"permanents to pay life for\");
+    let picked = cantrip_mechanics::choose::select(g, player, asker.source, Purpose::Choose, unpaid.clone(), rule)?;
+    payments.extend(picked.iter().map(|&object| (player, {life}, object)));
+    unpaid.retain(|object| !picked.contains(object));
+}}
+g.pay_life_with_permanents(asker.source, &objects, &payments);").unwrap();
+                    return Ok(true);
+                }
+            }
+        }
         // Sindbad and Fa'adiyah Seer: the original draw is revealed as part of
         // that instruction, and stays revealed through its conditional discard
         // (CR 121.6c, 701.20a). Match the complete data flow, including the exact

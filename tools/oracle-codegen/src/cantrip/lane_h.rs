@@ -145,20 +145,21 @@ pub(super) fn reveal_and_shuffle_instead(
 
 /// A play permission that says nothing but where from.
 pub(super) fn plain_terms() -> PlayTerms {
-    PlayTerms {
-        limit: None,
-        during: None,
-        cost: PlayCost::Normal,
-        spend_as: None,
-        into_exile: false,
-        condition: None,
-        effects: Vec::new(),
-        flash: false,
-        may_look: false,
-        then: None,
-        face_down: None,
-        cast_filter: None,
-    }
+    PlayTerms::default()
+}
+
+pub(super) fn is_plain_permission(terms: &PlayTerms) -> bool {
+    matches!(terms.cost, PlayCost::Normal | PlayCost::Free)
+        && terms.limit.is_none()
+        && terms.during.is_none()
+        && terms.spend_as.is_none()
+        && terms.condition.is_none()
+        && terms.effects.is_empty()
+        && !terms.flash
+        && !terms.may_look
+        && terms.then.is_none()
+        && terms.face_down.is_none()
+        && terms.cast_filter.is_none()
 }
 
 /// The generic mana a cost change names: `{2}` as a term, alone or in a list.
@@ -222,17 +223,15 @@ fn entry_label(changes: &[Change]) -> String {
         for change in list {
             match change {
                 Change::SetBasePowerToughness {
-                    power: Expr::Constant(power),
-                    toughness: Expr::Constant(toughness),
+                    power: Some(Expr::Constant(power)),
+                    toughness: Some(Expr::Constant(toughness)),
                 } => words.push(format!("{power}/{toughness}")),
                 Change::AddCardType(kind) => words.push(name(kind).to_lowercase()),
                 Change::GrantKeyword(word) => {
                     words.push(format!("with {}", form(word).to_lowercase()))
                 }
-                Change::CreatureTypes {
-                    types: CreatureTypeSet::Listed(types),
-                    ..
-                } => words.extend(types.iter().map(name)),
+                Change::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Creature(types))) => words.extend(types.iter().map(name)),
+                Change::Subtypes(SubtypeEdit::Add(types)) => words.extend(types.iter().map(name)),
                 _ => {}
             }
         }
@@ -1236,10 +1235,10 @@ impl Compiler {
             // "... instead of any other type": a land that makes two still does.
             (
                 "ManaProduction",
-                EventChange::ReplaceMana(ManaProduction::Amount {
+                EventChange::ReplaceMana { units: ManaUnitFilter::All, replacement: ManaUnitReplacement::Production(ManaProduction::Amount {
                     color,
                     amount: Expr::Constant(1),
-                }),
+                }) },
             ) => format!(
                 "let total = m.total(); m.mana = ManaPool::default(); m.mana.0[Mana::{} as usize] = total;",
                 mana_letter(color)?
@@ -1411,19 +1410,19 @@ impl Compiler {
         out: &mut String,
     ) -> Result<bool> {
         let plain = plain_terms();
-        let (permission, terms) = match rule {
-            PlayerRule::PlayPermissionWith { permission, terms } => (&**permission, terms),
-            other => (other, &plain),
-        };
         let PlayerRule::PlayPermission {
             cards,
             origins,
             action,
             filter,
-        } = permission
+            terms,
+            cast_effects: None,
+            counter_payment: None,
+        } = rule
         else {
             return Ok(false);
         };
+        let terms = terms.as_deref().unwrap_or(&plain);
         let from = play_origin(origins)?;
         let lands = match action {
             CardPlayAction::Either => true,
@@ -1503,16 +1502,13 @@ impl Compiler {
         }
         match &terms.condition {
             None => {}
-            Some(Condition::Controls {
-                player: PlayerRef::AbilityController,
-                filter: ObjectFilter::Subtype(subtype),
-                minimum: 1,
-            }) => write!(
-                grant,
-                "when: Some(PlayCondition::ControlsSubtype(Subtype::{})), ",
-                name(subtype)
-            )
-            .unwrap(),
+            Some(Condition::Compare {
+                left,
+                test: NumberTest::Compare { comparison: Comparison::GreaterOrEqual, value: Expr::Constant(1) },
+            }) if matches!(read::controlled_count(left), Some((PlayerRef::AbilityController, ObjectFilter::Subtype(_)))) => {
+                let Some((_, ObjectFilter::Subtype(subtype))) = read::controlled_count(left) else { unreachable!() };
+                write!(grant, "when: Some(PlayCondition::ControlsSubtype(Subtype::{})), ", name(subtype)).unwrap();
+            }
             Some(condition) => {
                 let label = format!("play_{id}_{i}_when");
                 let test = self.activation_condition(condition, &label)?;
@@ -1650,7 +1646,7 @@ impl Compiler {
                 change,
                 floor,
             } => self.activation_cost(label, players, abilities, change, *floor, parts),
-            PlayerRule::PlayPermission { .. } | PlayerRule::PlayPermissionWith { .. } => {
+            PlayerRule::PlayPermission { .. } => {
                 self.static_play(label, players, rule, parts)
             }
             PlayerRule::ActivationGrant { abilities, grant } => {
@@ -2987,19 +2983,19 @@ impl Compiler {
         parts: &mut Parts,
     ) -> Result<()> {
         let plain = plain_terms();
-        let (permission, terms) = match rule {
-            PlayerRule::PlayPermissionWith { permission, terms } => (&**permission, terms),
-            other => (other, &plain),
-        };
         let PlayerRule::PlayPermission {
             cards,
             origins,
             action,
             filter,
-        } = permission
+            terms,
+            cast_effects: None,
+            counter_payment: None,
+        } = rule
         else {
             return Err(gap(format!("player rule {}", form(rule))));
         };
+        let terms = terms.as_deref().unwrap_or(&plain);
         let from = play_origin(origins)?;
         if !matches!(
             players,
@@ -3474,23 +3470,20 @@ impl Compiler {
             [Change::PlayerRule(rule)],
         ) = (affected, changes.as_slice())
         {
-            let (permission, terms) = match rule {
-                PlayerRule::PlayPermissionWith { permission, terms } => {
-                    (&**permission, Some(terms))
-                }
-                other => (other, None),
-            };
             if let PlayerRule::PlayPermission {
                 cards: ObjectSet::One(ObjectRef::Source),
                 origins,
                 action: CardPlayAction::CastSpell,
                 filter: ObjectFilter::Any,
-            } = permission
+                terms,
+                cast_effects: None,
+                counter_payment: None,
+            } = rule
             {
                 let from = play_origin(origins)?;
-                return match self.own_cast(from, condition, terms, label, parts) {
+                return match self.own_cast(from, condition, terms.as_deref(), label, parts) {
                     Err(failed) if failed.feature == "cast the card itself on these terms" => {
-                        self.stated_own_cast(from, condition, terms, label, failed, parts)
+                        self.stated_own_cast(from, condition, terms.as_deref(), label, failed, parts)
                     }
                     other => other,
                 };
@@ -3760,8 +3753,8 @@ impl Compiler {
             for change in list {
                 match change {
                     Change::SetBasePowerToughness {
-                        power: Expr::Constant(power),
-                        toughness: Expr::Constant(toughness),
+                        power: Some(Expr::Constant(power)),
+                        toughness: Some(Expr::Constant(toughness)),
                     } => write!(values, ".sized({power}, {toughness})").unwrap(),
                     Change::AddCardType(kind) => {
                         write!(values, ".with_type(CardType::{})", name(kind)).unwrap()
@@ -3769,10 +3762,7 @@ impl Compiler {
                     Change::GrantKeyword(word) => {
                         write!(values, ".with_keyword({})", keyword(word)?).unwrap()
                     }
-                    Change::CreatureTypes {
-                        mode: ChangeMode::Add,
-                        types: CreatureTypeSet::Listed(types),
-                    } => {
+                    Change::Subtypes(SubtypeEdit::Add(types)) => {
                         for kind in types {
                             let word = name(kind);
                             if !crate::cantrip_vocab::SUBTYPES.contains(&word.as_str()) {
@@ -3956,7 +3946,7 @@ impl Compiler {
         duration: Option<&Duration>,
         out: &mut String,
     ) -> Result<()> {
-        if let [Change::SetPower(power), Change::SetToughness(toughness)] = changes {
+        if let [Change::SetBasePowerToughness { power: Some(power), toughness: Some(toughness) }] = changes {
             let (minimum, maximum, size_type) = if planned::switched_on(quantity::BOUNDED_32) {
                 (i32::MIN.into(), i32::MAX.into(), "i32")
             } else {

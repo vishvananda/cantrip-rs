@@ -58,14 +58,14 @@ impl Compiler {
             E::AddSupertypes(types)=>planned("copy exception AddSupertypes",format!("{values}.with_supertypes(&[{}])",list("Supertype",types))),
             E::AddCardTypes(types)=>types.iter().fold(values,|v,t|format!("{v}.with_type(CardType::{})",name(t))),
             E::SetCardTypes(types)=>planned("copy exception SetCardtypes",format!("{values}.typed_as(TypeSet::of(&[{}]))",list("CardType",types))),
-            E::AddCreatureTypes(types)=>self.copy_subtypes(values,&types.iter().map(crate::subtype::creature_type).collect::<Vec<_>>()),
-            E::AddArtifactTypes(types)=>self.copy_subtypes(values,&types.iter().map(crate::subtype::artifact_type).collect::<Vec<_>>()),
-            E::AddLandTypes(types)=>self.copy_subtypes(values,&types.iter().map(crate::subtype::land_type).collect::<Vec<_>>()),
+            E::Subtypes(SubtypeEdit::Add(types))=>self.copy_subtypes(values,types),
+            E::Subtypes(SubtypeEdit::Remove(_) | SubtypeEdit::Clear(_))=>return Err(gap("copy exception removes subtypes")),
             E::SetTypes{card_types,subtypes}=>{
                 let subtypes=subtypes.iter().map(|t|format!("q.words(asker.source).subtype(Subtype::{})",name(t))).collect::<Vec<_>>().join(", ");
                 format!("{values}.typed(TypeSet::of(&[{}]), SubtypeSet::of(&[{subtypes}]))",list("CardType",card_types))
             }
-            E::SetArtifactTypes(types)=>planned("copy exception SetArtifactTypes",format!("{values}.subtyped_as(CardType::Artifact, SubtypeSet::of(&[{}]))",list("Subtype",types))),
+            E::Subtypes(SubtypeEdit::Replace(SubtypeReplacement::Artifact(types)))=>planned("copy exception SetArtifactTypes",format!("{values}.subtyped_as(CardType::Artifact, SubtypeSet::of(&[{}]))",list("Subtype",types))),
+            E::Subtypes(SubtypeEdit::Replace(_))=>return Err(gap("copy exception replaces this subtype domain")),
             E::Colors{mode,colors:CopyColors::Listed(colors)}=>match mode {
                 ChangeMode::Set=>{
                     let set=colors.iter().fold("ColorSet::NONE".into(),|set,c|format!("{set}.with(q.words(asker.source).color(Color::{}))",name(c)));
@@ -118,20 +118,23 @@ impl Compiler {
         ))
     }
     fn copy_abilities(&mut self, values: String, abilities: &[Ability]) -> Result<String> {
-        if let [ability] = abilities {
+        fn unwrapped(ability: &Ability) -> &Ability {
+            match ability {
+                Ability::WithPresentation { ability, .. } => unwrapped(ability),
+                ability => ability,
+            }
+        }
+        let abilities: Vec<&Ability> = abilities.iter().filter(|ability| {
+            // Deck-construction rules have no game-time effect when copied.
+            !matches!(unwrapped(ability), Ability::DeckRule(rule) if !matches!(
+                rule, DeckRule::Banned | DeckRule::RemoveUnlessPlayingForAnte
+                    | DeckRule::Partner(PartnerKind::With(_))
+            ))
+        }).collect();
+        if let [ability] = abilities.as_slice() {
             match ability {
                 Ability::Keyword(k) if keyword(k).is_ok() => {
                     return Ok(format!("{values}.with_keyword({})", keyword(k)?))
-                }
-                Ability::DeckRule(rule)
-                    if !matches!(
-                        rule,
-                        DeckRule::Banned
-                            | DeckRule::RemoveUnlessPlayingForAnte
-                            | DeckRule::Partner(PartnerKind::With(_))
-                    ) =>
-                {
-                    return Ok(values)
                 }
                 ability if lane_j::granted_keyword(ability).is_some() => {
                     return Ok(format!(
